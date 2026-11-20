@@ -12,13 +12,13 @@ registry——planner/clarify/builder 只消费 chat(role, messages);缺 key 返
 from __future__ import annotations
 
 import threading
-import time
 from typing import Any
 
-from openbimagent.providers.dialects import Dialect
+from openbimagent.providers.adapter import call_with_resilience, is_retryable_error
+from openbimagent.providers.dialects import Dialect, aborted_completion
 from openbimagent.providers.dialects import chat as dialect_chat
 from openbimagent.providers.dialects import reasoning_payload
-from openbimagent.providers.registry import _REASONING_DEFAULTS
+from openbimagent.providers.registry import _REASONING_DEFAULTS, get_delta_sink
 
 #: planner 单次生成整图 Scene Graph IR,比对话轮次长;对齐 registry 韧性超时量级
 _TIMEOUT_S = 180
@@ -28,11 +28,7 @@ _RETRY_BASE_MS = 800
 
 
 def _is_retryable(exc: Exception) -> bool:
-    import httpx
-
-    if isinstance(exc, httpx.HTTPStatusError):
-        return exc.response.status_code == 429 or exc.response.status_code >= 500
-    return isinstance(exc, httpx.TransportError)
+    return is_retryable_error(exc)
 
 
 class WorkbenchChatRegistry:
@@ -45,6 +41,9 @@ class WorkbenchChatRegistry:
         tools: list[dict[str, Any]] | None = None,
         cancel_event: threading.Event | None = None,
         tool_choice: str | dict[str, Any] | None = None,
+        reasoning_level: str | None = None,
+        cancel_reason: str | None = None,
+        diagnostics: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         from openbimagent.server.chat import _resolve_llm
 
@@ -52,33 +51,55 @@ class WorkbenchChatRegistry:
         if resolved is None:
             raise RuntimeError("工作台未配置可用模型(基线缺 key 且无已启用供应商);planner 降级模板")
         model, base_url, api_key = resolved
-        extra_params = reasoning_payload(model, _REASONING_DEFAULTS.get(role)) or None
-        last_exc: Exception | None = None
-        for attempt in range(_RETRY_MAX):
-            try:
-                result = dialect_chat(
-                    Dialect.OPENAI_COMPLETIONS,
-                    model=model,
-                    messages=messages,
-                    base_url=base_url,
-                    api_key=api_key,
-                    tools=tools,
-                    tool_choice=tool_choice,
-                    timeout_s=_TIMEOUT_S,
-                    cancel_event=cancel_event,
-                    extra_params=extra_params,
-                )
-            except Exception as exc:
-                last_exc = exc
-                if cancel_event is not None and cancel_event.is_set():
-                    raise
-                if not _is_retryable(exc) or attempt == _RETRY_MAX - 1:
-                    raise
-                time.sleep(_RETRY_BASE_MS / 1000 * (2**attempt))
-            else:
+        level = reasoning_level if reasoning_level is not None else _REASONING_DEFAULTS.get(role)
+        extra_params = reasoning_payload(model, level) or None
+        delta_sink = get_delta_sink()
+        if diagnostics is not None:
+            diagnostics.setdefault("attempts", [])
+            diagnostics["selected_model"] = model
+            diagnostics["selected_provider"] = "workbench"
+        if cancel_event is not None and cancel_event.is_set():
+            if diagnostics is not None:
+                diagnostics["cancel_before_model"] = model
+            return aborted_completion(reason=cancel_reason or "pre_cancelled")
+
+        def _invoke(attempt_diag: dict[str, Any]) -> dict[str, Any]:
+            call_kwargs: dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                "base_url": base_url,
+                "api_key": api_key,
+                "tools": tools,
+                "tool_choice": tool_choice,
+                "timeout_s": _TIMEOUT_S,
+                "cancel_event": cancel_event,
+                "extra_params": extra_params,
+            }
+            if cancel_reason is not None:
+                call_kwargs["cancel_reason"] = cancel_reason
+            if delta_sink is not None:
+                call_kwargs["on_delta"] = delta_sink
+            if diagnostics is not None:
+                call_kwargs["diagnostics"] = attempt_diag
+            return dialect_chat(Dialect.OPENAI_COMPLETIONS, **call_kwargs)
+
+        result = call_with_resilience(
+            _invoke,
+            retry_max=_RETRY_MAX,
+            base_ms=_RETRY_BASE_MS,
+            model_name=model,
+            provider_name="workbench",
+            endpoint=base_url,
+            cancel_event=cancel_event,
+            cancel_reason=cancel_reason,
+            diagnostics=diagnostics,
+            retry_predicate=_is_retryable,
+        )
+        if isinstance(result, dict):
+            result.setdefault("model_resolved", model)
+            if not result.get("aborted"):
                 result["model_resolved"] = model
-                return result
-        raise last_exc  # pragma: no cover - 循环内必然 raise 或 return
+        return result
 
 
 def workbench_registry() -> WorkbenchChatRegistry | None:

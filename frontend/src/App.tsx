@@ -173,11 +173,11 @@ export default function App() {
   const [ctxUsage, setCtxUsage] = useState({ used: 0, ctx: 0 })
   const [paletteSessions, setPaletteSessions] = useState<SessionItem[]>([])
 
-  // Theme management
+  // Theme management —— 设计宪法：明亮主题为默认（不再跟随系统偏好）
   const [isDark, setIsDark] = useState<boolean>(() => {
     const saved = localStorage.getItem("wb_theme")
     if (saved) return saved === "dark"
-    return window.matchMedia("(prefers-color-scheme: dark)").matches
+    return false
   })
 
   useEffect(() => {

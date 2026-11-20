@@ -22,7 +22,7 @@ from pydantic import Field, ValidationError, field_validator, model_validator
 
 from openbimagent.utility.candidate import CandidateValidationResult, UtilityCandidate, path_is_locked
 from openbimagent.utility.contracts import CompiledUtilityIR, StrictFrozenModel
-from openbimagent.utility.geometry import closest_segment_points, execution_geometry
+from openbimagent.utility.geometry import closest_segment_points, execution_geometry, solve_network_chain_geometry
 from openbimagent.utility.solver import AxisAlignedBoxObstacle, CollisionContext
 from openbimagent.vision.critic import _extract_json, _message_content
 from openbimagent.vision.scad_loop import DEFAULT_OPENSCAD
@@ -41,70 +41,6 @@ def _solver_payload_of(candidate_state: Any) -> dict[str, Any]:
             return inner
         return candidate_state
     raise MunicipalVisualError(f"candidate_state 必须是 dict 或 UtilityCandidate：{type(candidate_state)!r}")
-
-
-def _solve_chain_geometry(payload: dict[str, Any]) -> dict[str, Any]:
-    """对候选 dict 做宽容标高传播（与 utility.candidate._solve_network_geometry 同构的本地副本，避免视觉层反向依赖修复沙箱）。"""
-    nodes: dict[str, dict[str, Any]] = {}
-    for item in payload.get("nodes") or []:
-        if isinstance(item, dict) and isinstance(item.get("node_id"), str):
-            nodes[item["node_id"]] = item
-    segments = [s for s in payload.get("segments") or [] if isinstance(s, dict)]
-
-    def finite(value: Any) -> float | None:
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
-            return None
-        return float(value)
-
-    incoming: dict[str, list[dict[str, Any]]] = {nid: [] for nid in nodes}
-    outgoing: dict[str, list[dict[str, Any]]] = {nid: [] for nid in nodes}
-    for segment in segments:
-        start, end = segment.get("start_node_id"), segment.get("end_node_id")
-        if start in nodes and end in nodes and start != end:
-            incoming[end].append(segment)
-            outgoing[start].append(segment)
-    remaining = {nid: len(incoming[nid]) for nid in nodes}
-    ready = sorted(nid for nid, deg in remaining.items() if deg == 0)
-    order: list[str] = []
-    while ready:
-        current = ready.pop(0)
-        order.append(current)
-        for segment in sorted(outgoing[current], key=lambda s: str(s.get("segment_id"))):
-            child = segment["end_node_id"]
-            remaining[child] -= 1
-            if remaining[child] == 0:
-                ready.append(child)
-                ready.sort()
-    if len(order) != len(nodes):
-        return {"ok": False, "segments": {}, "outgoing_invert": {}, "error": "cycle"}
-    solved: dict[str, dict[str, float]] = {}
-    outgoing_invert: dict[str, float] = {}
-    for nid in order:
-        node = nodes[nid]
-        inverts = [solved[s["segment_id"]]["end_invert_m"] for s in incoming[nid] if s["segment_id"] in solved]
-        natural = min(inverts) if inverts else None
-        anchor = finite(node.get("invert_anchor_m"))
-        value = anchor if anchor is not None else natural
-        if value is None:
-            return {"ok": False, "segments": solved, "outgoing_invert": outgoing_invert, "error": f"source {nid} lacks anchor"}
-        outgoing_invert[nid] = value
-        for segment in sorted(outgoing[nid], key=lambda s: str(s.get("segment_id"))):
-            start_node, end_node = nodes[segment["start_node_id"]], nodes[segment["end_node_id"]]
-            length = math.hypot(
-                (finite(end_node.get("x_m")) or 0.0) - (finite(start_node.get("x_m")) or 0.0),
-                (finite(end_node.get("y_m")) or 0.0) - (finite(start_node.get("y_m")) or 0.0),
-            )
-            slope = max(0.0, finite(segment.get("design_slope")) or 0.0)
-            solved[str(segment["segment_id"])] = {
-                "length_m": length,
-                "start_invert_m": value,
-                "end_invert_m": value - slope * length,
-                "start_node_id": segment["start_node_id"],
-                "end_node_id": segment["end_node_id"],
-                "slope": slope,
-                "diameter_mm": finite(segment.get("diameter_mm")) or 300.0,
-            }
-    return {"ok": True, "segments": solved, "outgoing_invert": outgoing_invert, "error": None}
 
 
 def _segment_axis_points(payload: dict[str, Any], segment: dict[str, Any], geometry: dict[str, Any]) -> tuple[list[tuple[float, float, float]], float] | None:
@@ -146,7 +82,7 @@ def compute_clash_normal_nbv(
     管段竖向法向正交视角（如实标注 fallback=True）。
     """
     payload = _solver_payload_of(candidate_state)
-    geometry = _solve_chain_geometry(payload)
+    geometry = solve_network_chain_geometry(payload)
     segments = [s for s in payload.get("segments") or [] if isinstance(s, dict)]
     if not geometry["ok"] or not segments:
         raise MunicipalVisualError("candidate_state 缺少可解算的管网几何，无法计算 NBV")
@@ -303,7 +239,7 @@ def render_longitudinal_profile_view(candidate_state: dict[str, Any], output_pat
     from matplotlib.figure import Figure
 
     payload = _solver_payload_of(candidate_state)
-    geometry = _solve_chain_geometry(payload)
+    geometry = solve_network_chain_geometry(payload)
     chain = _main_chain(payload)
     if not geometry["ok"] or not chain:
         raise MunicipalVisualError("candidate_state 缺少可解算的链式几何，无法渲染纵断面")
@@ -900,7 +836,7 @@ def municipal_to_scad(ir: CompiledUtilityIR | dict[str, Any], *, collision_conte
             lines.append(f"color([0,0,0]) translate({_vector((ruler_x + max(0.55, (high_xy[0]-low_xy[0])*0.055), ruler_y, meter))}) linear_extrude(0.01) text({json.dumps(f'{meter:g}m')},size={label_size:.12g});")
             tick_marks.append(float(meter))
         if tick_marks:
-            lines.append(f"color([0.2,0.2,0.2]) " + _oriented_cylinder((ruler_x, ruler_y, min(tick_marks)), (ruler_x, ruler_y, max(tick_marks)), 0.015))
+            lines.append("color([0.2,0.2,0.2]) " + _oriented_cylinder((ruler_x, ruler_y, min(tick_marks)), (ruler_x, ruler_y, max(tick_marks)), 0.015))
         som["elevation_ruler_m"] = tick_marks
     port_to_node = {port.port_id: node.node_id for node in compiled.nodes for port in node.ports}
     flow_arrows: list[dict[str, Any]] = []

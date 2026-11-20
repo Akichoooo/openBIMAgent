@@ -113,8 +113,9 @@ export const ChatHeroWelcome: React.FC<ChatHeroWelcomeProps> = ({
         </h1>
       </div>
 
-      {/* 核心输入框容器：内置顶部环境状态栏 + 输入文本框 + 底部控制栏 */}
-      <div className="w-full bg-white dark:bg-neutral-900 border border-neutral-200/90 dark:border-neutral-800 rounded-2xl shadow-sm hover:border-neutral-300 dark:hover:border-neutral-700 transition-colors overflow-hidden">
+      {/* 核心输入框容器：双层结构（外框 21px + 内容卡 20px），内置顶部环境状态栏 + 输入文本框 + 底部控制栏 */}
+      <div className="onyx-composer w-full">
+        <div className="onyx-composer-card w-full overflow-hidden">
         {/* 顶部环境与状态信息条 (全矢量 SVG，零 Emoji) */}
         <div className="flex items-center space-x-2 px-3.5 py-2 bg-neutral-50/80 dark:bg-neutral-800/40 border-b border-neutral-100 dark:border-neutral-800/80 text-xs text-neutral-500 dark:text-neutral-400">
           <div className="flex items-center space-x-1.5 font-mono">
@@ -272,7 +273,7 @@ export const ChatHeroWelcome: React.FC<ChatHeroWelcomeProps> = ({
                 <button
                   onClick={() => onSend()}
                   disabled={sending || !inputText.trim()}
-                  className="h-8 w-8 rounded-full bg-primary hover:bg-primary/90 disabled:opacity-40 disabled:hover:bg-primary text-primary-foreground flex items-center justify-center transition-all shadow-xs cursor-pointer"
+                  className="onyx-send-active h-8 w-8 rounded-full bg-primary hover:bg-primary/90 disabled:opacity-40 disabled:hover:bg-primary text-primary-foreground flex items-center justify-center transition-all cursor-pointer"
                   title="发送工程指令 (Enter)"
                 >
                   <ArrowUp className="h-4 w-4 stroke-[2.5]" />
@@ -280,6 +281,7 @@ export const ChatHeroWelcome: React.FC<ChatHeroWelcomeProps> = ({
               )}
             </div>
           </div>
+        </div>
         </div>
       </div>
     </div>

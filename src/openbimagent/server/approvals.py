@@ -102,10 +102,23 @@ def _append_session_event(sessions_dir: Path, session_id: str, custom_type: str,
         pass
 
 
-def make_web_approval_fn(session_id: str, sessions_dir: Path, auto_approve: bool = False):
-    """构造阻塞式 Web 审批门：挂起运行线程直到前端 decide 或超时（失败关闭）；auto_approve=True 时直接放行（自主模式）。"""
+def make_web_approval_fn(
+    session_id: str,
+    sessions_dir: Path,
+    auto_approve: bool = False,
+    cancel_event: threading.Event | None = None,
+):
+    """构造阻塞式 Web 审批门：挂起运行线程直到前端 decide 或超时/取消（失败关闭）；auto_approve=True 时直接放行（自主模式）。"""
     if auto_approve:
         def approve(operation: str, params: dict[str, Any]) -> bool:
+            if cancel_event is not None and cancel_event.is_set():
+                _append_session_event(
+                    sessions_dir,
+                    session_id,
+                    "approval_decided",
+                    {"ticket_id": "auto-yolo", "operation": operation, "decision": "cancelled", "actor": "system:stop"},
+                )
+                return False
             _append_session_event(
                 sessions_dir,
                 session_id,
@@ -117,6 +130,21 @@ def make_web_approval_fn(session_id: str, sessions_dir: Path, auto_approve: bool
 
     def approve(operation: str, params: dict[str, Any]) -> bool:
         from openbimagent.session.schema import uuid7
+
+        if cancel_event is not None and cancel_event.is_set():
+            _append_session_event(
+                sessions_dir,
+                session_id,
+                "approval_decided",
+                {
+                    "approval_id": f"cancelled-{uuid7()}",
+                    "operation": operation,
+                    "decision": "cancelled",
+                    "actor": "system:stop",
+                    "decided_at": _utcnow(),
+                },
+            )
+            return False
 
         ticket_id = str(uuid7())
         ticket = {
@@ -140,11 +168,25 @@ def make_web_approval_fn(session_id: str, sessions_dir: Path, auto_approve: bool
             "approval_requested",
             {"approval_id": ticket_id, "operation": operation, "params": params, "requested_at": ticket["requested_at"]},
         )
-        decided = ticket["event"].wait(timeout=_timeout_s())
+        deadline = time.monotonic() + _timeout_s()
+        decided = False
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                if ticket["decision"] is None:
+                    ticket["decision"] = "cancelled"
+                    ticket["actor"] = "system:stop"
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            step = min(remaining, 0.25) if cancel_event is not None else remaining
+            if ticket["event"].wait(timeout=step):
+                decided = True
+                break
         with _lock:
             _pending.pop(ticket_id, None)
             _persist_locked()
-        if not decided or ticket["decision"] is None:
+        if ticket["decision"] is None and not decided:
             ticket["decision"] = "timeout"
         ticket["decided_at"] = _utcnow()
         _append_session_event(

@@ -77,10 +77,7 @@ export const MemoryTab: React.FC = () => {
   return (
     <div className="space-y-6">
       <div>
-        <h3 className="text-base font-medium">长期记忆审计 (Long-term Memory)</h3>
-        <p className="text-xs text-muted-foreground mt-1">
-          openBIMAgent 会跨会话持久化工程设计偏好、规范约束与用户指令习惯（MEMORY.md / USER.md）。
-        </p>
+        <h2 className="text-xl font-bold tracking-tight text-foreground">长期记忆</h2>
       </div>
 
       {/* 新增记录卡片 */}

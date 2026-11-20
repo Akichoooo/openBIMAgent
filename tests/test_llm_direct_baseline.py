@@ -127,6 +127,35 @@ def test_evaluate_scenario_missing_node_fails_topology() -> None:
     assert verdict["topology"] is False
 
 
+def test_parse_and_evaluate_reject_nan_inf_and_bool() -> None:
+    """NaN / Inf / bool 绝不能骗过比较运算判成 PASS，逆坡也必须判定水力不合格。"""
+    assert _parse_inverts('{"nodes":[{"node_id":"W1","invert_z":NaN}]}') is None
+    assert _parse_inverts('{"nodes":[{"node_id":"W1","invert_z":Infinity}]}') is None
+    assert _parse_inverts('{"nodes":[{"node_id":"W1","invert_z":true}]}') is None
+    payload = _b1_payload()
+    nan_inverts = {n["node_id"]: float("nan") for n in payload["nodes"]}
+    assert _evaluate_scenario(payload, nan_inverts) == {"topology": False, "rule": False, "hydraulic": False}
+    uphill = {k: -v for k, v in _derive_compliant_inverts(payload).items()}
+    assert _evaluate_scenario(payload, uphill) == {"topology": True, "rule": False, "hydraulic": False}
+
+
+def test_run_baseline_accumulates_failed_request_latency() -> None:
+    import time as _time
+
+    def slow_fail(url, json=None, headers=None):
+        _time.sleep(0.02)
+        raise httpx.ConnectError("simulated slow network failure")
+
+    cfg = LLMBaselineConfig(
+        base_url="https://mock.local/v1", model="mock", api_key="sk-mock",
+        max_scenarios=1, repetitions=1,
+    )
+    row = run_llm_direct_baseline(scenarios=("B1",), config=cfg, post_fn=slow_fail)
+    assert row is not None
+    assert row.rule_compliance_rate == 0.0
+    assert row.avg_latency_ms >= 10.0
+
+
 def test_run_baseline_with_mocked_good_llm() -> None:
     """注入合规 LLM 响应 → 实测行 100% 合规。"""
     payload = _b1_payload()

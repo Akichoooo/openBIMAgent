@@ -179,7 +179,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
 
       {/* Folders 分组 */}
       <div className="space-y-3">
-        <h3 className="text-sm font-semibold text-foreground">Folders（工程目录）</h3>
+        <h3 className="text-sm font-semibold text-foreground">工程目录</h3>
         <div className="space-y-2 rounded-xl border border-border/70 bg-card/40 p-2.5">
           {folders.length === 0 ? (
             <div className="py-3 text-center text-xs text-muted-foreground italic">
@@ -245,7 +245,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
 
       {/* Agent Settings 分组 (图二重点: 自主执行还是审批) */}
       <div className="space-y-3">
-        <h3 className="text-sm font-semibold text-foreground">Agent Settings（智能体执行预设）</h3>
+        <h3 className="text-sm font-semibold text-foreground">智能体执行预设</h3>
         <div className="divide-y divide-border/50 rounded-xl border border-border/70 bg-card/40 overflow-hidden">
           {/* 重点: Security Preset / 执行模式 */}
           <div className="flex items-center justify-between p-4 hover:bg-muted/20 transition-colors">
@@ -338,7 +338,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
 
       {/* Agent Behavior 分组 */}
       <div className="space-y-3">
-        <h3 className="text-sm font-semibold text-foreground">Agent Behavior（智能体行为）</h3>
+        <h3 className="text-sm font-semibold text-foreground">智能体行为</h3>
         <div className="rounded-xl border border-border/70 bg-card/40 p-4 hover:bg-muted/20 transition-colors flex items-center justify-between">
           <div className="space-y-0.5 max-w-[65%]">
             <div className="text-xs font-medium text-foreground">

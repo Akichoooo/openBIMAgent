@@ -25,7 +25,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from starlette.responses import StreamingResponse
 
-from openbimagent.providers.dialects import Dialect, DialectError, chat as dialect_chat, reasoning_payload, stream_openai_completions
+from openbimagent.providers.dialects import Dialect, chat as dialect_chat, reasoning_payload, stream_openai_completions
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _DEFAULT_BASELINE = _REPO_ROOT / "config" / "llm_baseline.local.toml"
@@ -150,33 +150,31 @@ def _append_message(session_id: str, role: str, content: str) -> None:
 
 def _call_llm(model: str, base_url: str, api_key: str, messages: list[dict[str, Any]]) -> dict[str, Any]:
     """单次方言调用 + 有界重试（429/5xx/瞬时网络）；4xx 不重试（鉴权/参数错直接见错）。"""
-    last_exc: Exception | None = None
-    for attempt in range(_RETRY_MAX):
-        try:
-            return dialect_chat(
-                Dialect.OPENAI_COMPLETIONS,
-                model=model,
-                messages=messages,
-                base_url=base_url,
-                api_key=api_key,
-                timeout_s=_TIMEOUT_S,
-            )
-        except Exception as exc:
-            last_exc = exc
-            retryable = isinstance(exc, DialectError) and _is_retryable(exc)
-            if not retryable or attempt == _RETRY_MAX - 1:
-                raise
-            time.sleep(_RETRY_BASE_MS / 1000 * (2**attempt))
-    raise last_exc  # pragma: no cover - 防御性
+    from openbimagent.providers.adapter import call_with_resilience
+
+    return call_with_resilience(
+        lambda _attempt_diag: dialect_chat(
+            Dialect.OPENAI_COMPLETIONS,
+            model=model,
+            messages=messages,
+            base_url=base_url,
+            api_key=api_key,
+            timeout_s=_TIMEOUT_S,
+        ),
+        retry_max=_RETRY_MAX,
+        base_ms=_RETRY_BASE_MS,
+        model_name=model,
+        provider_name="workbench-chat",
+        endpoint=base_url,
+        retry_predicate=_is_retryable,
+    )
 
 
 def _is_retryable(exc: Exception) -> bool:
     """429/5xx/网络层瞬时故障才重试；与 registry._is_retryable 同口径（对话路径不复用熔断器）。"""
-    import httpx
+    from openbimagent.providers.adapter import is_retryable_error
 
-    if isinstance(exc, httpx.HTTPStatusError):
-        return exc.response.status_code == 429 or exc.response.status_code >= 500
-    return isinstance(exc, httpx.TransportError)
+    return is_retryable_error(exc)
 
 
 def _extract_text(completion: dict[str, Any]) -> str:

@@ -453,8 +453,8 @@ def retrieve_ontology_recipes(
     def operator_node(name: str) -> dict[str, Any]:
         return graph["nodes"].get(f"Operator/{name}", {})
 
-    # 算子优先级 = 模式缓解关系（缺省序） + 历史案例胜出算子的边权重加成：
-    # 被越多未熔断案例验证过的算子排得越靠前，实现检索驱动的自进化。
+    # 算子优先级 = 非熔断案例 solved_by 边权重 + 模式缓解关系（缺省序） + 全局非熔断微弱先验，
+    # 绝不因单条或局部毒案例将系统内置基础算子永久除名。
     operator_scores: dict[str, float] = {}
     for edge in graph.get("edges", []):
         if edge.get("relation") != "solved_by" or edge.get("from") not in matched:
@@ -465,16 +465,25 @@ def retrieve_ontology_recipes(
         winner = case_node.get("winning_operator")
         if isinstance(winner, str) and winner:
             operator_scores[winner] = operator_scores.get(winner, 0.0) + float(edge.get("weight", 0))
+
+    def _operator_sort_key(op_name: str) -> tuple[float, float, str]:
+        op = operator_node(op_name)
+        passes = int(op.get("pass_count", 0))
+        fails = int(op.get("fail_count", 0))
+        # 微弱统计微调，不越过明确的非熔断案例权重大分
+        prior = (passes + 1.0) / (passes + fails + 2.0)
+        return (-operator_scores.get(op_name, 0.0), -prior, op_name)
+
     operator_priority: list[str] = []
-    for operator, _score in sorted(operator_scores.items(), key=lambda item: (-item[1], item[0])):
-        if operator not in operator_priority and not operator_node(operator).get("demoted"):
+    for operator in sorted(operator_scores, key=_operator_sort_key):
+        if operator not in operator_priority:
             operator_priority.append(operator)
     for pattern in matched:
         for operator in (graph["nodes"].get(pattern, {}).get("mitigated_by") or SEED_PATTERNS.get(pattern, {}).get("mitigated_by", [])):
-            if operator not in operator_priority and not operator_node(operator).get("demoted"):
+            if operator not in operator_priority:
                 operator_priority.append(operator)
     for operator in ("op_slope_regrade", "op_drop_manhole", "op_lateral_detour", "op_insert_intermediate_manhole", "op_concrete_encasement_exception"):
-        if operator not in operator_priority and not operator_node(operator).get("demoted"):
+        if operator not in operator_priority:
             operator_priority.append(operator)
 
     case_scores: dict[str, float] = {}
@@ -578,7 +587,7 @@ def update_recipe_probe_feedback(
             node["demoted"] = True
     node["updated_at"] = _now()
 
-    # 关联胜出算子的全局统计同步回写。
+    # 熔断粒度锁死在案例级（Case/CASE-xxx）；内置基础算子只累计统计，绝不全局熔断除名。
     operator_ids = {
         str(edge.get("to")) for edge in graph.get("edges", [])
         if edge.get("relation") == "applied" and edge.get("from") == normalized
@@ -590,12 +599,10 @@ def update_recipe_probe_feedback(
         if passed:
             operator["pass_count"] = int(operator.get("pass_count", 0)) + 1
             operator["fail_streak"] = 0
-            operator["demoted"] = False
         else:
             operator["fail_count"] = int(operator.get("fail_count", 0)) + 1
             operator["fail_streak"] = int(operator.get("fail_streak", 0)) + 1
-            if operator["fail_streak"] >= 2:
-                operator["demoted"] = True
+        operator["demoted"] = False
     _save_graph(base, graph)
 
     case_path = base / "cases" / f"{node.get('case_id', normalized.split('/', 1)[1])}.md"

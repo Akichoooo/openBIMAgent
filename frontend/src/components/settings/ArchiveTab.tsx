@@ -112,10 +112,7 @@ export const ArchiveTab: React.FC<ArchiveTabProps> = ({ onSelectSession, onClose
   return (
     <div className="space-y-6">
       <div>
-        <h3 className="text-base font-medium">归档与工程资产管理 (Archive & Deliverables)</h3>
-        <p className="text-xs text-muted-foreground mt-1">
-          管理已完成的工程会话归档，以及历次任务执行所封包生成的正式工程交付物快照（IFC / 报告 / 拓扑清单）。
-        </p>
+        <h2 className="text-xl font-bold tracking-tight text-foreground">归档与资产管理</h2>
       </div>
 
       <Tabs value={subTab} onValueChange={(v) => setSubTab(v as any)} className="w-full">

@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import inspect
 import threading
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -36,7 +37,38 @@ _PLAYBOOKS = {
 
 _run_lock = threading.Lock()
 _runs: dict[str, dict[str, Any]] = {}
+_run_cancel_events: dict[str, threading.Event] = {}
 _session_sse_budget = M2SseStreamBudget()
+
+
+def _update_run(session_id: str, **fields: Any) -> None:
+    with _run_lock:
+        entry = _runs.get(session_id)
+        if entry is not None:
+            entry.update(fields)
+
+
+def _get_run_snapshot(session_id: str) -> dict[str, Any] | None:
+    with _run_lock:
+        entry = _runs.get(session_id)
+        return dict(entry) if entry is not None else None
+
+
+def _call_run_pipeline(run_pipeline_fn: Any, /, **kwargs: Any) -> Any:
+    """按被调函数签名安全透传 brief/cancel_event，兼容精简签名的测试桩。"""
+    try:
+        sig = inspect.signature(run_pipeline_fn)
+        has_varkw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        filtered = (
+            kwargs
+            if has_varkw
+            else {k: v for k, v in kwargs.items() if k in sig.parameters}
+        )
+    except (TypeError, ValueError):
+        filtered = kwargs
+    return run_pipeline_fn(**filtered)
 
 
 def _max_concurrent() -> int:
@@ -180,10 +212,15 @@ def _execute_run(
     enriched_context: str | None = None,
     workspace_id: str | None = None,
     mode: str = "agent",
+    cancel_event: threading.Event | None = None,
 ) -> None:
     """后台线程：真跑 assembly pipeline（离线走确定性模板 + MockCritic）。"""
     from openbimagent.assembly.pipeline import run_pipeline
 
+    with _run_lock:
+        effective_cancel = cancel_event or _run_cancel_events.get(session_id)
+    if effective_cancel is None:
+        effective_cancel = threading.Event()
     sessions_dir = _sessions_dir()
     sessions_dir.mkdir(parents=True, exist_ok=True)
     out_dir = _REPO_ROOT / "out" / "runs" / session_id  # 缺陷四修复：每运行独占产物目录，互不覆盖
@@ -225,45 +262,123 @@ def _execute_run(
         except Exception:  # noqa: BLE001 — 事件落盘失败不影响运行
             pass
 
-        run_pipeline(
+        pipeline_result = _call_run_pipeline(
+            run_pipeline,
             playbook_path=playbook,
             out_dir=out_dir,
             sessions_dir=sessions_dir,
             session_id=session_id,
             registry=registry,
+            brief=brief,
             input_func=lambda _prompt="": "",
-            approval_fn=make_web_approval_fn(session_id, sessions_dir, auto_approve=(mode == "yolo")),
+            approval_fn=make_web_approval_fn(
+                session_id,
+                sessions_dir,
+                auto_approve=(mode == "yolo"),
+                cancel_event=effective_cancel,
+            ),
             utility_solver_input=solver_input,
+            cancel_event=effective_cancel,
         )
-        # G-web：无 CAD 主机的离线 IFC 交付（domain_gate PASS 才投影；失败只发事件不推翻运行结论）
-        ifc_info = _deliver_offline_ifc(out_dir, store)
-        _runs[session_id].update(
-            active=False, status="done", done_at=datetime.now(timezone.utc).isoformat()
-        )
-        if ifc_info is not None:
-            _runs[session_id]["ifc_delivery"] = ifc_info
+        now_iso = datetime.now(timezone.utc).isoformat()
+        if pipeline_result is None:
+            if effective_cancel.is_set():
+                _update_run(
+                    session_id,
+                    active=False,
+                    status="cancelled",
+                    done_at=now_iso,
+                    error="cancelled",
+                    pipeline_ok=False,
+                )
+            else:
+                ifc_info = _deliver_offline_ifc(out_dir, store)
+                updates: dict[str, Any] = {"active": False, "status": "done", "done_at": now_iso}
+                if ifc_info is not None:
+                    updates["ifc_delivery"] = ifc_info
+                _update_run(session_id, **updates)
+        else:
+            interrupted = effective_cancel.is_set() or bool(getattr(pipeline_result, "interrupted", False))
+            domain_gate = getattr(pipeline_result, "domain_gate", None)
+            delivery = getattr(pipeline_result, "delivery", None)
+            plan_run = getattr(pipeline_result, "plan_run", None)
+            pipe_err = getattr(pipeline_result, "error", None)
+            if interrupted:
+                _update_run(
+                    session_id,
+                    active=False,
+                    status="cancelled",
+                    done_at=now_iso,
+                    error=str(pipe_err or "cancelled"),
+                    pipeline_ok=False,
+                )
+            elif (
+                pipe_err
+                or (domain_gate is not None and not domain_gate.ok)
+                or delivery is None
+            ):
+                if not pipe_err:
+                    if domain_gate is not None and not domain_gate.ok:
+                        pipe_err = domain_gate.rework_instruction or "domain_gate blocked"
+                    else:
+                        pipe_err = "delivery missing"
+                _update_run(
+                    session_id,
+                    active=False,
+                    status="failed",
+                    done_at=now_iso,
+                    error=str(pipe_err),
+                    pipeline_ok=False,
+                )
+            else:
+                # G-web：无 CAD 主机的离线 IFC 交付（domain_gate PASS 且审批门已过才投影）
+                ifc_info = _deliver_offline_ifc(out_dir, store)
+                if getattr(pipeline_result, "ok", False):
+                    updates = {"active": False, "status": "done", "done_at": now_iso, "pipeline_ok": True}
+                else:
+                    host_escalated = list(getattr(plan_run, "escalated", ()) or ())
+                    missing_deliverables = list(getattr(delivery, "missing", ()) or ())
+                    updates = {
+                        "active": False,
+                        "status": "partial",
+                        "done_at": now_iso,
+                        "pipeline_ok": False,
+                        "offline_only": True,
+                        "host_escalated": host_escalated,
+                        **({"missing_deliverables": missing_deliverables} if missing_deliverables else {}),
+                    }
+                if ifc_info is not None:
+                    updates["ifc_delivery"] = ifc_info
+                _update_run(session_id, **updates)
     except Exception as exc:  # noqa: BLE001 — 运行失败必须可视化而非吞掉
-        _runs[session_id].update(
+        _update_run(
+            session_id,
             active=False,
             status="failed",
             done_at=datetime.now(timezone.utc).isoformat(),
             error=str(exc),
         )
     finally:
+        run_snapshot = _get_run_snapshot(session_id) or {}
         try:
-            entry = _archive_run_artifacts(playbook, session_id, brief, out_dir)
+            should_archive = run_snapshot.get("status") not in {"cancelled", "failed"} and not run_snapshot.get("error")
+            entry = _archive_run_artifacts(playbook, session_id, brief, out_dir) if should_archive else None
             try:
-                used_ids = [str(item) for item in (_runs[session_id].get("exemplar_session_ids") or []) if item]
+                used_ids = [str(item) for item in (run_snapshot.get("exemplar_session_ids") or []) if item]
                 ir_path = out_dir / "compiled_utility_ir.json"
                 if used_ids and ir_path.is_file():
-                    _runs[session_id]["exemplar_feedback"] = record_exemplar_feedback(
-                        used_ids, _failure_modes_from_ir(ir_path), pack=playbook.parent
+                    _update_run(
+                        session_id,
+                        exemplar_feedback=record_exemplar_feedback(
+                            used_ids, _failure_modes_from_ir(ir_path), pack=playbook.parent
+                        ),
                     )
             except Exception:  # noqa: BLE001 — negative-transfer bookkeeping must not break the run
                 pass
             # P0-1 自蒸馏钩子：仅成功交付（有归档工件且无错误）才蒸馏 SKILL.md 候选；
             # 候选落 skills/_candidates/，永不自动生效，须人工批准转正（fail-closed 人工门）
-            if entry and not _runs[session_id].get("error"):
+            latest_snapshot = _get_run_snapshot(session_id) or {}
+            if entry and not latest_snapshot.get("error") and latest_snapshot.get("status") not in {"cancelled", "failed"}:
                 from openbimagent.skills.registry import builtin_skills_root, distill_candidate
 
                 candidate = distill_candidate(
@@ -275,22 +390,25 @@ def _execute_run(
                     archived_at=entry["archived_at"],
                 )
                 if candidate is not None:
-                    _runs[session_id]["skill_candidate"] = candidate.name
+                    _update_run(session_id, skill_candidate=candidate.name)
         except Exception:  # noqa: BLE001 — 归档/蒸馏失败不影响运行结论
             pass
         # P1-2 hooks：run_end 观测事件（无论成败必触发）
         try:
             from openbimagent.core.hooks import default_hook_bus
 
+            end_snapshot = _get_run_snapshot(session_id) or {}
             default_hook_bus().emit(
                 "run_end",
                 session_id=session_id,
                 playbook=playbook.parent.name,
-                error=_runs[session_id].get("error") or "",
-                done_at=_runs[session_id].get("done_at") or "",
+                error=end_snapshot.get("error") or "",
+                done_at=end_snapshot.get("done_at") or "",
             )
         except Exception:  # noqa: BLE001 — hooks 故障不影响运行结论
             pass
+        with _run_lock:
+            _run_cancel_events.pop(session_id, None)
 
 
 #: 离线 IFC 交付产物（build_ifc_ids_package 固定文件名；进归档与工件白名单，前端可下载）
@@ -377,12 +495,25 @@ def _archive_root(pack: Path) -> Path:
 def _load_municipal_state(session_id: str) -> dict[str, Any] | None:
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session_id):
         return None
-    path = _sessions_dir() / "municipal" / session_id / "state.json"
+    candidates = [_sessions_dir() / "municipal" / session_id / "state.json"]
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return None
-    return data if isinstance(data, dict) else None
+        from openbimagent.server.municipal_workflow import get_default_workflow_store
+
+        store_path = get_default_workflow_store()._path(session_id)
+        if store_path not in candidates:
+            candidates.append(store_path)
+    except Exception:  # noqa: BLE001 — workflow store 不可用时仅检查默认路径
+        pass
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
 
 
 def _failure_modes_from_ir(ir_path: Path) -> set[str]:
@@ -637,40 +768,99 @@ def retrieve_municipal_ontology_recipes(state: dict[str, Any], base_dir: Path | 
     return retrieve_ontology_recipes((state or {}).get("candidate") or {}, issues, base_dir=base_dir, top_k=3)
 
 
-def _archive_run_artifacts(playbook: Path, session_id: str, brief: str, out_dir: Path) -> dict[str, Any] | None:
-    """P2 素材积累：交付工件只增不改地归档进 Domain Pack assets/auto_archive/<session>/。
+def _archive_run_artifacts(
+    playbook: Path,
+    session_id: str,
+    brief: str,
+    out_dir: Path,
+    *,
+    municipal_state: dict[str, Any] | None = None,
+    extra_files: list[Path] | None = None,
+) -> dict[str, Any] | None:
+    """P2 素材积累：交付工件归档进 Domain Pack assets/auto_archive/<session>/ 并按 session_id upsert index.json。
 
-    设计：纯增量（不写回 knowledge/ 受信任规则）；目录经 .gitignore 忽略；
-    index.json 记录每次归档（session/时间/文件清单/sha256），供 researcher 角色后续引用。
-    返回本次归档的 index 条目（无工件可归档时返回 None）。
+    设计：不写回 knowledge/ 受信任规则；支持从 run out_dir 或 municipal state 关联的 IFC/IDS
+    产物收集工件，并在存在有效 municipal_state 时抽取三态差分/经验记录与 Wiki 案例。
+    无任何工件且无 municipal_state 时返回 None。
     """
     import hashlib
 
     pack = playbook.parent
     archive_root = _archive_root(pack)
     dest_dir = archive_root / session_id
-    copied: list[dict[str, Any]] = []
+    state = municipal_state if municipal_state is not None else _load_municipal_state(session_id)
+
+    sources: list[tuple[str, Path]] = []
+    seen_names: set[str] = set()
     for name in _ARCHIVE_FILES:
         src = out_dir / name
-        if not src.is_file():
-            continue
+        if src.is_file():
+            sources.append((name, src))
+            seen_names.add(name)
+    for extra in extra_files or ():
+        src = Path(extra)
+        if src.is_file() and src.name not in seen_names:
+            sources.append((src.name, src))
+            seen_names.add(src.name)
+    if state is not None:
+        receipt = state.get("delivery", {}) if isinstance(state.get("delivery"), dict) else {}
+        ifc_gen = (
+            receipt.get("receipt", {}).get("ifc", {}).get("generation", {})
+            if isinstance(receipt.get("receipt"), dict)
+            else {}
+        )
+        if isinstance(ifc_gen, dict):
+            for key in ("ifc_path", "ids_path", "report_path"):
+                raw = ifc_gen.get(key)
+                if raw:
+                    src = Path(str(raw))
+                    if src.is_file() and src.name not in seen_names:
+                        sources.append((src.name, src))
+                        seen_names.add(src.name)
+
+    copied: list[dict[str, Any]] = []
+    for name, src in sources:
         dest_dir.mkdir(parents=True, exist_ok=True)
         data = src.read_bytes()
         (dest_dir / name).write_bytes(data)
         copied.append({"name": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
-    if not copied:
+    if not copied and state is None:
         return None
+    if not copied and state is not None:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        summary_payload = json.dumps(
+            {
+                "session_id": session_id,
+                "status": state.get("status"),
+                "history_count": len(state.get("history") or []),
+                "selected_candidate": state.get("selected_candidate"),
+            },
+            ensure_ascii=False,
+            indent=1,
+        ).encode("utf-8")
+        summary_name = "municipal_state_summary.json"
+        (dest_dir / summary_name).write_bytes(summary_payload)
+        copied.append(
+            {
+                "name": summary_name,
+                "size": len(summary_payload),
+                "sha256": hashlib.sha256(summary_payload).hexdigest(),
+            }
+        )
+
     dest_dir.mkdir(parents=True, exist_ok=True)
     index_path = archive_root / "index.json"
     index: list[dict[str, Any]] = []
     if index_path.is_file():
         try:
-            index = json.loads(index_path.read_text(encoding="utf-8"))
+            parsed = json.loads(index_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, list):
+                index = [item for item in parsed if isinstance(item, dict)]
         except (json.JSONDecodeError, OSError):
             index = []
     entry = {
         "session_id": session_id,
-        "brief": brief[:120],
+        "brief": (brief or str((state or {}).get("brief") or ""))[:120],
         "archived_at": datetime.now(timezone.utc).isoformat(),
         "files": copied,
     }
@@ -678,7 +868,6 @@ def _archive_run_artifacts(playbook: Path, session_id: str, brief: str, out_dir:
     diffs = {"S0_S1": [], "S1_S2": []}
     experience_record: dict[str, Any] | None = None
     try:
-        state = _load_municipal_state(session_id)
         if state is not None:
             from openbimagent.utility.state_diff import (
                 compute_candidate_state_diff,
@@ -694,7 +883,7 @@ def _archive_run_artifacts(playbook: Path, session_id: str, brief: str, out_dir:
                     s2 if s2 is not None else s1 if s1 is not None else s0,
                 )
                 experience_record = _extract_experience_record(
-                    brief, state, three, diffs["S0_S1"], diffs["S1_S2"]
+                    entry["brief"], state, three, diffs["S0_S1"], diffs["S1_S2"]
                 )
                 entry["three_state_summary"] = {
                     "requirement_revision": three.get("requirement_revision"),
@@ -721,8 +910,11 @@ def _archive_run_artifacts(playbook: Path, session_id: str, brief: str, out_dir:
                 })
             except Exception:  # noqa: BLE001 — audit failure must not break archiving
                 pass
+    index = [item for item in index if item.get("session_id") != session_id]
     index.append(entry)
-    index_path.write_text(json.dumps(index, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp_index = index_path.with_suffix(".json.tmp")
+    tmp_index.write_text(json.dumps(index, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp_index.replace(index_path)
     # BIM-Wiki-Ontology 写回链路：经验录取通过（confirm + 零硬冲突 + 交付完成）时，
     # 把同一会话编译为 Wiki 案例词条（落在 <pack>/wiki_ontology/，与本归档同包）。
     if experience_record is not None and experience_record.get("admission_verified") is True and state is not None:
@@ -737,10 +929,39 @@ def _archive_run_artifacts(playbook: Path, session_id: str, brief: str, out_dir:
                 base_dir=pack / "wiki_ontology",
             )
             entry["wiki_case"] = {key: wiki.get(key) for key in ("case_id", "markdown_path", "winning_operators", "total_cost_score")}
-            index_path.write_text(json.dumps(index, ensure_ascii=False, indent=1), encoding="utf-8")
+            index = [item for item in index if item.get("session_id") != session_id]
+            index.append(entry)
+            tmp_index.write_text(json.dumps(index, ensure_ascii=False, indent=1), encoding="utf-8")
+            tmp_index.replace(index_path)
         except Exception:  # noqa: BLE001 — Wiki 沉淀失败不影响既有归档
             pass
     return entry
+
+
+def archive_municipal_session(
+    session_id: str,
+    *,
+    playbook_path: Path | None = None,
+    state: dict[str, Any] | None = None,
+    out_dir: Path | None = None,
+    brief: str = "",
+    extra_files: list[Path] | None = None,
+) -> dict[str, Any] | None:
+    """将已验证的市政工作流会话（含 state/delivery/diff）归档进素材库并刷新索引。"""
+    resolved_playbook = (
+        Path(playbook_path)
+        if playbook_path is not None
+        else _REPO_ROOT / "domain_packs" / "municipal_utility" / "playbook.md"
+    )
+    resolved_out = Path(out_dir) if out_dir is not None else _REPO_ROOT / "out" / "runs" / session_id
+    return _archive_run_artifacts(
+        resolved_playbook,
+        session_id,
+        brief,
+        resolved_out,
+        municipal_state=state,
+        extra_files=extra_files,
+    )
 
 
 def add_runs(app: FastAPI) -> None:
@@ -856,6 +1077,8 @@ def add_runs(app: FastAPI) -> None:
             memory_fragment = default_memory_store().prompt_fragment()
             if memory_fragment:
                 enriched_context = f"{enriched_context}\n\n{memory_fragment}"
+            cancel_event = threading.Event()
+            _run_cancel_events[session_id] = cancel_event
             _runs[session_id] = {
                 "active": True,
                 "status": "active",
@@ -872,6 +1095,7 @@ def add_runs(app: FastAPI) -> None:
             thread = threading.Thread(
                 target=_execute_run,
                 args=(brief, playbook, session_id, enriched_context, effective_ws, effective_mode),
+                kwargs={"cancel_event": cancel_event},
                 daemon=True,
             )
             thread.start()
@@ -889,39 +1113,55 @@ def add_runs(app: FastAPI) -> None:
     async def run_active() -> dict:
         # 容错:超时仍 active 的 run 标记 failed(run_timeout),不留僵尸运行阻塞并发额度
         now = datetime.now(timezone.utc)
-        for r in _runs.values():
-            if r.get("active") and r.get("started_at"):
-                try:
-                    el = (now - datetime.fromisoformat(r["started_at"])).total_seconds()
-                    if el > _run_timeout_s():
-                        r.update(active=False, status="failed", error="run_timeout", done_at=now.isoformat())
-                        from openbimagent.audit import log_audit
+        timed_out: list[tuple[str | None, int]] = []
+        with _run_lock:
+            for r in _runs.values():
+                if r.get("active") and r.get("started_at"):
+                    try:
+                        el = (now - datetime.fromisoformat(r["started_at"])).total_seconds()
+                        if el > _run_timeout_s():
+                            r.update(active=False, status="failed", error="run_timeout", done_at=now.isoformat())
+                            sid = r.get("session_id")
+                            if sid and (ev := _run_cancel_events.get(str(sid))) is not None:
+                                ev.set()
+                            timed_out.append((sid, int(el)))
+                    except ValueError:
+                        pass
+            runs = [
+                dict(r)
+                for r in sorted(_runs.values(), key=lambda r: r["started_at"] or "", reverse=True)
+            ]
+        if timed_out:
+            from openbimagent.audit import log_audit
 
-                        log_audit("run_timeout", {"session": r.get("session_id"), "elapsed_s": int(el)}, "failed")
-                except ValueError:
-                    pass
-        runs = sorted(_runs.values(), key=lambda r: r["started_at"] or "", reverse=True)
+            for sid, elapsed_s in timed_out:
+                log_audit("run_timeout", {"session": sid, "elapsed_s": elapsed_s}, "failed")
         active = next((r for r in runs if r["active"]), runs[0] if runs else None)
         return {"status": "success", "runs": runs, "run": active, "max_concurrent": _max_concurrent()}
 
-    @app.post("/api/v1/runs/{session_id}/stop", summary="停止运行：拒绝其全部待决审批票据唤醒阻塞线程（在下一个审批门处中止，不杀线程）", tags=["Workbench"])
+    @app.post("/api/v1/runs/{session_id}/stop", summary="停止运行：触发 cancel_event 并拒绝全部待决审批票据", tags=["Workbench"])
     async def stop_run(session_id: str) -> JSONResponse:
         safe = "".join(c for c in session_id if c.isalnum() or c in "-_")
-        run = _runs.get(safe)
-        if run is None:
-            return JSONResponse(status_code=404, content={"status": "error", "error": f"运行不存在: {safe}"})
-        if not run.get("active"):
-            return JSONResponse(status_code=409, content={"status": "error", "error": "运行已结束，无需停止"})
+        with _run_lock:
+            run = _runs.get(safe)
+            if run is None:
+                return JSONResponse(status_code=404, content={"status": "error", "error": f"运行不存在: {safe}"})
+            if not run.get("active"):
+                return JSONResponse(status_code=409, content={"status": "error", "error": "运行已结束，无需停止"})
+            run["stop_requested"] = True
+            cancel_event = _run_cancel_events.get(safe)
+            if cancel_event is not None:
+                cancel_event.set()
         from openbimagent.server.approvals import reject_pending_for_session
 
-        run["stop_requested"] = True
         woken = reject_pending_for_session(safe)
         return JSONResponse(
             content={
                 "status": "success",
                 "session_id": safe,
                 "woken_approvals": woken,
-                "note": "已拒绝该运行全部待决票据；线程将在当前审批门处按拒绝路径退出（确定性求解中段不打断，语义安全）",
+                "cancel_signaled": cancel_event is not None,
+                "note": "已触发 cancel_event 并拒绝该运行全部待决票据；线程将在当前检查点或审批门安全退出",
             }
         )
 
@@ -988,7 +1228,9 @@ def add_runs(app: FastAPI) -> None:
     @app.delete("/api/v1/sessions/{session_id}", summary="删除会话（JSONL + index 条目 + FTS 索引行一致性清理；运行中 409）", tags=["Workbench"])
     async def delete_session(session_id: str) -> JSONResponse:
         safe = "".join(c for c in session_id if c.isalnum() or c in "-_")
-        if safe in _runs and _runs[safe].get("active"):
+        with _run_lock:
+            is_active = bool(_runs.get(safe, {}).get("active"))
+        if is_active:
             return JSONResponse(status_code=409, content={"status": "error", "error": "会话所属运行仍在进行，不能删除（先等收敛或拒绝审批门）"})
         path = _sessions_dir() / f"{safe}.jsonl"
         if not path.is_file():
@@ -1046,8 +1288,9 @@ def add_runs(app: FastAPI) -> None:
                 start_offset = 0
 
         def _is_active() -> bool:
-            run = _runs.get(safe)
-            return bool(run and run["active"])
+            with _run_lock:
+                run = _runs.get(safe)
+                return bool(run and run.get("active"))
 
         async def _guarded_follow() -> Any:
             try:

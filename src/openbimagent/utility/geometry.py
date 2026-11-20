@@ -178,3 +178,94 @@ def closest_segment_points(p: Point, q: Point, r: Point, s: Point) -> SegmentDis
     first = tuple(x + t * dx for x, dx in zip(p, d, strict=True))
     second = tuple(x + u * dx for x, dx in zip(r, e, strict=True))
     return SegmentDistance(math.dist(first, second), t, u, first, second)  # type: ignore[arg-type]
+
+
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        return None
+    return float(value)
+
+
+def solve_network_chain_geometry(
+    payload: dict[str, Any],
+    *,
+    default_diameter_mm: float = 300.0,
+) -> dict[str, Any]:
+    """Perform tolerant gravity-network elevation propagation on a raw solver_input dict.
+
+    Missing optional coordinates or slopes default to 0.0; cycles, isolated nodes,
+    or unanchored sources return ``ok=False`` without raising.
+    """
+    nodes: dict[str, dict[str, Any]] = {}
+    for item in payload.get("nodes") or []:
+        if isinstance(item, dict) and isinstance(item.get("node_id"), str):
+            nodes[item["node_id"]] = item
+    segments: list[dict[str, Any]] = [s for s in payload.get("segments") or [] if isinstance(s, dict)]
+    result: dict[str, Any] = {
+        "ok": False, "error": None, "natural_invert": {}, "outgoing_invert": {}, "segments": {},
+    }
+    if len(nodes) < 2 or not segments:
+        result["error"] = "nodes/segments 不足"
+        return result
+    incoming: dict[str, list[dict[str, Any]]] = {nid: [] for nid in nodes}
+    outgoing: dict[str, list[dict[str, Any]]] = {nid: [] for nid in nodes}
+    referenced: set[str] = set()
+    for segment in segments:
+        start, end = segment.get("start_node_id"), segment.get("end_node_id")
+        if start in nodes and end in nodes and start != end:
+            incoming[end].append(segment)
+            outgoing[start].append(segment)
+            referenced.update({start, end})
+    if referenced != set(nodes):
+        result["error"] = "存在孤立或引用未知节点"
+        return result
+    remaining = {nid: len(incoming[nid]) for nid in nodes}
+    ready = sorted(nid for nid, deg in remaining.items() if deg == 0)
+    order: list[str] = []
+    while ready:
+        current = ready.pop(0)
+        order.append(current)
+        for segment in sorted(outgoing[current], key=lambda s: str(s.get("segment_id"))):
+            child = segment["end_node_id"]
+            remaining[child] -= 1
+            if remaining[child] == 0:
+                ready.append(child)
+                ready.sort()
+    if len(order) != len(nodes):
+        result["error"] = "存在有向环路"
+        return result
+    solved: dict[str, dict[str, float]] = {}
+    for nid in order:
+        node = nodes[nid]
+        incoming_inverts = [solved[s["segment_id"]]["end_invert_m"] for s in incoming[nid] if s["segment_id"] in solved]
+        natural = min(incoming_inverts) if incoming_inverts else None
+        if natural is not None:
+            result["natural_invert"][nid] = natural
+        anchor = _finite_number(node.get("invert_anchor_m"))
+        if anchor is not None:
+            outgoing_invert = anchor
+        elif natural is not None:
+            outgoing_invert = natural
+        else:
+            result["error"] = f"源节点 {nid!r} 缺少 invert_anchor_m"
+            return result
+        result["outgoing_invert"][nid] = outgoing_invert
+        for segment in sorted(outgoing[nid], key=lambda s: str(s.get("segment_id"))):
+            start_node, end_node = nodes[segment["start_node_id"]], nodes[segment["end_node_id"]]
+            length = math.hypot(
+                (_finite_number(end_node.get("x_m")) or 0.0) - (_finite_number(start_node.get("x_m")) or 0.0),
+                (_finite_number(end_node.get("y_m")) or 0.0) - (_finite_number(start_node.get("y_m")) or 0.0),
+            )
+            slope = max(0.0, _finite_number(segment.get("design_slope")) or 0.0)
+            solved[str(segment.get("segment_id"))] = {
+                "length_m": length,
+                "start_invert_m": outgoing_invert,
+                "end_invert_m": outgoing_invert - slope * length,
+                "start_node_id": segment["start_node_id"],
+                "end_node_id": segment["end_node_id"],
+                "slope": slope,
+                "diameter_mm": _finite_number(segment.get("diameter_mm")) or default_diameter_mm,
+            }
+    result["segments"] = solved
+    result["ok"] = True
+    return result

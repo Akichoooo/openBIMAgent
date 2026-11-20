@@ -109,12 +109,15 @@ def _band_value(diameter_mm: float, bands: tuple[tuple[float, float], ...]) -> f
 
 
 def lookup_pipe_normative_limits(diameter_mm: float, surface_type: str = "driveway") -> dict[str, Any]:
-    """按管径与地表类型动态返回规范限值分档（Table-Driven Lookup）。
+    """按管径与地表类型返回规范限值与工程保守下限（严格区分规范条文与启发式下限）。
 
-    结合 ``design_limits.py``（constraints.yaml 编译产物）与本模块的分档表，
-    返回该管径的最小坡度、检查井最大间距（设计保守档 + 规范档）、最小覆土与
-    最小障碍物净距。仅当 ``diameter_mm <= 0`` 或超出 ``[150, 2000]`` 时抛出
-    ``ValueError``（unsupported_diameter）；不做任何静默回退。
+    - ``normative_min_slope`` / ``min_slope`` 严格忠于 ``constraints.yaml``：
+      仅 DN300 混凝土污水管（``MU-DRAIN-004``）具备 ``high`` / ``production`` 确定性最小坡度（0.003）；
+      DN400 在 ``MU-DRAIN-012`` 中为 ``0.0015``（``confidence="medium"``，``enforcement="review_required"``）；
+      DN500 及以上在 ``constraints.yaml`` 中明确为 ``null``（需水力计算确定，不得凭几何充数）。
+    - ``design_min_slope`` 保留工程保守下限，**仅用于候选生成与 CEGIS 修复提案**，
+      绝不提升为已核验国标强条；当前静态/几何检查不包含完整水力验算，DN400+ 保持 ``unknown``。
+    仅当 ``diameter_mm <= 0`` 或超出 ``[150, 2000]`` 时抛出 ``ValueError``（unsupported_diameter）。
     """
     try:
         diameter = float(diameter_mm)
@@ -127,14 +130,45 @@ def lookup_pipe_normative_limits(diameter_mm: float, surface_type: str = "drivew
             f"[{low:g}, {high:g}]（constraints.yaml / design_limits.py 分档）"
         )
     surface = _SURFACE_ALIASES.get(str(surface_type).strip().lower(), "driveway")
-    if diameter <= 300.0 + 1e-9:
-        min_slope, slope_rule = 0.003, "MU-DRAIN-004"
+    normative_min_slope: float | None
+    slope_confidence: str | None
+    slope_enforcement: str
+    slope_status: str
+    if math.isclose(diameter, SUPPORTED_DIAMETER_MM, abs_tol=1e-9):
+        design_min_slope = 0.003
+        normative_min_slope = 0.003
+        slope_rule = "MU-DRAIN-004"
+        slope_confidence = "high"
+        slope_enforcement = "production"
+        slope_status = "production_verified"
+    elif diameter < SUPPORTED_DIAMETER_MM - 1e-9:
+        design_min_slope = 0.003
+        normative_min_slope = None
+        slope_rule = "MU-DRAIN-012"
+        slope_confidence = None
+        slope_enforcement = "review_required"
+        slope_status = "unbanded_sub_300"
     elif diameter <= 400.0 + 1e-9:
-        min_slope, slope_rule = 0.002, "MU-DRAIN-012"
+        design_min_slope = 0.002
+        normative_min_slope = 0.0015
+        slope_rule = "MU-DRAIN-012"
+        slope_confidence = "medium"
+        slope_enforcement = "review_required"
+        slope_status = "hydraulic_review_required"
     elif diameter <= 500.0 + 1e-9:
-        min_slope, slope_rule = 0.0015, "MU-DRAIN-012"
+        design_min_slope = 0.0015
+        normative_min_slope = None
+        slope_rule = "MU-DRAIN-012"
+        slope_confidence = None
+        slope_enforcement = "review_required"
+        slope_status = "hydraulics_required_null_in_code"
     else:
-        min_slope, slope_rule = 0.0010, "MU-DRAIN-012"
+        design_min_slope = 0.0010
+        normative_min_slope = None
+        slope_rule = "MU-DRAIN-012"
+        slope_confidence = None
+        slope_enforcement = "review_required"
+        slope_status = "hydraulics_required_null_in_code"
     code_spacing: float | None = None
     code_spacing_rule: str | None = None
     try:
@@ -146,8 +180,15 @@ def lookup_pipe_normative_limits(diameter_mm: float, surface_type: str = "drivew
         code_spacing = None
     return {
         "diameter_mm": diameter,
-        "min_slope": min_slope,
+        "min_slope": normative_min_slope,
+        "normative_min_slope": normative_min_slope,
+        "design_min_slope": design_min_slope,
         "min_slope_source_rule": slope_rule,
+        "design_min_slope_source": slope_rule if slope_status == "production_verified" else "ENGINEERING-HEURISTIC-SLOPE",
+        "min_slope_confidence": slope_confidence,
+        "min_slope_enforcement": slope_enforcement,
+        "min_slope_verified_for_verdict": slope_enforcement == "production",
+        "min_slope_normative_status": slope_status,
         "max_well_spacing_m": _band_value(diameter, MAX_WELL_SPACING_DESIGN_BANDS),
         "max_well_spacing_source_rule": "MU-WELL-001（设计保守分档：DN300-600→40m，>600→50m）",
         "code_max_manhole_spacing_m": code_spacing,
@@ -162,20 +203,29 @@ def lookup_pipe_normative_limits(diameter_mm: float, surface_type: str = "drivew
 
 
 def _per_diameter_slope_limit(diameter_mm: float, context_limits: MunicipalDesignLimits) -> DesignLimit | None:
-    """按管径返回最小坡度限值：DN300 沿用冻结上下文里的 MU-DRAIN-004 条目
-    （保留调用方对冻结规则上下文的覆写能力），其余管径由 MU-DRAIN-012 分档合成。"""
+    """按管径返回规范可判定坡度限值（fail-closed，不伪造 high/production 置信度）。
+
+    - DN300 沿用冻结上下文里的 ``MU-DRAIN-004`` 条目（high/production）；
+    - DN400 取 ``MU-DRAIN-012`` 条目 ``0.0015``，但保留 ``confidence="medium"`` 与
+      ``enforcement="review_required"``（由 ``_spec_evidence`` 如实判为 ``unknown``）；
+    - DN500+（或 <300 无污水管条文）在 ``constraints.yaml`` 中为 ``null``/需水力计算，
+      如实返回 ``None``（``unknown``）。
+    """
     if math.isclose(diameter_mm, SUPPORTED_DIAMETER_MM, abs_tol=1e-9):
         return context_limits.min_slope_sewage_d300_concrete
     norm = lookup_pipe_normative_limits(diameter_mm)
+    normative_min = norm.get("normative_min_slope")
+    if normative_min is None:
+        return None
     return DesignLimit(
         rule_id="MU-DRAIN-012",
         parameter="min_slope_sewage_by_diameter",
-        limit_value=float(norm["min_slope"]),
+        limit_value=float(normative_min),
         comparison="min",
         unit="ratio",
-        source_clause="GB 50014-2021 §5.2.10 表 5.2.10（DN400 及以上由水力计算确定，此处为工程分档下限）",
-        confidence="high",
-        enforcement="production",
+        source_clause="GB 50014-2021 §5.2.10 表 5.2.10（DN400 起应由水力计算确定，constraints.yaml 仅列 medium 置信度参考值 0.0015）",
+        confidence="medium",
+        enforcement="review_required",
         source_sha256=context_limits.source_sha256,
         locator=f"constraints[rule_id=MU-DRAIN-012].value(diameter_mm={diameter_mm:g}).min_slope",
     )

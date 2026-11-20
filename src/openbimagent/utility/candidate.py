@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections.abc import Sequence
 from copy import deepcopy
 from typing import Any, Literal
 
@@ -16,7 +17,13 @@ from pydantic import Field, ValidationError, model_validator
 
 from openbimagent.utility.contracts import CompiledUtilityIR, StrictFrozenModel
 from openbimagent.utility.design_limits import MunicipalDesignLimits, compile_municipal_design_limits
-from openbimagent.utility.geometry import closest_segment_box_points, closest_segment_points, execution_geometry, resolve_dimensions
+from openbimagent.utility.geometry import (
+    closest_segment_box_points,
+    closest_segment_points,
+    execution_geometry,
+    resolve_dimensions,
+    solve_network_chain_geometry,
+)
 from openbimagent.utility.network_solver import (
     EXCEPTION_MIN_COVER_M,
     INVERT_TOLERANCE_M,
@@ -77,6 +84,104 @@ class UtilityIssue(StrictFrozenModel):
 CHECK_SCOPE = ("input_valid", "diameter_in_spec", "slope_in_spec", "cover_depth_in_spec", "manhole_spacing_in_spec", "clash_free", "pipe_geometry_known", "network_geometry_in_spec", "physical_obstacle_clearance")
 
 
+class CoverExceptionApproval(StrictFrozenModel):
+    """浅埋满包混凝土加固的绑定式人工技术例外审批记录（缺一不可，不可伪造）。"""
+
+    protocol_version: Literal["1.0"] = "1.0"
+    approval_id: str = Field(min_length=1, max_length=256)
+    candidate_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    rule_context_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    rule_id: Literal["MU-ELEV-001", "MU-ELEV-002"]
+    segment_ids: tuple[str, ...] = Field(min_length=1)
+    surface_contexts: tuple[Literal["driveway", "sidewalk"], ...] = Field(min_length=1)
+    protection_measure: Literal["concrete_encasement"] = "concrete_encasement"
+    approved_min_cover_m: float = Field(ge=EXCEPTION_MIN_COVER_M, lt=0.7)
+    status: Literal["pending", "approved", "rejected", "revoked"] = "pending"
+    approver_id: str = Field(min_length=1, max_length=256)
+    rationale: str = Field(min_length=1, max_length=2048)
+
+    @model_validator(mode="after")
+    def _validate_non_blank_and_floor(self) -> "CoverExceptionApproval":
+        for field_name in ("approval_id", "approver_id", "rationale"):
+            if not getattr(self, field_name).strip():
+                raise ValueError(f"CoverExceptionApproval.{field_name} 不得为空白")
+        if any(not sid.strip() for sid in self.segment_ids):
+            raise ValueError("CoverExceptionApproval.segment_ids 不得包含空白")
+        if self.rule_id == "MU-ELEV-002" and "sidewalk" in self.surface_contexts and self.approved_min_cover_m >= 0.6:
+            raise ValueError("人行道 MU-ELEV-002 特批覆土下限必须小于 0.6m")
+        return self
+
+
+def build_cover_exception_approval(
+    candidate: UtilityCandidate | dict[str, Any],
+    *,
+    approval_id: str,
+    rule_id: Literal["MU-ELEV-001", "MU-ELEV-002"] = "MU-ELEV-001",
+    segment_ids: Sequence[str],
+    surface_contexts: Sequence[Literal["driveway", "sidewalk"]] = ("driveway",),
+    approved_min_cover_m: float = EXCEPTION_MIN_COVER_M,
+    approver_id: str,
+    rationale: str,
+    rule_context: FrozenRuleContext | dict[str, Any] | None = None,
+    status: Literal["pending", "approved", "rejected", "revoked"] = "approved",
+) -> CoverExceptionApproval:
+    """构造严格绑定当前候选哈希、冻结规则哈希、规则与适用范围的特批记录。"""
+    draft = candidate if isinstance(candidate, UtilityCandidate) else UtilityCandidate(solver_input=deepcopy(_solver_payload(candidate)))
+    context = freeze_rule_context() if rule_context is None else FrozenRuleContext.model_validate(rule_context)
+    return CoverExceptionApproval(
+        approval_id=approval_id,
+        candidate_sha256=draft.canonical_sha256(),
+        rule_context_sha256=context.canonical_sha256(),
+        rule_id=rule_id,
+        segment_ids=tuple(segment_ids),
+        surface_contexts=tuple(surface_contexts),
+        approved_min_cover_m=approved_min_cover_m,
+        status=status,
+        approver_id=approver_id,
+        rationale=rationale,
+    )
+
+
+def _match_cover_exception_approval(
+    *,
+    approvals: tuple[CoverExceptionApproval, ...],
+    candidate_sha256: str,
+    rule_context_sha256: str,
+    rule_id: str,
+    segment_id: str,
+    raw_seg: dict[str, Any],
+    measured_value: float | str | bool | None,
+) -> CoverExceptionApproval | None:
+    if raw_seg.get("protection_measure") != "concrete_encasement":
+        return None
+    if not isinstance(measured_value, (int, float)) or isinstance(measured_value, bool):
+        return None
+    measured = float(measured_value)
+    if not math.isfinite(measured) or measured < EXCEPTION_MIN_COVER_M - 1e-9:
+        return None
+    surface = str(raw_seg.get("surface_context") or "")
+    claimed_id = str(raw_seg.get("exception_approval_id") or "").strip()
+    for approval in approvals:
+        if approval.status != "approved":
+            continue
+        if approval.candidate_sha256 != candidate_sha256:
+            continue
+        if approval.rule_context_sha256 != rule_context_sha256:
+            continue
+        if approval.rule_id != rule_id:
+            continue
+        if segment_id not in approval.segment_ids:
+            continue
+        if surface not in approval.surface_contexts:
+            continue
+        if claimed_id and claimed_id != approval.approval_id:
+            continue
+        floor = max(EXCEPTION_MIN_COVER_M, float(approval.approved_min_cover_m))
+        if measured >= floor - 1e-9:
+            return approval
+    return None
+
+
 class CandidateValidationResult(StrictFrozenModel):
     protocol_version: Literal["1.0"] = "1.0"
     candidate_sha256: str
@@ -93,9 +198,20 @@ def _pointer(loc: tuple[Any, ...]) -> str:
     return "/" + "/".join(str(part).replace("~", "~0").replace("/", "~1") for part in loc)
 
 
-def validate_utility_candidate(candidate: UtilityCandidate | dict[str, Any], *, rule_context: FrozenRuleContext | dict[str, Any] | None = None) -> CandidateValidationResult:
+def validate_utility_candidate(
+    candidate: UtilityCandidate | dict[str, Any],
+    *,
+    rule_context: FrozenRuleContext | dict[str, Any] | None = None,
+    exception_approvals: Sequence[CoverExceptionApproval | dict[str, Any]] | None = None,
+) -> CandidateValidationResult:
     draft = candidate if isinstance(candidate, UtilityCandidate) else UtilityCandidate.model_validate(candidate)
     context = freeze_rule_context() if rule_context is None else FrozenRuleContext.model_validate(rule_context)
+    approvals = tuple(
+        item if isinstance(item, CoverExceptionApproval) else CoverExceptionApproval.model_validate(item)
+        for item in (exception_approvals or ())
+    )
+    candidate_sha = draft.canonical_sha256()
+    context_sha = context.canonical_sha256()
     issues: list[UtilityIssue] = []
     compiled = None
     try:
@@ -118,6 +234,11 @@ def validate_utility_candidate(candidate: UtilityCandidate | dict[str, Any], *, 
             issues.append(UtilityIssue(issue_id="solver-contract", rule_id="NETWORK-CONTRACT", check_name="input_valid", status="fail", severity="error", detail=str(exc)))
         if compiled is not None:
             segment_indices = {segment.segment_id: index for index, segment in enumerate(request.segments)}
+            raw_segments_by_id = {
+                str(seg.get("segment_id")): seg
+                for seg in (draft.solver_input.get("segments") or [])
+                if isinstance(seg, dict)
+            }
             for item in compiled.evidence:
                 index = segment_indices.get(item.subject_id)
                 base = f"/segments/{index}" if index is not None else None
@@ -128,6 +249,53 @@ def validate_utility_candidate(candidate: UtilityCandidate | dict[str, Any], *, 
                 evidence = item.model_dump(mode="json")
                 if item.check_name == "clash_free":
                     evidence["clearance_metric"] = "normative_horizontal_surface_clearance"
+                raw_seg = raw_segments_by_id.get(item.subject_id) or {}
+                raw_constraints = draft.solver_input.get("constraints")
+                if item.check_name == "cover_depth_in_spec" and item.status.value == "fail":
+                    allow_proposal = (
+                        isinstance(raw_constraints, dict)
+                        and raw_constraints.get("allow_exception_approval") is True
+                    )
+                    protection_implemented = raw_seg.get("protection_measure") == "concrete_encasement"
+                    within_floor = (
+                        isinstance(item.measured_value, (int, float))
+                        and not isinstance(item.measured_value, bool)
+                        and math.isfinite(float(item.measured_value))
+                        and float(item.measured_value) >= EXCEPTION_MIN_COVER_M - 1e-9
+                    )
+                    matched_approval = _match_cover_exception_approval(
+                        approvals=approvals,
+                        candidate_sha256=candidate_sha,
+                        rule_context_sha256=context_sha,
+                        rule_id=item.rule_id,
+                        segment_id=item.subject_id,
+                        raw_seg=raw_seg,
+                        measured_value=item.measured_value,
+                    )
+                    approved = matched_approval is not None
+                    if approved:
+                        approval_status = "approved"
+                    elif protection_implemented and within_floor:
+                        approval_status = "pending_approval"
+                    elif allow_proposal and within_floor:
+                        approval_status = "proposal_allowed"
+                    else:
+                        approval_status = "not_applicable"
+                    evidence["allow_exception_proposal"] = allow_proposal
+                    evidence["protection_implemented"] = protection_implemented
+                    evidence["protection_measure"] = raw_seg.get("protection_measure")
+                    evidence["exception_floor_m"] = EXCEPTION_MIN_COVER_M
+                    evidence["exception_approved"] = approved
+                    evidence["exception_applied"] = approved
+                    evidence["exception_approval_status"] = approval_status
+                    evidence["exception_approval_id"] = (
+                        matched_approval.approval_id if matched_approval is not None else None
+                    )
+                    if matched_approval is not None:
+                        evidence["approved_min_cover_m"] = matched_approval.approved_min_cover_m
+                        evidence["approver_id"] = matched_approval.approver_id
+                    elif raw_seg.get("exception_approval_id"):
+                        evidence["claimed_exception_approval_id"] = raw_seg.get("exception_approval_id")
                 issues.append(UtilityIssue(issue_id=item.evidence_id, object_ids=(item.subject_id,), rule_id=item.rule_id, check_name=item.check_name, status=item.status.value, severity="info" if item.status.value == "pass" or item.check_name not in CHECK_SCOPE else "error", detail=item.detail, measured_value=item.measured_value, required_value=item.limit_value, unit=item.unit, evidence=evidence, field_path=paths[0] if len(paths) == 1 else None, repairable_parameters=paths))
             for segment in compiled.segments:
                 try:
@@ -140,7 +308,10 @@ def validate_utility_candidate(candidate: UtilityCandidate | dict[str, Any], *, 
             for crossing in graph.find_crossings(connection_exemptions_m=connection_radii):
                 issues.append(UtilityIssue(issue_id=f"pair-{crossing.segment_a}-{crossing.segment_b}", object_ids=(crossing.segment_a, crossing.segment_b), rule_id="PHYSICAL-NONOVERLAP", check_name="network_geometry_in_spec", status=crossing.status, severity="info" if crossing.status == "pass" else "error", detail=crossing.detail, measured_value=crossing.surface_clearance_m, required_value=0.0, unit="m", evidence={"axis_distance_3d_m": crossing.euclidean_min_distance_m, "horizontal_axis_distance_m": crossing.horizontal_distance_m, "connection_radii_m": connection_radii}))
             issues.extend(_physical_obstacle_issues(compiled, request.collision_context))
-    executable = compiled is not None and not any(item.status != "pass" and item.check_name in CHECK_SCOPE for item in issues)
+    executable = compiled is not None and not any(
+        item.status != "pass" and item.check_name in CHECK_SCOPE and not (item.evidence or {}).get("exception_applied")
+        for item in issues
+    )
     return CandidateValidationResult(candidate_sha256=draft.canonical_sha256(), compiled_ir=compiled, issues=tuple(issues), rule_context=context, rule_context_sha256=context.canonical_sha256(), executable=executable)
 
 
@@ -259,14 +430,14 @@ def path_is_locked(path: str, locked_paths: tuple[str, ...] | list[str]) -> bool
 # 三级刚柔约束体系：
 #   Tier 1（硬红线）—— 冻结规则上下文中的国标限值（最小坡度/覆土/井距/净距），
 #       由 ``validate_utility_candidate`` 失败关闭判定，任何自动修复不得放宽；
-#   Tier 2（国标受控特批）—— 满包混凝土加固（concrete_encasement）或显式
-#       ``constraints.allow_exception_approval`` 授权时，最小覆土红线可从 0.7m
-#       受控放宽至 0.45m，且必须携带 exception_approval_id 举证；
+#   Tier 2（国标受控特批）—— 区分三态：
+#       (1) allow_exception_approval：仅授权提出满包混凝土加固方案；
+#       (2) protection_measure == concrete_encasement：已落实工程加固方案但仍保持待审；
+#       (3) exception_applied == True：仅当提供绑定当前候选哈希、规则上下文哈希、
+#           规则 ID、管段 ID 与地面适用范围的 ``CoverExceptionApproval(status="approved")`` 时成立；
+#           缺失绑定审批时保持 ``pending_approval`` 且 ``executable=False``。
 #   Tier 3（工程偏好）—— 不违反 Tier 1/2 的前提下按 ``compute_engineering_cost``
 #       的 J(S) 综合造价做帕累托比选（土方 vs 材料 vs 井数）。
-
-DEFAULT_EXCEPTION_APPROVAL_ID = "EXC-MU-ELEV-001-ENCASEMENT"
-"""Tier-2 特批默认票据号（可被 segment.exception_approval_id 覆盖）。"""
 
 SANDBOX_OPERATORS: tuple[str, ...] = (
     "op_slope_regrade",
@@ -302,90 +473,8 @@ def _finite(value: Any) -> float | None:
 
 
 def _solve_network_geometry(payload: dict[str, Any]) -> dict[str, Any]:
-    """对裸 solver_input dict 做与 Network Solver 同构的宽容标高传播。
-
-    与 Pydantic 失败关闭路径不同，本函数用于造价/修复沙箱：缺字段按 0 处理、
-    环或断图如实返回 ``ok=False``，绝不抛出。返回结构::
-
-        {"ok": bool, "error": str | None,
-         "natural_invert": {node_id: min 来管管底},
-         "outgoing_invert": {node_id: 出流管底},
-         "segments": {segment_id: {"length_m", "start_invert_m", "end_invert_m",
-                                   "start_node_id", "end_node_id", "slope", "diameter_mm"}}}
-    """
-    nodes: dict[str, dict[str, Any]] = {}
-    for item in payload.get("nodes") or []:
-        if isinstance(item, dict) and isinstance(item.get("node_id"), str):
-            nodes[item["node_id"]] = item
-    segments: list[dict[str, Any]] = [s for s in payload.get("segments") or [] if isinstance(s, dict)]
-    result: dict[str, Any] = {
-        "ok": False, "error": None, "natural_invert": {}, "outgoing_invert": {}, "segments": {},
-    }
-    if len(nodes) < 2 or not segments:
-        result["error"] = "nodes/segments 不足"
-        return result
-    incoming: dict[str, list[dict[str, Any]]] = {nid: [] for nid in nodes}
-    outgoing: dict[str, list[dict[str, Any]]] = {nid: [] for nid in nodes}
-    referenced: set[str] = set()
-    for segment in segments:
-        start, end = segment.get("start_node_id"), segment.get("end_node_id")
-        if start in nodes and end in nodes and start != end:
-            incoming[end].append(segment)
-            outgoing[start].append(segment)
-            referenced.update({start, end})
-    if referenced != set(nodes):
-        result["error"] = "存在孤立或引用未知节点"
-        return result
-    remaining = {nid: len(incoming[nid]) for nid in nodes}
-    ready = sorted(nid for nid, deg in remaining.items() if deg == 0)
-    order: list[str] = []
-    while ready:
-        current = ready.pop(0)
-        order.append(current)
-        for segment in sorted(outgoing[current], key=lambda s: str(s.get("segment_id"))):
-            child = segment["end_node_id"]
-            remaining[child] -= 1
-            if remaining[child] == 0:
-                ready.append(child)
-                ready.sort()
-    if len(order) != len(nodes):
-        result["error"] = "存在有向环路"
-        return result
-    solved: dict[str, dict[str, float]] = {}
-    for nid in order:
-        node = nodes[nid]
-        incoming_inverts = [solved[s["segment_id"]]["end_invert_m"] for s in incoming[nid] if s["segment_id"] in solved]
-        natural = min(incoming_inverts) if incoming_inverts else None
-        if natural is not None:
-            result["natural_invert"][nid] = natural
-        anchor = _finite(node.get("invert_anchor_m"))
-        if anchor is not None:
-            outgoing_invert = anchor
-        elif natural is not None:
-            outgoing_invert = natural
-        else:
-            result["error"] = f"源节点 {nid!r} 缺少 invert_anchor_m"
-            return result
-        result["outgoing_invert"][nid] = outgoing_invert
-        for segment in sorted(outgoing[nid], key=lambda s: str(s.get("segment_id"))):
-            start_node, end_node = nodes[segment["start_node_id"]], nodes[segment["end_node_id"]]
-            length = math.hypot(
-                (_finite(end_node.get("x_m")) or 0.0) - (_finite(start_node.get("x_m")) or 0.0),
-                (_finite(end_node.get("y_m")) or 0.0) - (_finite(start_node.get("y_m")) or 0.0),
-            )
-            slope = max(0.0, _finite(segment.get("design_slope")) or 0.0)
-            solved[str(segment.get("segment_id"))] = {
-                "length_m": length,
-                "start_invert_m": outgoing_invert,
-                "end_invert_m": outgoing_invert - slope * length,
-                "start_node_id": segment["start_node_id"],
-                "end_node_id": segment["end_node_id"],
-                "slope": slope,
-                "diameter_mm": _finite(segment.get("diameter_mm")) or SUPPORTED_DIAMETER_MM,
-            }
-    result["segments"] = solved
-    result["ok"] = True
-    return result
+    """对裸 solver_input dict 做与 Network Solver 同构的宽容标高传播。"""
+    return solve_network_chain_geometry(payload, default_diameter_mm=SUPPORTED_DIAMETER_MM)
 
 
 def _segment_crown_offset_m(segment: dict[str, Any]) -> float | None:
@@ -532,63 +621,110 @@ def compute_engineering_cost(candidate: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _exception_eligible(payload: dict[str, Any], segment: dict[str, Any] | None) -> bool:
-    flags = payload.get("constraints")
-    if isinstance(flags, dict) and flags.get("allow_exception_approval") is True:
-        return True
-    return segment is not None and segment.get("protection_measure") == "concrete_encasement"
+def _engineering_slope_deficit_count(payload: dict[str, Any]) -> int:
+    """统计尚无高置信国标坡度定值且低于工程保守下限（design_min_slope）的管段数，仅用于沙箱提案排序。"""
+    count = 0
+    for segment in payload.get("segments") or []:
+        if not isinstance(segment, dict):
+            continue
+        slope = _finite(segment.get("design_slope"))
+        diameter = _finite(segment.get("diameter_mm"))
+        if slope is None or diameter is None:
+            continue
+        try:
+            norm = lookup_pipe_normative_limits(diameter)
+        except ValueError:
+            continue
+        if not norm.get("min_slope_verified_for_verdict") and slope < float(norm["design_min_slope"]) - 1e-12:
+            count += 1
+    return count
 
 
-def check_candidate_state(candidate: dict[str, Any], *, rule_context: FrozenRuleContext | dict[str, Any] | None = None) -> dict[str, Any]:
-    """带 Tier-2 受控特批标注的候选状态体检（沙箱与账本的统一评分入口）。
+def _sandbox_progress_key(report: dict[str, Any]) -> tuple[int, int, int, int]:
+    """沙箱改进判断与排序的主序：裸违约 -> 碰撞 -> 已加固待审 -> 工程启发式坡度不足。"""
+    return (
+        int(report.get("unmitigated_violation_count", report["violation_count"])),
+        int(report["hard_clash_count"]),
+        int(report.get("pending_exception_count", 0)),
+        int(report.get("engineering_slope_deficit_count", 0)),
+    )
 
-    返回字段：``issues``（含 ``exception_applied`` 标注）、``violation_count``
-    （扣除特批豁免后的硬违规数）、``hard_clash_count``（碰撞类硬违规数）、
-    ``executable``（仍以确定性校验器为唯一工程判定权威）、``engineering_cost``。
+
+def check_candidate_state(
+    candidate: dict[str, Any],
+    *,
+    rule_context: FrozenRuleContext | dict[str, Any] | None = None,
+    exception_approvals: Sequence[CoverExceptionApproval | dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """与 ``validate_utility_candidate`` 统一真值的候选状态体检入口。
+
+    - 未提供绑定当前候选哈希、规则上下文哈希、规则、管段与适用范围的
+      ``CoverExceptionApproval(status="approved")`` 时，即使落实了
+      ``concrete_encasement`` 也只计为已加固待审（``pending_exception_count``），
+      ``exception_applied`` 保持 ``False``、``executable`` 保持 ``False``，
+      且覆土失败仍如实计入 ``violation_count``。
+    - ``unmitigated_violation_count`` 与 ``engineering_slope_deficit_count``
+      仅供 CEGIS 沙箱区分拟定/保守改进与无作为，绝不掩盖 ``unknown`` 或未批准事实。
     """
     payload = _solver_payload(candidate)
     context = freeze_rule_context() if rule_context is None else FrozenRuleContext.model_validate(rule_context)
-    result = validate_utility_candidate(UtilityCandidate(solver_input=deepcopy(payload)), rule_context=context)
-    segments_by_id = {str(s.get("segment_id")): s for s in payload.get("segments") or [] if isinstance(s, dict)}
+    result = validate_utility_candidate(
+        UtilityCandidate(solver_input=deepcopy(payload)),
+        rule_context=context,
+        exception_approvals=exception_approvals,
+    )
     issues: list[dict[str, Any]] = []
     violation_count = 0
     hard_clash_count = 0
     exception_applied = False
     pending_exception_count = 0
-    global_flag = isinstance(payload.get("constraints"), dict) and payload["constraints"].get("allow_exception_approval") is True
+    protection_implemented_count = 0
     for issue in result.issues:
         item = issue.model_dump(mode="json")
-        if (
-            item.get("status") == "fail"
-            and item.get("check_name") == "cover_depth_in_spec"
-            and isinstance(item.get("measured_value"), (int, float))
-            and not isinstance(item.get("measured_value"), bool)
-        ):
-            segment = next((segments_by_id[oid] for oid in item.get("object_ids", ()) if oid in segments_by_id), None)
-            measured = float(item["measured_value"])
-            if _exception_eligible(payload, segment) and measured >= EXCEPTION_MIN_COVER_M - 1e-9:
-                item["exception_applied"] = True
-                item["exception_floor_m"] = EXCEPTION_MIN_COVER_M
-                item["protection_measure"] = "concrete_encasement"
-                item["exception_approval_id"] = (
-                    (segment or {}).get("exception_approval_id") or DEFAULT_EXCEPTION_APPROVAL_ID
-                )
+        ev = item.get("evidence") or {}
+        if item.get("status") == "fail" and item.get("check_name") == "cover_depth_in_spec":
+            for key in (
+                "allow_exception_proposal",
+                "protection_implemented",
+                "protection_measure",
+                "exception_floor_m",
+                "exception_approved",
+                "exception_applied",
+                "exception_approval_status",
+                "exception_approval_id",
+            ):
+                if key in ev:
+                    item[key] = ev[key]
+            if ev.get("protection_implemented"):
+                protection_implemented_count += 1
+            if ev.get("exception_applied"):
                 exception_applied = True
-                if global_flag and (segment or {}).get("protection_measure") != "concrete_encasement":
-                    pending_exception_count += 1
+            measured = item.get("measured_value")
+            within_floor = (
+                isinstance(measured, (int, float))
+                and not isinstance(measured, bool)
+                and float(measured) >= EXCEPTION_MIN_COVER_M - 1e-9
+            )
+            if ev.get("protection_implemented") and within_floor and not ev.get("exception_applied"):
+                pending_exception_count += 1
         is_violation = item.get("status") == "fail" and item.get("severity") != "info" and not item.get("exception_applied")
         if is_violation:
             violation_count += 1
             if item.get("check_name") in CLASH_CHECK_NAMES:
                 hard_clash_count += 1
         issues.append(item)
+    unknown_count = sum(1 for item in issues if item.get("status") == "unknown" and item.get("severity") != "info")
+    unmitigated_violation_count = max(0, violation_count - pending_exception_count)
     return {
         "issues": issues,
         "violation_count": violation_count,
+        "unmitigated_violation_count": unmitigated_violation_count,
         "hard_clash_count": hard_clash_count,
-        "unknown_count": sum(1 for item in issues if item.get("status") == "unknown" and item.get("severity") != "info"),
+        "unknown_count": unknown_count,
         "exception_applied": exception_applied,
         "pending_exception_count": pending_exception_count,
+        "protection_implemented_count": protection_implemented_count,
+        "engineering_slope_deficit_count": _engineering_slope_deficit_count(payload),
         "executable": bool(result.executable),
         "candidate_sha256": result.candidate_sha256,
         "engineering_cost": compute_engineering_cost(payload),
@@ -620,13 +756,25 @@ def _op_slope_regrade(payload: dict[str, Any], *, context: FrozenRuleContext, lo
             limit, rule_id, provenance = slope_limit.limit_value, slope_limit.rule_id, slope_limit.provenance()
         else:
             norm = lookup_pipe_normative_limits(diameter)
-            limit, rule_id = float(norm["min_slope"]), str(norm["min_slope_source_rule"])
-            provenance = f"限值来源=动态查表 {rule_id} 分档（constraints.yaml MU-DRAIN-012 管径序列）"
+            limit = float(norm["design_min_slope"])
+            rule_id = str(norm["design_min_slope_source"])
+            if norm.get("min_slope_verified_for_verdict"):
+                provenance = f"限值来源={rule_id}"
+            else:
+                provenance = (
+                    f"限值来源={rule_id}（工程保守下限，仅用于候选修复；"
+                    f"{norm['min_slope_source_rule']} 仍需水力计算复核）"
+                )
         path = f"/segments/{index}/design_slope"
         if value < limit - 1e-12 and not path_is_locked(path, locked_paths):
+            reason = (
+                f"{rule_id}: raise slope to verified minimum; {provenance}"
+                if math.isclose(diameter, SUPPORTED_DIAMETER_MM, abs_tol=1e-9)
+                else f"{rule_id}: raise slope to conservative design target; {provenance}"
+            )
             patches.append({
                 "path": path, "old_value": value, "value": limit,
-                "reason": f"{rule_id}: raise slope to verified minimum; {provenance}",
+                "reason": reason,
             })
             segment["design_slope"] = limit
             regraded = True
@@ -642,7 +790,7 @@ def _op_slope_regrade(payload: dict[str, Any], *, context: FrozenRuleContext, lo
                 if (
                     anchor is not None
                     and natural is not None
-                    and anchor > natural + INVERT_TOLERANCE
+                    and anchor > natural + INVERT_TOLERANCE_M
                     and not path_is_locked(path, locked_paths)
                 ):
                     patches.append({
@@ -925,7 +1073,7 @@ def _try_detour_offsets(payload: dict[str, Any], segment: dict[str, Any], obstac
         try:
             min_slope = float(lookup_pipe_normative_limits(
                 _finite(segment.get("diameter_mm")) or SUPPORTED_DIAMETER_MM
-            )["min_slope"])
+            )["design_min_slope"])
         except ValueError:
             min_slope = 0.0
         adjusted = max(adjusted, min_slope)
@@ -1095,13 +1243,12 @@ def _op_concrete_encasement_exception(payload: dict[str, Any], *, context: Froze
         ) - crown
         if EXCEPTION_MIN_COVER_M - 1e-9 <= cover < float(norm["min_cover_m"]) - 1e-9:
             segment["protection_measure"] = "concrete_encasement"
-            segment["exception_approval_id"] = DEFAULT_EXCEPTION_APPROVAL_ID
             touched = True
     if not touched:
         return []
     return [_patches_for_list_replacement(
         "/segments", original_segments, payload["segments"],
-        f"op_concrete_encasement_exception: 节点高程受限浅埋管段挂载满包混凝土加固特批（覆土受控放宽至 {EXCEPTION_MIN_COVER_M:g}m，票据 {DEFAULT_EXCEPTION_APPROVAL_ID}）",
+        f"op_concrete_encasement_exception: 节点高程受限浅埋管段拟定满包混凝土加固方案（覆土深度 >= {EXCEPTION_MIN_COVER_M:g}m，需绑定人工技术例外审批后方可执行）",
     )]
 
 
@@ -1120,11 +1267,13 @@ def evaluate_repair_sandbox(
     operator_priority: list[str] | None = None,
     rule_context: FrozenRuleContext | dict[str, Any] | None = None,
     locked_paths: tuple[str, ...] | list[str] = (),
+    exception_approvals: Sequence[CoverExceptionApproval | dict[str, Any]] | None = None,
+    max_operator_trials: int | None = None,
 ) -> dict[str, Any]:
-    """CEGIS 多分支拓扑沙箱：并行推演 5 大算子并按帕累托字典序选出胜出方案。
+    """CEGIS 多分支拓扑沙箱：按计算预算推演算子并按帕累托字典序选出胜出方案。
 
-    选择键为 ``(violation_count, hard_clash_count, total_cost_score)`` 字典序最小；
-    同分时按 ``operator_priority``（缺省 SANDBOX_OPERATORS）与补丁数决出。
+    选择键为 ``(_sandbox_progress_key, total_cost_score, priority, patch_count)`` 最小；
+    ``max_operator_trials`` 可显式限制仅评估前 K 个优先算子（默认 ``None`` 全量评估）。
     沙箱内全部深拷贝推演，绝不改动传入候选。返回完整帕累托账本。
     """
     payload0 = deepcopy(_solver_payload(candidate))
@@ -1132,11 +1281,17 @@ def evaluate_repair_sandbox(
     priority = list(operator_priority) if operator_priority else list(SANDBOX_OPERATORS)
     ordered_names = [name for name in priority if name in _OPERATORS]
     ordered_names += [name for name in SANDBOX_OPERATORS if name not in ordered_names]
+    if max_operator_trials is not None:
+        if int(max_operator_trials) < 1:
+            raise ValueError(f"max_operator_trials 必须 >= 1，得到 {max_operator_trials!r}")
+        ordered_names = ordered_names[: int(max_operator_trials)]
 
     def run_operator(name: str, work: dict[str, Any]) -> list[dict[str, Any]]:
         return _OPERATORS[name](work, context=context, locked_paths=locked_paths)
 
-    baseline_report = check_candidate_state(payload0, rule_context=context)
+    baseline_report = check_candidate_state(
+        payload0, rule_context=context, exception_approvals=exception_approvals
+    )
     branches: list[tuple[str, dict[str, Any], list[dict[str, Any]]]] = []
     for name in ordered_names:
         work = deepcopy(payload0)
@@ -1144,55 +1299,65 @@ def evaluate_repair_sandbox(
         if patches:
             branches.append((name, work, patches))
     regrade = "op_slope_regrade"
-    regrade_work = deepcopy(payload0)
-    regrade_patches = run_operator(regrade, regrade_work)
-    if regrade_patches:
-        for name in ordered_names:
-            if name == regrade:
-                continue
-            work = deepcopy(regrade_work)
-            extra = run_operator(name, work)
-            if extra:
-                branches.append((f"{regrade}+{name}", work, [*deepcopy(regrade_patches), *extra]))
+    if regrade in ordered_names:
+        regrade_work = deepcopy(payload0)
+        regrade_patches = run_operator(regrade, regrade_work)
+        if regrade_patches:
+            for name in ordered_names:
+                if name == regrade:
+                    continue
+                work = deepcopy(regrade_work)
+                extra = run_operator(name, work)
+                if extra:
+                    branches.append((f"{regrade}+{name}", work, [*deepcopy(regrade_patches), *extra]))
 
     proposals: list[dict[str, Any]] = []
     for name, work, patches in branches:
-        report = check_candidate_state(work, rule_context=context)
+        report = check_candidate_state(
+            work, rule_context=context, exception_approvals=exception_approvals
+        )
         proposals.append({
             "operator_name": name,
             "violation_count": report["violation_count"],
+            "unmitigated_violation_count": report["unmitigated_violation_count"],
             "hard_clash_count": report["hard_clash_count"],
+            "unknown_count": report["unknown_count"],
             "pending_exception_count": report.get("pending_exception_count", 0),
+            "engineering_slope_deficit_count": report.get("engineering_slope_deficit_count", 0),
             "total_cost_score": report["engineering_cost"]["total_cost_score"],
             "exception_applied": report["exception_applied"],
+            "executable": report["executable"],
             "engineering_cost": report["engineering_cost"],
             "patches": deepcopy(patches),
         })
     proposals.sort(key=lambda item: (
-        item["violation_count"], item["hard_clash_count"], item["pending_exception_count"],
+        *_sandbox_progress_key(item),
         item["total_cost_score"],
         ordered_names.index(item["operator_name"].split("+")[0]) if item["operator_name"].split("+")[0] in ordered_names else len(ordered_names),
         len(item["patches"]),
     ))
     baseline = {
         "violation_count": baseline_report["violation_count"],
+        "unmitigated_violation_count": baseline_report["unmitigated_violation_count"],
         "hard_clash_count": baseline_report["hard_clash_count"],
+        "unknown_count": baseline_report["unknown_count"],
         "pending_exception_count": baseline_report.get("pending_exception_count", 0),
+        "engineering_slope_deficit_count": baseline_report.get("engineering_slope_deficit_count", 0),
         "total_cost_score": baseline_report["engineering_cost"]["total_cost_score"],
         "exception_applied": baseline_report["exception_applied"],
+        "executable": baseline_report["executable"],
         "engineering_cost": baseline_report["engineering_cost"],
     }
     winner = proposals[0] if proposals else None
-    improved = bool(winner) and (
-        (winner["violation_count"], winner["hard_clash_count"], winner["pending_exception_count"])
-        < (baseline["violation_count"], baseline["hard_clash_count"], baseline["pending_exception_count"])
-    )
+    improved = bool(winner) and (_sandbox_progress_key(winner) < _sandbox_progress_key(baseline))
     return {
         "baseline": baseline,
         "pareto_proposals": proposals,
         "winning_operator": winner["operator_name"] if improved and winner else None,
         "winner_patches": deepcopy(winner["patches"]) if improved and winner else [],
         "operator_priority_used": ordered_names,
+        "max_operator_trials": max_operator_trials,
+        "operator_trials_executed": len(ordered_names),
     }
 
 
@@ -1202,23 +1367,42 @@ def propose_candidate_repairs_with_ledger(
     operator_priority: list[str] | None = None,
     rule_context: FrozenRuleContext | dict[str, Any] | None = None,
     locked_paths: tuple[str, ...] | list[str] = (),
+    exception_approvals: Sequence[CoverExceptionApproval | dict[str, Any]] | None = None,
+    max_operator_trials: int | None = None,
 ) -> dict[str, Any]:
     """返回完整沙箱帕累托比选账本（含胜出算子与补丁）。"""
     return evaluate_repair_sandbox(
-        candidate, operator_priority=operator_priority, rule_context=rule_context, locked_paths=locked_paths
+        candidate,
+        operator_priority=operator_priority,
+        rule_context=rule_context,
+        locked_paths=locked_paths,
+        exception_approvals=exception_approvals,
+        max_operator_trials=max_operator_trials,
     )
 
 
-def propose_candidate_repairs(candidate: UtilityCandidate | dict[str, Any], *, rule_context: FrozenRuleContext | dict[str, Any] | None = None, locked_paths: tuple[str, ...] | list[str] = (), operator_priority: list[str] | None = None) -> list[dict[str, Any]]:
+def propose_candidate_repairs(
+    candidate: UtilityCandidate | dict[str, Any],
+    *,
+    rule_context: FrozenRuleContext | dict[str, Any] | None = None,
+    locked_paths: tuple[str, ...] | list[str] = (),
+    operator_priority: list[str] | None = None,
+    exception_approvals: Sequence[CoverExceptionApproval | dict[str, Any]] | None = None,
+    max_operator_trials: int | None = None,
+) -> list[dict[str, Any]]:
     """Propose bounded input edits without mutating or executing the candidate.
 
     CEGIS 沙箱版：并行推演 5 大拓扑修复算子（顺坡传导调坡 / 局部跌水井 /
     平面正交折线绕行 / 超长管段自动插井 / 满包混凝土加固受控特批），对每个
     分支运行 ``check_candidate_state`` 与 ``compute_engineering_cost``，按
-    ``(violation_count, hard_clash_count, total_cost_score)`` 字典序选出胜出
-    分支并返回其补丁；无改进时返回空列表。锁定节点绝不整体罢工：所有算子
-    只修改未锁定（unlocked）的节点或启用其它拓扑算子。
+    ``_sandbox_progress_key`` 与造价字典序选出胜出分支并返回其补丁；无改进时返回空列表。
+    锁定节点绝不整体罢工：所有算子只修改未锁定（unlocked）的节点或启用其它拓扑算子。
     """
     return propose_candidate_repairs_with_ledger(
-        candidate, operator_priority=operator_priority, rule_context=rule_context, locked_paths=locked_paths
+        candidate,
+        operator_priority=operator_priority,
+        rule_context=rule_context,
+        locked_paths=locked_paths,
+        exception_approvals=exception_approvals,
+        max_operator_trials=max_operator_trials,
     )["winner_patches"]

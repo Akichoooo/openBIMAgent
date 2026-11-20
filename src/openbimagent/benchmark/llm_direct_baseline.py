@@ -139,19 +139,27 @@ def _parse_inverts(content: str) -> dict[str, float] | None:
             return None
         nid = item.get("node_id")
         iz = item.get("invert_z")
-        if nid is None or iz is None:
+        if nid is None or iz is None or isinstance(iz, bool):
             return None
         try:
-            result[str(nid)] = float(iz)
+            value = float(iz)
         except (TypeError, ValueError):
             return None
+        if not math.isfinite(value):
+            return None
+        result[str(nid)] = value
     return result or None
 
 
 def _evaluate_scenario(payload: dict[str, Any], inverts: dict[str, float]) -> dict[str, bool]:
-    """同口径评测：拓扑完整 + 覆土 + 坡度方向 + Manning 防淤流速。"""
+    """同口径评测：拓扑完整（含有限数值检查）+ 覆土 + 坡度方向 + Manning 防淤流速。"""
     nodes = {n["node_id"]: n for n in payload["nodes"]}
-    topology_ok = set(nodes).issubset(inverts)
+    topology_ok = set(nodes).issubset(inverts) and all(
+        not isinstance(inverts[nid], bool)
+        and isinstance(inverts[nid], (int, float))
+        and math.isfinite(float(inverts[nid]))
+        for nid in nodes
+    )
     if not topology_ok:
         return {"topology": False, "rule": False, "hydraulic": False}
 
@@ -160,24 +168,25 @@ def _evaluate_scenario(payload: dict[str, Any], inverts: dict[str, float]) -> di
     for seg in payload["segments"]:
         s = nodes[seg["start_node_id"]]
         e = nodes[seg["end_node_id"]]
-        iz_s = inverts[seg["start_node_id"]]
-        iz_e = inverts[seg["end_node_id"]]
+        iz_s = float(inverts[seg["start_node_id"]])
+        iz_e = float(inverts[seg["end_node_id"]])
 
         cover_s = s["ground_elevation_m"] - iz_s - DIAMETER_M
         cover_e = e["ground_elevation_m"] - iz_e - DIAMETER_M
-        if min(cover_s, cover_e) < MIN_COVER_M - 1e-6:
+        if not (math.isfinite(cover_s) and math.isfinite(cover_e)) or min(cover_s, cover_e) < MIN_COVER_M - 1e-6:
             rule_ok = False
 
         length = math.hypot(e["x_m"] - s["x_m"], e["y_m"] - s["y_m"])
         drop = iz_s - iz_e  # 沿流向 (start→end) 管底应下降
-        if length <= 0 or drop < -1e-6:
+        if not (math.isfinite(length) and math.isfinite(drop)) or length <= 0 or drop < -1e-6:
             rule_ok = False
+            hydraulic_ok = False
             continue
         slope = drop / length
-        if slope < seg.get("design_slope", MIN_SLOPE) - 1e-6:
+        if not math.isfinite(slope) or slope < seg.get("design_slope", MIN_SLOPE) - 1e-6:
             rule_ok = False
         velocity = (1.0 / MANNING_N) * (DIAMETER_M / 4.0) ** (2.0 / 3.0) * math.sqrt(max(slope, 0.0))
-        if velocity < MIN_VELOCITY - 1e-6:
+        if not math.isfinite(velocity) or velocity < MIN_VELOCITY - 1e-6:
             hydraulic_ok = False
 
     return {"topology": True, "rule": rule_ok, "hydraulic": hydraulic_ok}
@@ -219,6 +228,7 @@ def run_llm_direct_baseline(
             continue
         verdicts: list[dict[str, bool]] = []
         for _ in range(cfg.repetitions):
+            t_req = time.perf_counter()
             try:
                 content, lat, tokens = _call_llm(cfg, _build_prompt(payload), post_fn=post_fn)
                 inverts = _parse_inverts(content)
@@ -236,7 +246,9 @@ def run_llm_direct_baseline(
                     if inverts is not None
                     else {"topology": False, "rule": False, "hydraulic": False}
                 )
-            except Exception as exc:  # noqa: BLE001 — 单次失败计入不达标, 不中断整批
+            except Exception as exc:  # noqa: BLE001 — 单次失败计入不达标并累计耗时, 不中断整批
+                calls += 1
+                total_latency += (time.perf_counter() - t_req) * 1000.0
                 logger.warning("LLM-Direct 基线场景 %s 调用失败: %s", sid, exc)
                 verdicts.append({"topology": False, "rule": False, "hydraulic": False})
 
@@ -261,11 +273,15 @@ def run_llm_direct_baseline(
         measured=True,
         provenance=(
             f"LLM-Direct 真实调用 {cfg.base_url} model={cfg.model} "
-            f"(repetitions={cfg.repetitions})：拓扑口径=LLM 输出逐节点标高可解析，"
+            f"(repetitions={cfg.repetitions})：拓扑口径=LLM 输出逐节点有限数值标高可解析，"
             "合规口径=覆土0.70m+坡度0.003+流向单调，水力口径=Manning 防淤流速≥0.60m/s；"
-            "同口径几何规则评测，无求解器矩阵 / 自愈介入；"
+            "同口径几何规则评测（含失败请求耗时累计），无求解器矩阵 / 自愈介入；"
             "几何误差口径=vs solve_network_gravity_utility 确定性参考解（逐节点标高/逐段坡度绝对偏差）。"
         ),
+        benchmark_suite=",".join(selected),
+        topology_metric_kind="node_invert_complete",
+        rule_metric_kind="geom_rules",
+        hydraulic_metric_kind="manning",
         invert_error_mean_m=(
             round(sum(r.invert_error_mean_m for r in diff_reports) / len(diff_reports), 4)
             if diff_reports else None

@@ -886,7 +886,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   return (
     <div
       style={!isExpanded ? { width: width ? `${width}px` : undefined, ...style } : style}
-      className={`${isExpanded ? "w-full flex-1" : "shrink-0 border-l border-neutral-200/80 dark:border-neutral-800"} bg-card/30 flex flex-col h-full min-h-0 select-none`}
+      className={`${isExpanded ? "w-full flex-1" : "onyx-nav shrink-0 border-l border-neutral-200/80 dark:border-neutral-800"} bg-card/30 flex flex-col h-full min-h-0 select-none`}
     >
       {/* 线程顶部信息条 */}
       <div className="h-12 border-b border-border/70 px-3.5 flex items-center justify-between shrink-0 bg-background/50">
@@ -1594,7 +1594,9 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
           </div>
         )}
 
-        <div className="relative rounded-2xl border border-border/70 bg-card/80 dark:bg-neutral-900/90 focus-within:border-primary/80 focus-within:ring-1 focus-within:ring-primary/40 transition-all shadow-sm p-2.5 space-y-2">
+        {/* 视觉主角：双层输入框（外框 21px + 内容卡 20px） */}
+        <div className="onyx-composer relative">
+          <div className="onyx-composer-card relative p-2.5 space-y-2">
           <textarea
             value={inputText}
             onChange={(e) => {
@@ -1812,9 +1814,9 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                     type="button"
                     disabled={!inputText.trim()}
                     onClick={handleSendMessage}
-                    className={`h-6 w-6 rounded-full flex items-center justify-center shadow-xs transition-all z-10 ${
+                    className={`h-6 w-6 rounded-full flex items-center justify-center transition-all z-10 ${
                       inputText.trim()
-                        ? "bg-primary text-primary-foreground hover:bg-primary/90 cursor-pointer scale-105"
+                        ? "onyx-send-active bg-primary text-primary-foreground hover:bg-primary/90 cursor-pointer scale-105"
                         : "bg-muted/70 text-muted-foreground/50 cursor-not-allowed"
                     }`}
                     title="发送 (Enter)"
@@ -1825,6 +1827,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               </div>
             </div>
           </div>
+        </div>
         </div>
       </div>
     </div>

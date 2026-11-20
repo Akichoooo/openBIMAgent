@@ -477,7 +477,9 @@ export function ModelsTab({ initialEditModel, onClearInitialEditModel }: ModelsT
   const customProviders = data?.providers || []
 
   return (
-    <div className="flex gap-6 min-h-[560px]">
+    <div className="space-y-5">
+      <h2 className="text-xl font-bold tracking-tight text-foreground">模型</h2>
+      <div className="flex gap-6 min-h-[560px]">
       {/* 左侧供应商导轨 (对齐图二/图三) */}
       <div className="w-56 shrink-0 flex flex-col border-r border-border/70 pr-4 space-y-3">
         <div className="space-y-3">
@@ -545,7 +547,7 @@ export function ModelsTab({ initialEditModel, onClearInitialEditModel }: ModelsT
         {isAddingProvider ? (
           <div className="space-y-5">
             <div>
-              <h3 className="text-base font-bold text-foreground">添加模型供应商</h3>
+              <h3 className="text-sm font-semibold text-foreground">添加模型供应商</h3>
               <p className="text-xs text-muted-foreground mt-0.5">
                 配置一个完全自定义的 API 端点和初始模型。
               </p>
@@ -762,7 +764,7 @@ export function ModelsTab({ initialEditModel, onClearInitialEditModel }: ModelsT
                   </div>
                 ) : (
                   <div className="flex items-center gap-2">
-                    <h3 className="text-base font-bold text-foreground">{curProvider.name}</h3>
+                    <h3 className="text-sm font-semibold text-foreground">{curProvider.name}</h3>
                     <button
                       type="button"
                       onClick={() => {
@@ -1336,6 +1338,7 @@ export function ModelsTab({ initialEditModel, onClearInitialEditModel }: ModelsT
           </DialogFooter>
         </DialogContent>
       </Dialog>
+    </div>
     </div>
   )
 }

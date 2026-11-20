@@ -21,18 +21,23 @@ def test_academic_benchmark_measured_rows_are_real(tmp_path: Path) -> None:
     assert agent_row.method_name.startswith("openBIMAgent")
     assert agent_row.measured is True
     assert "M1.5 T7" in agent_row.provenance
+    assert agent_row.verdict_accuracy_rate is not None and 0.0 <= agent_row.verdict_accuracy_rate <= 100.0
+    assert agent_row.ifc_ids_compliance_rate is not None and 0.0 <= agent_row.ifc_ids_compliance_rate <= 100.0
     for rate in (agent_row.topology_valid_rate, agent_row.rule_compliance_rate, agent_row.hydraulic_valid_rate):
-        assert 0.0 <= rate <= 100.0
+        assert rate is not None and 0.0 <= rate <= 100.0
     assert agent_row.avg_latency_ms > 0.0
 
-    # 自愈消融电池两行：均为实测且 OFF 行经 Profile 补丁生成
+    # 自愈消融电池两行：禁止把路线收敛率冒充水力合格率（hydraulic_valid_rate 必须为 None）。
     healing_on_row = report.methods[1]
     healing_off_row = report.methods[2]
     assert healing_on_row.measured is True
     assert healing_off_row.measured is True
     assert "Profile" in healing_off_row.method_name or "补丁" in healing_off_row.provenance
     assert "registry.invoke" in healing_on_row.provenance
-    assert healing_on_row.rule_compliance_rate > healing_off_row.rule_compliance_rate
+    assert healing_on_row.hydraulic_valid_rate is None and healing_off_row.hydraulic_valid_rate is None
+    assert healing_on_row.rule_compliance_rate is None and healing_off_row.rule_compliance_rate is None
+    assert healing_on_row.route_convergence_rate is not None and healing_off_row.route_convergence_rate is not None
+    assert healing_on_row.route_convergence_rate > healing_off_row.route_convergence_rate
 
     heuristic_row = report.methods[3]
     assert heuristic_row.measured is True

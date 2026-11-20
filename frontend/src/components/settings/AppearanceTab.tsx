@@ -31,12 +31,12 @@ export function AppearanceTab() {
 
   return (
     <div className="space-y-6">
-      <Card>
-        <CardHeader>
-          <CardTitle>外观主题</CardTitle>
-          <CardDescription>选择适合您环境的视觉风格，支持无缝深浅色切换</CardDescription>
-        </CardHeader>
-        <CardContent>
+      <h2 className="text-xl font-bold tracking-tight text-foreground">外观</h2>
+
+      <div className="space-y-2">
+        <h3 className="text-xs font-semibold text-neutral-500 dark:text-neutral-400 uppercase tracking-wider px-1">主题</h3>
+        <Card>
+          <CardContent>
           <div className="grid grid-cols-3 gap-4">
             {/* Dark Theme */}
             <div
@@ -110,13 +110,12 @@ export function AppearanceTab() {
           </div>
         </CardContent>
       </Card>
+      </div>
 
-      <Card>
-        <CardHeader>
-          <CardTitle>文字字号</CardTitle>
-          <CardDescription>调整工作台全局基准排版字号</CardDescription>
-        </CardHeader>
-        <CardContent>
+      <div className="space-y-2">
+        <h3 className="text-xs font-semibold text-neutral-500 dark:text-neutral-400 uppercase tracking-wider px-1">显示</h3>
+        <Card>
+          <CardContent>
           <div className="grid grid-cols-4 gap-3">
             {["12px", "13px", "14px", "15px"].map(sz => (
               <button
@@ -135,6 +134,7 @@ export function AppearanceTab() {
           </div>
         </CardContent>
       </Card>
+      </div>
     </div>
   )
 }

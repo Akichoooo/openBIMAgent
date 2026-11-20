@@ -343,7 +343,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   return (
     <aside
       style={{ width: width ? `${width}px` : undefined, ...style }}
-      className="shrink-0 border-r border-neutral-200/80 dark:border-neutral-800 bg-neutral-50/70 dark:bg-neutral-950/70 flex flex-col justify-between select-none h-full min-h-0 overflow-hidden"
+      className="onyx-nav shrink-0 border-r border-neutral-200/80 dark:border-neutral-800 bg-neutral-50/70 dark:bg-neutral-950/70 flex flex-col justify-between select-none h-full min-h-0 overflow-hidden"
     >
       {/* 侧边栏顶部整合栏：工程文件夹切换 + 新建对话快捷入口 */}
       <div className="p-2.5 pb-2 shrink-0 flex items-center gap-1.5">
@@ -489,7 +489,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           onClick={() => onSelectSession(s.session_id)}
                           className={`group relative flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs cursor-pointer transition-all ${
                             isActive
-                              ? "bg-neutral-200/80 dark:bg-neutral-800/80 text-neutral-900 dark:text-neutral-100 font-medium"
+                              ? "onyx-session-active"
                               : "text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100 hover:bg-neutral-100/80 dark:hover:bg-neutral-800/60"
                           }`}
                         >

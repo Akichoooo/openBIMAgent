@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import json
+import os
 import threading
 from pathlib import Path
 from typing import Any
@@ -424,8 +425,12 @@ def _cmd_agent(args: argparse.Namespace) -> int:
             return 1
     else:
         store = SessionStore.create(sessions_dir, title=args.task[:60] or "headless-agent")
+    previous_profile: str | None = None
+    had_profile = False
     if args.profile:
-        os.environ.setdefault("OPENBIMAGENT_PROFILE", args.profile)
+        had_profile = "OPENBIMAGENT_PROFILE" in os.environ
+        previous_profile = os.environ.get("OPENBIMAGENT_PROFILE")
+        os.environ["OPENBIMAGENT_PROFILE"] = args.profile
     approval_callback = (lambda name, a: True) if args.yes else None
     try:
         loop = AgentLoop(
@@ -444,6 +449,12 @@ def _cmd_agent(args: argparse.Namespace) -> int:
         else:
             print(f"[agent error] {exc}")
         return 1
+    finally:
+        if args.profile:
+            if had_profile and previous_profile is not None:
+                os.environ["OPENBIMAGENT_PROFILE"] = previous_profile
+            else:
+                os.environ.pop("OPENBIMAGENT_PROFILE", None)
     if args.as_json:
         print(json.dumps(
             {

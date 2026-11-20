@@ -570,3 +570,118 @@ def test_responses_error_event_surfaces_without_key(monkeypatch: pytest.MonkeyPa
         _chat_responses_via_fake_client(monkeypatch, lines)
     assert "server_error" in str(exc_info.value)
     assert "sk-openai-secret" not in str(exc_info.value)
+
+
+def test_anthropic_and_responses_forward_delta_cancel_and_diagnostics(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Anthropic 与 OpenAI Responses 方言一致透传 on_delta / cancel_reason / diagnostics。"""
+    import threading
+
+    anth_deltas: list[tuple[str, str]] = []
+    anth_diag: dict[str, Any] = {}
+    anth_lines = [
+        'data: {"type": "message_start", "message": {"model": "claude-srv", "usage": {"input_tokens": 5, "output_tokens": 1}}}',
+        'data: {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "想"}}',
+        'data: {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "答"}}',
+        'data: {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}}',
+        'data: {"type": "message_stop"}',
+    ]
+    anth_res, _ = _chat_anthropic_via_fake_client(
+        monkeypatch, anth_lines, on_delta=lambda k, t: anth_deltas.append((k, t)), diagnostics=anth_diag
+    )
+    assert anth_deltas == [("reasoning", "想"), ("delta", "答")]
+    assert anth_res["diagnostics"] is anth_diag
+    assert anth_diag["transport"] == "anthropic"
+    assert anth_diag["response_model"] == "claude-srv"
+    assert anth_diag["event_count"] == 5
+    assert anth_diag["content_chars"] == 1 and anth_diag["reasoning_chars"] == 1
+    assert anth_diag["usage_present"] is True and anth_diag["aborted"] is False
+
+    resp_deltas: list[tuple[str, str]] = []
+    resp_diag: dict[str, Any] = {}
+    resp_lines = [
+        'data: {"type": "response.created", "response": {"model": "gpt-srv"}}',
+        'data: {"type": "response.reasoning_summary_text.delta", "delta": "思"}',
+        'data: {"type": "response.output_text.delta", "delta": "结"}',
+        'data: {"type": "response.completed", "response": {"model": "gpt-srv", "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}}}',
+    ]
+    resp_res, _ = _chat_responses_via_fake_client(
+        monkeypatch, resp_lines, on_delta=lambda k, t: resp_deltas.append((k, t)), diagnostics=resp_diag
+    )
+    assert resp_deltas == [("reasoning", "思"), ("delta", "结")]
+    assert resp_res["diagnostics"] is resp_diag
+    assert resp_diag["transport"] == "openai-responses"
+    assert resp_diag["response_model"] == "gpt-srv"
+    assert resp_diag["event_count"] == 4
+    assert resp_diag["usage_present"] is True and resp_diag["aborted"] is False
+
+    cancel = threading.Event()
+    cancel.set()
+    for dialect in (Dialect.ANTHROPIC, Dialect.OPENAI_RESPONSES):
+        abort_diag: dict[str, Any] = {}
+        aborted = dialects.chat(
+            dialect,
+            model="m",
+            messages=[{"role": "user", "content": "hi"}],
+            base_url="http://127.0.0.1:9",
+            api_key="sk-secret",
+            cancel_event=cancel,
+            cancel_reason="user_stop",
+            diagnostics=abort_diag,
+        )
+        assert aborted["aborted"] is True
+        assert aborted["cancel_reason"] == "user_stop"
+        assert abort_diag["cancel_reason"] == "user_stop"
+
+
+def test_google_genai_forwards_on_delta_and_cancel_reason(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Google GenAI 方言同步回显 on_delta 并在预取消时保留 cancel_reason。"""
+    import threading
+    from google import genai
+
+    candidate = SimpleNamespace(
+        finish_reason="STOP",
+        content=SimpleNamespace(parts=[
+            SimpleNamespace(text="思", thought=True, function_call=None),
+            SimpleNamespace(text="解", thought=False, function_call=None),
+        ]),
+    )
+    fake_resp = SimpleNamespace(
+        candidates=[candidate],
+        model_version="gemini-srv",
+        usage_metadata=SimpleNamespace(
+            prompt_token_count=2, candidates_token_count=1, thoughts_token_count=1, total_token_count=4
+        ),
+    )
+
+    class _FakeGenAIClient:
+        def __init__(self, **kw: Any) -> None:
+            self.models = SimpleNamespace(generate_content=lambda **gkw: fake_resp)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(genai, "Client", _FakeGenAIClient)
+    deltas: list[tuple[str, str]] = []
+    diag: dict[str, Any] = {}
+    res = dialects.chat(
+        Dialect.GOOGLE_GENAI,
+        model="gemini-test",
+        messages=[{"role": "user", "content": "hi"}],
+        api_key="dummy",
+        on_delta=lambda k, t: deltas.append((k, t)),
+        diagnostics=diag,
+    )
+    assert deltas == [("reasoning", "思"), ("delta", "解")]
+    assert res["diagnostics"]["response_model"] == "gemini-srv"
+
+    cancel = threading.Event()
+    cancel.set()
+    aborted = dialects.chat(
+        Dialect.GOOGLE_GENAI,
+        model="gemini-test",
+        messages=[{"role": "user", "content": "hi"}],
+        api_key="dummy",
+        cancel_event=cancel,
+        cancel_reason="g_stop",
+    )
+    assert aborted["aborted"] is True and aborted["cancel_reason"] == "g_stop"

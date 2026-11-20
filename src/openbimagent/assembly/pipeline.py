@@ -14,8 +14,10 @@ Ctrl+C 中断 → 落 checkpoint 事件(MESSAGE 形态)→ 返回 interrupted=Tr
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import mimetypes
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -112,6 +114,7 @@ def run_pipeline(
     max_retries: int = 3,
     doom_max_fix: int = 3,
     session_id: str | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> PipelineResult:
     """跑全流程:load playbook → clarify → plan → orchestrate → deliver。
 
@@ -140,6 +143,46 @@ def run_pipeline(
 
     store = _open_or_create_session(sessions_root, session_id, playbook_path)
 
+    def _cancelled_result(stage: str, **extra: Any) -> PipelineResult | None:
+        if cancel_event is None or not cancel_event.is_set():
+            return None
+        _record_checkpoint(store, stage, f"外部取消事件中止 @ {stage}")
+        _phase(stage, "已取消(cancel_event)")
+        return PipelineResult(
+            ok=False,
+            session=store,
+            interrupted=True,
+            error="cancelled",
+            artifacts_dir=out,
+            phases_log=tuple(phases_log),
+            **extra,
+        )
+
+    class _CancellableRegistryProxy:
+        """向支持 cancel_event 的 LLM registry 透传取消事件，兼容精简签名的测试桩。"""
+
+        def __init__(self, inner: Any, ev: threading.Event) -> None:
+            self._inner = inner
+            self._ev = ev
+
+        def chat(self, role: str, messages: list[dict[str, Any]], *args: Any, **kwargs: Any) -> Any:
+            try:
+                sig = inspect.signature(self._inner.chat)
+                accepts = "cancel_event" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts = False
+            if accepts and ("cancel_event" not in kwargs or kwargs["cancel_event"] is None):
+                kwargs = {**kwargs, "cancel_event": self._ev}
+            return self._inner.chat(role, messages, *args, **kwargs)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    if cancel_event is not None and registry is not None:
+        registry = _CancellableRegistryProxy(registry, cancel_event)
+
     # ---------- 1. load playbook ----------
     try:
         playbook = load_playbook(Path(playbook_path))
@@ -147,6 +190,8 @@ def run_pipeline(
         _phase("load_playbook", f"失败: {exc}")
         return PipelineResult(ok=False, session=store, error=str(exc), phases_log=tuple(phases_log))
     _phase("load_playbook", f"name={playbook['name']} batches={playbook['batches']}")
+    if (cancelled := _cancelled_result("load_playbook")) is not None:
+        return cancelled
 
     # ---------- 2. clarify(CLI 一问一答) ----------
     # 问答对全程捕获并落 message 事件(验收 e):assistant 问 / user 答成对写入,
@@ -195,6 +240,8 @@ def run_pipeline(
         return PipelineResult(ok=False, session=store, error=str(exc), phases_log=tuple(phases_log))
 
     # ---------- 3. planner.instantiate(registry 真实 / 模板回退) ----------
+    if (cancelled := _cancelled_result("clarify")) is not None:
+        return cancelled
     try:
         plan_artifacts = instantiate(playbook, slots_filled, out, registry=registry)
     except Exception as exc:
@@ -202,6 +249,8 @@ def run_pipeline(
         return PipelineResult(ok=False, session=store, error=str(exc), phases_log=tuple(phases_log))
     ir = json.loads(plan_artifacts.scene_graph_ir.read_text(encoding="utf-8"))
     _phase("planner_instantiate", f"ir_assets={len(ir.get('assets', []))} batches={len(ir.get('batches', []))}")
+    if (cancelled := _cancelled_result("planner_instantiate", plan_artifacts=plan_artifacts)) is not None:
+        return cancelled
 
     # ---------- 4. domain_solver + domain_gate(确定性 evidence；UNKNOWN 不得放行) ----------
     utility_solver: UtilitySolverResult | None = None
@@ -328,6 +377,18 @@ def run_pipeline(
         )
 
     # ---------- 5. orchestrator.run_plan(agent_fn=targets 批次执行器) ----------
+    if (
+        cancelled := _cancelled_result(
+            "domain_gate",
+            plan_artifacts=plan_artifacts,
+            domain_gate=domain_report,
+            utility_solver=utility_solver,
+            compiled_utility_ir=compiled_utility_ir_path,
+            municipal_rule_set=municipal_rule_set_path,
+            domain_gate_report=domain_gate_report_path,
+        )
+    ) is not None:
+        return cancelled
     batch_names = list(playbook["batches"]) or ["默认批次"]
     builder_fn = make_builder_fn(registry=registry)
     effective_approval = approval_fn if not yes else None
@@ -468,6 +529,8 @@ def run_pipeline(
             session=store,
             interrupted=True,
             error="Ctrl+C",
+            artifacts_dir=out,
+            plan_artifacts=plan_artifacts,
             domain_gate=domain_report,
             utility_solver=utility_solver,
             compiled_utility_ir=compiled_utility_ir_path,
@@ -477,6 +540,19 @@ def run_pipeline(
         )
     escalated = list(plan_run.escalated)
     _phase("orchestrate", f"ok={plan_run.ok} escalated={escalated}")
+    if (
+        cancelled := _cancelled_result(
+            "orchestrate",
+            plan_run=plan_run,
+            plan_artifacts=plan_artifacts,
+            domain_gate=domain_report,
+            utility_solver=utility_solver,
+            compiled_utility_ir=compiled_utility_ir_path,
+            municipal_rule_set=municipal_rule_set_path,
+            domain_gate_report=domain_gate_report_path,
+        )
+    ) is not None:
+        return cancelled
 
     # ---------- 6. deliver 门禁 ----------
     deliver_approval = approval_fn if not yes else None
@@ -485,12 +561,35 @@ def run_pipeline(
             "artifacts_dir": str(out),
             "deliverables": playbook["deliverables"],
         })
+        if (
+            cancelled := _cancelled_result(
+                "deliver",
+                plan_run=plan_run,
+                plan_artifacts=plan_artifacts,
+                domain_gate=domain_report,
+                utility_solver=utility_solver,
+                compiled_utility_ir=compiled_utility_ir_path,
+                municipal_rule_set=municipal_rule_set_path,
+                domain_gate_report=domain_gate_report_path,
+            )
+        ) is not None:
+            return cancelled
         if not approved:
             _phase("deliver", "用户拒绝 deliver 审批门")
-            return PipelineResult(ok=False, plan_run=plan_run, session=store,
-                                  artifacts_dir=out, error="用户拒绝 deliver 审批门",
-                                  plan_artifacts=plan_artifacts, domain_gate=domain_report,
-                                  phases_log=tuple(phases_log))
+            return PipelineResult(
+                ok=False,
+                plan_run=plan_run,
+                session=store,
+                artifacts_dir=out,
+                error="用户拒绝 deliver 审批门",
+                plan_artifacts=plan_artifacts,
+                domain_gate=domain_report,
+                utility_solver=utility_solver,
+                compiled_utility_ir=compiled_utility_ir_path,
+                municipal_rule_set=municipal_rule_set_path,
+                domain_gate_report=domain_gate_report_path,
+                phases_log=tuple(phases_log),
+            )
 
     accepted_fn = make_acceptance_fn(store, playbook["acceptance"])
     delivery = check_deliverables(playbook["deliverables"], out, accepted_fn=accepted_fn)

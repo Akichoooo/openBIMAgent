@@ -337,19 +337,13 @@ allowed-tools:
     <div className="space-y-6 max-w-5xl pb-8 text-neutral-900 dark:text-neutral-100">
       {/* 顶部标题区 (1:1 复刻 MCP 风格) */}
       <div className="space-y-1.5">
-        <h2 className="text-xl font-bold tracking-tight text-foreground">技能目录 (Agent Skills)</h2>
-        <div className="flex items-center space-x-2 text-xs text-neutral-500">
-          <span>技能标准库:</span>
-          <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800/80 text-neutral-600 dark:text-neutral-300 border border-neutral-200/70 dark:border-neutral-700/70">
-            openbimagent.skills · {skills.filter((s) => s.enabled).length} / {skills.length} 个已激活
-          </span>
-        </div>
+        <h2 className="text-xl font-bold tracking-tight text-foreground">技能目录</h2>
       </div>
 
-      {/* 副操作栏: 分类标签 + 刷新 / 导入按钮 */}
+      {/* 副操作栏: 激活状态 + 刷新 / 导入按钮 */}
       <div className="flex items-center justify-between pt-1">
-        <span className="text-xs font-medium text-neutral-500">
-          已加载现役技能与演化候选
+        <span className="text-xs text-neutral-500">
+          已激活 <span className="font-mono text-neutral-700 dark:text-neutral-300">{skills.filter((s) => s.enabled).length} / {skills.length}</span>
         </span>
         <div className="flex items-center space-x-2">
           <Button

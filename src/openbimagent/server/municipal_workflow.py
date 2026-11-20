@@ -364,6 +364,7 @@ class MunicipalWorkflowStore:
                         "operator_priority": recipes.get("operator_priority"),
                         "cited_cases": cited_cases,
                         "recommended_camera_requests": recipes.get("recommended_camera_requests"),
+                        "reusable_assets": recipes.get("reusable_assets"),
                     }
                 audit["ontology_evolution_trace"] = ontology_trace
                 ledger = _safe_sandbox_ledger(state, (recipes or {}).get("operator_priority") if recipes else None)
@@ -831,9 +832,13 @@ class MunicipalWorkflowStore:
         return path
 
 
+def _is_tier2_exempt(issue: dict) -> bool:
+    return bool(issue.get("exception_applied") or (issue.get("evidence") or {}).get("exception_applied"))
+
+
 def _blocking(validation: dict) -> set[str]:
     return {f"{i.get('rule_id')}|{i.get('check_name')}|{i.get('object_ids')}|{i.get('field_path')}"
-            for i in validation.get("issues", []) if i.get("status") in {"fail", "unknown"} and i.get("severity") != "info"}
+            for i in validation.get("issues", []) if i.get("status") in {"fail", "unknown"} and i.get("severity") != "info" and not _is_tier2_exempt(i)}
 
 
 def _compact_sandbox_ledger(ledger: dict) -> dict:
@@ -877,7 +882,7 @@ def _safe_engineering_cost(candidate: dict) -> dict | None:
 
 def _hard_failure_keys(validation: dict) -> set[str]:
     return {f"{i.get('rule_id')}|{i.get('check_name')}|{i.get('object_ids')}|{i.get('field_path')}"
-            for i in validation.get("issues", []) if i.get("status") == "fail"}
+            for i in validation.get("issues", []) if i.get("status") == "fail" and not _is_tier2_exempt(i)}
 
 
 def _failure_rule_ids(validation: dict) -> set[str]:

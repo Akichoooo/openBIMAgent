@@ -164,7 +164,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({ viewMode, irData
   const toolClass = "h-8 w-8 p-0 rounded-lg border-border bg-background/95 text-muted-foreground hover:text-foreground shadow-sm"
   const schematicCount = scene.pipes.length - solids
 
-  return <div ref={containerRef} className="relative w-full h-full min-h-0 overflow-hidden bg-background flex flex-col">
+  return <div ref={containerRef} className="onyx-viewport relative w-full h-full min-h-0 overflow-hidden bg-background flex flex-col">
     {viewMode === "3d" && hasData ? <Scene3D irData={irData} isDark={isDark} showGrid={gridEnabled} verticalExag={exagEnabled} autoRotate={spinEnabled} cameraResetKey={cameraResetKey} />
       : <canvas ref={canvasRef} className="w-full h-full block" aria-label={viewMode === "plan" ? "管网平面投影" : "管网高程正投影"} />}
     {hasData && <>

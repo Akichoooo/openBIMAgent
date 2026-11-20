@@ -391,19 +391,45 @@ def check_visual(
         )
     render_ms = int((time.perf_counter() - render_started) * 1000)
 
-    # 具身主动相机：默认挂接 1 张 NBV 冲突正交特写 + 1 张工程纵断面剖切图。
+    # 具身主动相机：自动提取冲突管段/障碍物对注入 NBV 叉乘对焦 + 工程纵断面剖切 + 本体相机配方。
     # 3D 特写依赖 OpenSCAD，不可用时如实记录 render_unavailable，绝不伪造。
     extra_views: list[dict[str, Any]] = []
     try:
         from openbimagent.vision.municipal import render_custom_camera_views
 
+        clash_seg_id: str | None = None
+        clash_obs_id: str | None = None
+        for issue in (state.get("validation") or {}).get("issues") or []:
+            if isinstance(issue, dict) and issue.get("status") != "pass" and issue.get("check_name") == "physical_obstacle_clearance":
+                obj_ids = issue.get("object_ids") or []
+                if obj_ids:
+                    clash_seg_id = str(obj_ids[0])
+                ev = issue.get("evidence") or {}
+                if ev.get("obstacle_id"):
+                    clash_obs_id = str(ev["obstacle_id"])
+                elif len(obj_ids) > 1:
+                    clash_obs_id = str(obj_ids[1])
+                break
+        nbv_req: dict[str, Any] = {"mode": "nbv_clash_normal", "view_id": "nbv_clash_normal"}
+        if clash_seg_id:
+            nbv_req["segment_id"] = clash_seg_id
+        if clash_obs_id:
+            nbv_req["obstacle_id"] = clash_obs_id
+        cam_requests: list[dict[str, Any]] = [
+            nbv_req,
+            {"mode": "longitudinal_profile", "view_id": "longitudinal_profile"},
+        ]
+        seen_ids = {"nbv_clash_normal", "longitudinal_profile"}
+        for ont_req in ((state.get("ontology") or {}).get("recommended_camera_requests") or []):
+            if isinstance(ont_req, dict):
+                vid = str(ont_req.get("view_id") or ont_req.get("mode") or "")
+                if vid and vid not in seen_ids:
+                    seen_ids.add(vid)
+                    cam_requests.append(dict(ont_req))
         extra_views = render_custom_camera_views(
             state["validation"]["compiled_ir"],
             state["candidate"],
-            [
-                {"mode": "nbv_clash_normal", "view_id": "nbv_clash_normal"},
-                {"mode": "longitudinal_profile", "view_id": "longitudinal_profile"},
-            ],
+            cam_requests,
             output_dir,
         )
     except Exception:  # noqa: BLE001 — 主动相机失败不阻断基础三视图检查
@@ -482,6 +508,19 @@ def check_visual(
     diagnostics["total_duration_ms"] = int((time.perf_counter() - started) * 1000)
     diagnostics["vlm_duration_ms"] = vlm_ms
     payload = report.model_dump(mode="json")
+    if payload.get("next_camera_requests"):
+        try:
+            from openbimagent.vision.municipal import render_custom_camera_views
+
+            follow_up_views = render_custom_camera_views(
+                state["validation"]["compiled_ir"],
+                state["candidate"],
+                list(payload["next_camera_requests"]),
+                output_dir,
+            )
+            payload["active_camera_trajectory"] = list(payload.get("active_camera_trajectory") or []) + follow_up_views
+        except Exception:  # noqa: BLE001
+            pass
     payload.update(
         {
             "status": "review_required" if report.issues else "observed",

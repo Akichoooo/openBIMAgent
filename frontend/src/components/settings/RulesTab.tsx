@@ -483,9 +483,8 @@ export const RulesTab: React.FC = () => {
       {/* 顶部标题区 */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-2 border-b border-border/60">
         <div>
-          <h2 className="text-xl font-bold tracking-tight text-foreground flex items-center gap-2">
-            <ShieldCheck className="h-5 w-5 text-sky-600 dark:text-sky-400" />
-            <span>工程规范与刚性约束 (Engineering Rules)</span>
+          <h2 className="text-xl font-bold tracking-tight text-foreground">
+            工程规范与刚性约束
           </h2>
           <div className="flex items-center gap-2 mt-1.5 text-xs text-muted-foreground">
             <span>当前生效规范包:</span>

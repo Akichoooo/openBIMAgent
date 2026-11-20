@@ -179,14 +179,8 @@ export const UploadsTab: React.FC = () => {
       {/* 顶部标题区 (1:1 对齐 MCP 风格双行结构) */}
       <div className="space-y-1.5">
         <h2 className="text-xl font-bold tracking-tight text-foreground">
-          工程资料与附件 (Engineering Data Hub)
+          工程资料与附件
         </h2>
-        <div className="flex items-center space-x-2 text-xs text-neutral-500">
-          <span>存储路径:</span>
-          <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800/80 text-neutral-600 dark:text-neutral-300 border border-neutral-200/70 dark:border-neutral-700/70">
-            out/uploads/ · sha256 manifest 校验就绪
-          </span>
-        </div>
       </div>
 
       {/* 指标卡片行 (4 栅格卡片) */}

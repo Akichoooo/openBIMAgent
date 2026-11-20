@@ -19,7 +19,8 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal
 
-from openbimagent.core.permissions import Permission, check_permission
+from openbimagent.core.governance import build_tool_permission_key
+from openbimagent.core.permissions import Permission
 from openbimagent.session.schema import EventType
 
 if TYPE_CHECKING:
@@ -691,26 +692,18 @@ class AgentLoop:
         if doom is not None:
             return doom
         perm_key = _permission_key(name, args)
-        perm = check_permission(perm_key, self.permission_rules)
-        # F8 组织级 requirements 锁定:被锁的键无论如何都 DENY,覆盖角色配置
-        from openbimagent.core.requirements import is_org_denied
+        from openbimagent.core.governance import GovernanceDecision, default_governance_adapter
+        from openbimagent.core.hooks import HookVeto
 
-        if is_org_denied(perm_key):
-            return _tool_result(
-                "denied",
-                f"工具 {perm_key} 被组织 requirements 锁定 DENY(F8,覆盖角色配置)。",
-                {"org_locked": True, "permission": "deny"},
-            )
-        # lookup_api 是只读离线索引查询(vs_index),与 read 工具同级,不走 ASK 审批。
-        if name == "mcp_call" and args.get("tool") == "lookup_api" and perm is Permission.ASK:
-            perm = Permission.ALLOW
-        # typed execute_plan 是宿主写操作，权限 ceiling 不允许角色配置降到 allow。
-        if name == "mcp_call" and args.get("tool") == "execute_plan" and perm is Permission.ALLOW:
-            perm = Permission.ASK
+        gov = default_governance_adapter()
+        verdict = gov.evaluate_tool_call(name, args, self.permission_rules, permission_key=perm_key)
+        if verdict.decision is GovernanceDecision.DENY:
+            ui_view: dict[str, Any] = {"permission": "deny"}
+            if verdict.org_locked:
+                ui_view["org_locked"] = True
+            return _tool_result("denied", verdict.reason, ui_view)
         approval_granted = False
-        if perm is Permission.DENY:
-            return _tool_result("denied", f"工具 {perm_key} 被权限规则拒绝(deny)。", {"permission": "deny"})
-        if perm is Permission.ASK:
+        if verdict.decision is GovernanceDecision.PROMPT:
             try:
                 approved = (
                     self.approval_request_callback(name, perm_key, args, self._cancel_event)
@@ -730,7 +723,16 @@ class AgentLoop:
         try:
             if name == "mcp_call" and args.get("tool") == "execute_plan" and not approval_granted:
                 return _tool_result("rejected", "typed execute_plan 未获得显式审批。", {"permission": "approval_required"})
-            return self._run_tool(name, args)
+            return gov.run_with_hooks(
+                lambda: self._run_tool(name, args),
+                hook_context={"tool": name, "capability": perm_key, "confirm": approval_granted},
+            )
+        except HookVeto as exc:
+            return _tool_result(
+                "denied",
+                f"工具 {perm_key} 被 hook 策略拦截: {exc}",
+                {"permission": "hook_veto", "error": str(exc)},
+            )
         except NotImplementedError as exc:
             return _tool_result("error", f"工具 {name} 尚未实现: {exc}", {"error": str(exc)})
         except Exception as exc:
@@ -1218,11 +1220,7 @@ def _summarize_tool_args(args: dict[str, Any]) -> str:
 
 def _permission_key(name: str, args: dict[str, Any]) -> str:
     """权限查找键:bash 带命令、mcp_call 带 server.tool,其余用工具名(配合 glob 规则)。"""
-    if name == "bash":
-        return f"bash:{args.get('command', '')}"
-    if name == "mcp_call":
-        return f"mcp_call:{args.get('server', '')}.{args.get('tool', '')}"
-    return name
+    return build_tool_permission_key(name, args)
 
 
 def _normalize_response(resp: dict[str, Any]) -> tuple[str, list[dict[str, Any]], bool]:

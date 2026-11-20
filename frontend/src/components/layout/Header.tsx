@@ -159,7 +159,7 @@ export const Header: React.FC<HeaderProps> = ({
 
   return (
     <>
-    <header className="h-12 border-b border-border/70 bg-background/80 backdrop-blur-md px-3.5 flex items-center justify-between shrink-0 select-none z-40 gap-3 overflow-x-auto whitespace-nowrap [&>div]:shrink-0">
+    <header className="onyx-frame h-12 border-b border-border/70 bg-background/80 backdrop-blur-md px-3.5 flex items-center justify-between shrink-0 select-none z-40 gap-3 overflow-x-auto whitespace-nowrap [&>div]:shrink-0">
       {/* 左侧：Logo 与会话面包屑 */}
       <div className="flex items-center space-x-3 min-w-0">
         <div className="flex items-baseline select-none cursor-pointer tracking-tight">

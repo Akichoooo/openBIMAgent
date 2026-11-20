@@ -140,20 +140,11 @@ export const ToolsetTab: React.FC = () => {
     <div className="space-y-6 max-w-5xl pb-8 text-neutral-900 dark:text-neutral-100">
       {/* 顶部标题区 (1:1 复刻 MCP 风格) */}
       <div className="space-y-1.5">
-        <h2 className="text-xl font-bold tracking-tight text-foreground">本地能力与宿主 (Toolset Profile)</h2>
-        <div className="flex items-center space-x-2 text-xs text-neutral-500">
-          <span>当前求解权限:</span>
-          <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800/80 text-neutral-600 dark:text-neutral-300 border border-neutral-200/70 dark:border-neutral-700/70">
-            openbimagent.toolset · {preset.toUpperCase()} 模式
-          </span>
-        </div>
+        <h2 className="text-xl font-bold tracking-tight text-foreground">本地能力与宿主</h2>
       </div>
 
-      {/* 副操作栏: 标签 + 恢复默认 / 保存状态 */}
-      <div className="flex items-center justify-between pt-1">
-        <span className="text-xs font-medium text-neutral-500">
-          智能体算子暴露等级与外部宿主协同
-        </span>
+      {/* 副操作栏: 恢复默认 / 保存状态 */}
+      <div className="flex items-center justify-end pt-1">
         <div className="flex items-center space-x-2">
           <Button
             variant="outline"
@@ -243,7 +234,7 @@ export const ToolsetTab: React.FC = () => {
         <div className="flex items-center justify-between">
           <div className="flex items-center space-x-2">
             <Cpu className="h-4 w-4 text-violet-600 dark:text-violet-400" />
-            <h3 className="text-sm font-semibold text-foreground">本地核心基础计算引擎 (Native Foundational Engines)</h3>
+            <h3 className="text-sm font-semibold text-foreground">本地核心计算引擎</h3>
           </div>
           <span className="text-xs text-neutral-400">全部开箱即用 · 纯本地沙箱托管运行</span>
         </div>
@@ -304,7 +295,7 @@ export const ToolsetTab: React.FC = () => {
         <div className="flex items-center justify-between">
           <div className="flex items-center space-x-2">
             <Server className="h-4 w-4 text-violet-600 dark:text-violet-400" />
-            <h3 className="text-sm font-semibold text-foreground">外部 DCC 协同宿主 (External Host Supervisors)</h3>
+            <h3 className="text-sm font-semibold text-foreground">外部 DCC 协同宿主</h3>
           </div>
           <Button
             variant="outline"

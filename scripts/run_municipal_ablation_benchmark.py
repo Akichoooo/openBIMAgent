@@ -21,12 +21,14 @@ import sys
 import time
 from copy import deepcopy
 from pathlib import Path
+import shutil
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from openbimagent.utility.candidate import (  # noqa: E402
+    SANDBOX_OPERATORS,
     UtilityCandidate,
     check_candidate_state,
     compute_engineering_cost,
@@ -70,10 +72,10 @@ def _segment(segment_id: str, start: str, end: str, diameter: float, slope: floa
 
 def base_candidate(diameter: float, *, length: float = 10.0, slope: float | None = None,
                    anchor: float = 9.8, ground: float = 11.0, nodes: int = 2) -> dict[str, Any]:
-    """构造 n 节点直线链（每段 length 米），坡度缺省取该管径分档最小坡度。"""
+    """构造 n 节点直线链（每段 length 米），坡度缺省取该管径工程保守下限（仅用于基准构造）。"""
     if slope is None:
         from openbimagent.utility.network_solver import lookup_pipe_normative_limits
-        slope = float(lookup_pipe_normative_limits(diameter)["min_slope"])
+        slope = float(lookup_pipe_normative_limits(diameter)["design_min_slope"])
     node_list = [_node("W1", 0.0, ground, anchor)]
     for index in range(2, nodes + 1):
         node_list.append(_node(f"W{index}", length * (index - 1), ground, None))
@@ -196,18 +198,36 @@ def apply_patches(candidate: dict[str, Any], patches: list[dict[str, Any]]) -> d
     return work
 
 
-def run_repair_loop(candidate: dict[str, Any], *, max_rounds: int = 4, ontology_base: Path | None = None, locked_paths: tuple[str, ...] = ()) -> dict[str, Any]:
+def _retrieval_signals(report: dict[str, Any]) -> list[dict[str, Any]]:
+    signals = [
+        {"rule_id": item.get("rule_id"), "check_name": item.get("check_name")}
+        for item in report["issues"]
+        if item.get("status") == "fail" and item.get("severity") != "info" and not item.get("exception_applied")
+    ]
+    if report.get("engineering_slope_deficit_count", 0) > 0 and not any(
+        sig.get("check_name") == "slope_in_spec" for sig in signals
+    ):
+        signals.append({"rule_id": "MU-DRAIN-004", "check_name": "slope_in_spec"})
+    return signals
+
+
+def run_repair_loop(
+    candidate: dict[str, Any],
+    *,
+    max_rounds: int = 4,
+    ontology_base: Path | None = None,
+    locked_paths: tuple[str, ...] = (),
+    max_operator_trials: int | None = None,
+) -> dict[str, Any]:
     """确定性 CEGIS 多轮修复：返回终态与逐轮统计。"""
     current = deepcopy(candidate)
     rounds: list[dict[str, Any]] = []
     winning_operators: list[str] = []
     pareto_total = 0
+    trials_total = 0
     for round_index in range(1, max_rounds + 1):
-        violations = [
-            {"rule_id": item.get("rule_id"), "check_name": item.get("check_name")}
-            for item in check_candidate_state(current)["issues"]
-            if item.get("status") == "fail" and item.get("severity") != "info"
-        ]
+        state_now = check_candidate_state(current)
+        violations = _retrieval_signals(state_now)
         recipes = None
         if ontology_base is not None:
             recipes = retrieve_ontology_recipes(current, violations, base_dir=ontology_base, top_k=3)
@@ -215,11 +235,14 @@ def run_repair_loop(candidate: dict[str, Any], *, max_rounds: int = 4, ontology_
             UtilityCandidate(solver_input=current),
             operator_priority=(recipes or {}).get("operator_priority"),
             locked_paths=locked_paths,
+            max_operator_trials=max_operator_trials,
         )
         pareto_total += len(ledger["pareto_proposals"])
+        trials_total += int(ledger.get("operator_trials_executed", len(ledger["operator_priority_used"])))
         rounds.append({
             "round": round_index,
             "pareto_candidates": len(ledger["pareto_proposals"]),
+            "trials_executed": int(ledger.get("operator_trials_executed", len(ledger["operator_priority_used"]))),
             "winning_operator": ledger["winning_operator"],
             "violations_before": ledger["baseline"]["violation_count"],
             "violations_after": ledger["pareto_proposals"][0]["violation_count"] if ledger["pareto_proposals"] else ledger["baseline"]["violation_count"],
@@ -230,7 +253,8 @@ def run_repair_loop(candidate: dict[str, Any], *, max_rounds: int = 4, ontology_
         current = apply_patches(current, ledger["winner_patches"])
         if ledger["winning_operator"]:
             winning_operators.append(ledger["winning_operator"])
-        if check_candidate_state(current)["violation_count"] == 0:
+        after_state = check_candidate_state(current)
+        if after_state["executable"] and after_state.get("engineering_slope_deficit_count", 0) == 0:
             break
     final = check_candidate_state(current)
     return {
@@ -238,6 +262,7 @@ def run_repair_loop(candidate: dict[str, Any], *, max_rounds: int = 4, ontology_
         "rounds": rounds,
         "winning_operators": winning_operators,
         "pareto_total": pareto_total,
+        "trials_total": trials_total,
         "final_report": final,
     }
 
@@ -274,112 +299,213 @@ def make_audit(run_result: dict[str, Any], camera: dict[str, Any]) -> dict[str, 
     ]}]}
 
 
-def hit_rate(entry: dict[str, Any]) -> bool:
-    """命中 = 胜出算子排在检索给出的算子优先级第一位。"""
-    violations = [
-        {"rule_id": item.get("rule_id"), "check_name": item.get("check_name")}
-        for item in entry["first_report"]["issues"]
-        if item.get("status") == "fail" and item.get("severity") != "info"
-    ]
-    recipes = entry["recipes"]
-    priority = (recipes or {}).get("operator_priority") or []
-    winner = entry["winning_operator"]
-    return bool(priority and winner and winner.split("+")[0] == priority[0])
+def _is_mitigated(report: dict[str, Any]) -> bool:
+    """几何/保护措施已落实，不再存在未缓解违规、物理碰撞或工程坡度不足（但可能尚待人工特批或水力复核）。"""
+    return (
+        int(report.get("unmitigated_violation_count", report["violation_count"])) == 0
+        and int(report["hard_clash_count"]) == 0
+        and int(report.get("engineering_slope_deficit_count", 0)) == 0
+    )
+
+
+def _eval_arm_row(
+    scenario: dict[str, Any],
+    candidate: dict[str, Any],
+    locked_paths: tuple[str, ...],
+    *,
+    ontology_base: Path | None,
+    max_operator_trials: int | None,
+    oracle_winner: str | None,
+) -> dict[str, Any]:
+    first = check_candidate_state(candidate)
+    signals = _retrieval_signals(first)
+    recipes = retrieve_ontology_recipes(candidate, signals, base_dir=ontology_base, top_k=3) if ontology_base else None
+    priority = (recipes or {}).get("operator_priority") or list(SANDBOX_OPERATORS)
+    run = run_repair_loop(
+        candidate,
+        max_rounds=4,
+        ontology_base=ontology_base,
+        locked_paths=locked_paths,
+        max_operator_trials=max_operator_trials,
+    )
+    winning_operator = run["winning_operators"][0] if run["winning_operators"] else None
+    reference_op = oracle_winner or winning_operator
+    top1_hit = bool(priority and reference_op and reference_op.split("+")[0] == priority[0])
+    final_rep = run["final_report"]
+    return {
+        "run": run,
+        "first_report": first,
+        "recipes": recipes,
+        "winning_operator": winning_operator,
+        "top1_hit": top1_hit,
+        "final_executable": bool(final_rep["executable"]),
+        "final_mitigated": _is_mitigated(final_rep),
+        "final_zero_violations_excl_unknown": final_rep["violation_count"] == 0,
+        "final_pending_exceptions": int(final_rep.get("pending_exception_count", 0)),
+        "final_unknown_count": int(final_rep.get("unknown_count", 0)),
+        "trials_total": run["trials_total"],
+    }
 
 
 def main() -> int:
     started = time.perf_counter()
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    ontology_warm = OUTPUT_DIR / "wiki_ontology_warm"
+    loo_root = OUTPUT_DIR / "wiki_ontology_loo"
+    if loo_root.exists():
+        shutil.rmtree(loo_root, ignore_errors=True)
     scenarios = scenario_definitions()
-    results: list[dict[str, Any]] = []
 
-    for index, scenario in enumerate(scenarios):
+    # Step 1: 构造全部场景并跑全量枚举参照组（max_operator_trials=None），用于真实状态审计与留一法本体准备。
+    prepared: list[dict[str, Any]] = []
+    for scenario in scenarios:
         diameter = scenario["diameter_mm"]
         candidate = base_candidate(diameter, length=10.0, anchor=9.8, nodes=3 if scenario["disease"] == "overhead_conduit_drop" else 2)
         scenario["mutate"](candidate)
-        # 场景专属锁定：起点锁定受限浅埋必须锁住 W1 锚点。
         locked_paths = ("/nodes/0/invert_anchor_m",) if scenario["disease"] in LOCKED_SCENARIOS else ()
         first = check_candidate_state(candidate)
-        # 冷启动阶段（前 6 个场景）不接本体检索；暖启动阶段接归档后的本体。
-        ontology_base = None if index < 6 else ontology_warm
-        run = run_repair_loop(candidate, max_rounds=4, ontology_base=ontology_base, locked_paths=locked_paths)
-        camera = camera_triggers(run["final_candidate"], OUTPUT_DIR, scenario["name"])
-        violations = [
-            {"rule_id": item.get("rule_id"), "check_name": item.get("check_name")}
-            for item in first["issues"] if item.get("status") == "fail" and item.get("severity") != "info"
-        ]
-        recipes = retrieve_ontology_recipes(candidate, violations, base_dir=ontology_base, top_k=3) if ontology_base else None
-        winning_operator = run["winning_operators"][0] if run["winning_operators"] else None
-        cost = compute_engineering_cost(run["final_candidate"])
-        entry = {
+        oracle = run_repair_loop(candidate, max_rounds=4, ontology_base=None, locked_paths=locked_paths, max_operator_trials=None)
+        camera = camera_triggers(oracle["final_candidate"], OUTPUT_DIR, scenario["name"])
+        oracle_winner = oracle["winning_operators"][0] if oracle["winning_operators"] else None
+        prepared.append({
+            "scenario": scenario,
+            "candidate": candidate,
+            "locked_paths": locked_paths,
+            "first": first,
+            "oracle": oracle,
+            "camera": camera,
+            "oracle_winner": oracle_winner,
+        })
+
+    # Step 2: 配对消融（同一组 12 个场景，相同计算预算 max_operator_trials=2；留一法绝不泄漏本场景案例）。
+    budget_k = 2
+    results: list[dict[str, Any]] = []
+    for idx, item in enumerate(prepared):
+        scenario = item["scenario"]
+        candidate = item["candidate"]
+        locked_paths = item["locked_paths"]
+        first = item["first"]
+        oracle = item["oracle"]
+        camera = item["camera"]
+        oracle_winner = item["oracle_winner"]
+
+        loo_dir = loo_root / scenario["name"]
+        for other_idx, other in enumerate(prepared):
+            if other_idx == idx:
+                continue
+            other_final = other["oracle"]["final_report"]
+            if not _is_mitigated(other_final):
+                continue
+            other_audit = make_audit(other["oracle"], other["camera"])
+            other_final_state = {
+                "candidate": other["oracle"]["final_candidate"],
+                "validation": {"issues": other_final["issues"]},
+                "requirement_brief": f"benchmark {other['scenario']['name']}",
+                "history": [],
+            }
+            compile_and_archive_wiki_case(
+                f"bench-{other['scenario']['name']}",
+                {"validation": {"issues": other["first"]["issues"]}},
+                other_final_state,
+                other_audit,
+                base_dir=loo_dir,
+            )
+            update_recipe_probe_feedback(f"CASE-bench-{other['scenario']['name']}", True, base_dir=loo_dir)
+
+        cold_arm = _eval_arm_row(
+            scenario, candidate, locked_paths,
+            ontology_base=None, max_operator_trials=budget_k, oracle_winner=oracle_winner,
+        )
+        warm_arm = _eval_arm_row(
+            scenario, candidate, locked_paths,
+            ontology_base=loo_dir, max_operator_trials=budget_k, oracle_winner=oracle_winner,
+        )
+
+        final_rep = oracle["final_report"]
+        cost = compute_engineering_cost(oracle["final_candidate"])
+        results.append({
             "scenario": scenario["name"],
-            "diameter_mm": diameter,
+            "diameter_mm": scenario["diameter_mm"],
             "disease": scenario["disease"],
-            "first_compliant": first["violation_count"] == 0,
-            "final_compliant": run["final_report"]["violation_count"] == 0,
-            "rounds": len(run["rounds"]),
-            "winning_operator": winning_operator,
-            "all_winning_operators": run["winning_operators"],
-            "pareto_candidates": run["pareto_total"],
+            "first_executable": bool(first["executable"]),
+            "final_executable": bool(final_rep["executable"]),
+            "first_zero_violation_excl_unknown": first["violation_count"] == 0,
+            "final_zero_violation_excl_unknown": final_rep["violation_count"] == 0,
+            "first_mitigated": _is_mitigated(first),
+            "final_mitigated": _is_mitigated(final_rep),
+            "final_pending_exceptions": int(final_rep.get("pending_exception_count", 0)),
+            "final_unknown_count": int(final_rep.get("unknown_count", 0)),
+            "final_violations": final_rep["violation_count"],
+            "rounds": len(oracle["rounds"]),
+            "winning_operator": oracle_winner,
+            "all_winning_operators": oracle["winning_operators"],
+            "pareto_candidates": oracle["pareto_total"],
             "total_cost_score": cost["total_cost_score"],
             "excavation_cost_index": cost["excavation_cost_index"],
             "material_cost_index": cost["material_cost_index"],
             "min_cover_margin_m": cost["min_cover_margin_m"],
             "min_clearance_margin_m": cost["min_clearance_margin_m"],
             "camera": camera,
-            "first_report": {"issues": first["issues"], "violation_count": first["violation_count"]},
-            "recipes": recipes,
-            "final_violations": run["final_report"]["violation_count"],
-        }
-        results.append(entry)
-
-        # 本体自进化：前 6 个场景的结果沉淀为 Wiki 案例（供后 6 个场景暖检索）。
-        if index < 6 and entry["final_compliant"]:
-            audit = make_audit(run, camera)
-            final_state = {
-                "candidate": run["final_candidate"],
-                "validation": {"issues": run["final_report"]["issues"]},
-                "requirement_brief": f"benchmark {scenario['name']}",
-                "history": [],
-            }
-            compile_and_archive_wiki_case(
-                f"bench-{scenario['name']}", {"validation": {"issues": first["issues"]}}, final_state, audit, base_dir=ontology_warm,
-            )
-            update_recipe_probe_feedback(f"CASE-bench-{scenario['name']}", True, base_dir=ontology_warm)
+            "budget_ablation": {
+                "max_operator_trials": budget_k,
+                "cold_no_memory": {
+                    "top1_hit": cold_arm["top1_hit"],
+                    "mitigated": cold_arm["final_mitigated"],
+                    "executable": cold_arm["final_executable"],
+                    "trials_total": cold_arm["trials_total"],
+                    "winning_operator": cold_arm["winning_operator"],
+                },
+                "warm_loo_memory": {
+                    "top1_hit": warm_arm["top1_hit"],
+                    "mitigated": warm_arm["final_mitigated"],
+                    "executable": warm_arm["final_executable"],
+                    "trials_total": warm_arm["trials_total"],
+                    "winning_operator": warm_arm["winning_operator"],
+                },
+            },
+        })
 
     total = len(results)
-    compliant_first = sum(1 for r in results if r["first_compliant"])
-    compliant_final = sum(1 for r in results if r["final_compliant"])
     avg_cost = sum(r["total_cost_score"] for r in results) / total
     avg_pareto = sum(r["pareto_candidates"] for r in results) / total
     nbv_triggers = sum(1 for r in results if r["camera"]["nbv"])
     profile_triggers = sum(1 for r in results if r["camera"]["longitudinal_profile"])
-    cold = [r for r in results[:6]]
-    warm = [r for r in results[6:]]
-    cold_hits = sum(1 for r in cold if hit_rate(r))
-    warm_hits = sum(1 for r in warm if hit_rate(r))
+    cold_hits = sum(1 for r in results if r["budget_ablation"]["cold_no_memory"]["top1_hit"])
+    warm_hits = sum(1 for r in results if r["budget_ablation"]["warm_loo_memory"]["top1_hit"])
+    cold_mitigated = sum(1 for r in results if r["budget_ablation"]["cold_no_memory"]["mitigated"])
+    warm_mitigated = sum(1 for r in results if r["budget_ablation"]["warm_loo_memory"]["mitigated"])
 
     metrics = {
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "scenarios": [{k: v for k, v in r.items() if k not in {"first_report", "recipes"}} for r in results],
+        "scenarios": results,
         "summary": {
             "scenario_count": total,
-            "first_pass_compliance": compliant_first / total,
-            "final_compliance": compliant_final / total,
+            "first_executable_rate": sum(1 for r in results if r["first_executable"]) / total,
+            "final_executable_rate": sum(1 for r in results if r["final_executable"]) / total,
+            "first_mitigated_rate": sum(1 for r in results if r["first_mitigated"]) / total,
+            "final_mitigated_rate": sum(1 for r in results if r["final_mitigated"]) / total,
+            "final_pending_exception_cases": sum(1 for r in results if r["final_pending_exceptions"] > 0),
+            "final_unknown_cases": sum(1 for r in results if r["final_unknown_count"] > 0),
             "avg_total_cost_score": round(avg_cost, 4),
             "avg_pareto_candidates": round(avg_pareto, 2),
             "nbv_trigger_count": nbv_triggers,
             "longitudinal_profile_trigger_count": profile_triggers,
-            "operator_hit_rate_cold": round(cold_hits / max(1, len(cold)), 4),
-            "operator_hit_rate_warm": round(warm_hits / max(1, len(warm)), 4),
+            "matched_budget_k": budget_k,
+            "operator_hit_rate_cold_matched": round(cold_hits / total, 4),
+            "operator_hit_rate_warm_loo_matched": round(warm_hits / total, 4),
+            "budgeted_mitigated_rate_cold": round(cold_mitigated / total, 4),
+            "budgeted_mitigated_rate_warm_loo": round(warm_mitigated / total, 4),
             "winning_operator_distribution": _distribution([op for r in results for op in r["all_winning_operators"]]),
             "disease_coverage": _distribution([r["disease"] for r in results]),
         },
     }
     (OUTPUT_DIR / "ablation_metrics.json").write_text(json.dumps(metrics, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
     (OUTPUT_DIR / "ablation_report.md").write_text(_markdown_report(metrics, elapsed=round(time.perf_counter() - started, 1)), encoding="utf-8")
-    print(f"benchmark complete: {compliant_final}/{total} 最终合规；报告见 {OUTPUT_DIR / 'ablation_report.md'}")
+    print(
+        f"benchmark complete: {sum(1 for r in results if r['final_executable'])}/{total} 可执行交付，"
+        f"{sum(1 for r in results if r['final_mitigated'])}/{total} 缓解完成（含待审特批/水力复核）；"
+        f"匹配预算(k={budget_k})命中率 cold={cold_hits}/{total} -> warm_loo={warm_hits}/{total}；"
+        f"报告见 {OUTPUT_DIR / 'ablation_report.md'}"
+    )
     return 0
 
 
@@ -393,34 +519,45 @@ def _distribution(items: list[str]) -> dict[str, int]:
 def _markdown_report(metrics: dict[str, Any], *, elapsed: float) -> str:
     summary = metrics["summary"]
     lines = [
-        "# 市政管网四大架构升级 · 消融实验报告",
+        "# 市政管网四大架构升级 · 消融实验报告（同口径 Fail-Closed + 留一法配对对照）",
         "",
         f"- 生成时间：{metrics['generated_at']}（耗时 {elapsed}s，全程确定性，无 VLM/宿主调用）",
-        f"- 场景数：{summary['scenario_count']}（DN300/DN400/DN500/DN600 × 5 类空间病害）",
+        f"- 场景数：{summary['scenario_count']}（DN300/DN400/DN500/DN600 × 5 类空间病害；同场景同预算配对对比 `max_operator_trials={summary['matched_budget_k']}`）",
         "",
         "## 汇总指标",
         "",
         "| 指标 | 数值 |",
         "| --- | --- |",
-        f"| 首次合规率 | {summary['first_pass_compliance']:.1%} |",
-        f"| 最终合规率（CEGIS ≤4 轮） | {summary['final_compliance']:.1%} |",
+        f"| 首次可执行交付率（executable=True） | {summary['first_executable_rate']:.1%} |",
+        f"| 最终可执行交付率（executable=True） | {summary['final_executable_rate']:.1%} |",
+        f"| 首次技术缓解率（无裸违约/碰撞/缺坡） | {summary['first_mitigated_rate']:.1%} |",
+        f"| 最终技术缓解率（含待审特批/待水力复核） | {summary['final_mitigated_rate']:.1%} |",
+        f"| 终态尚待绑定特批审批场景数 | {summary['final_pending_exception_cases']}/{summary['scenario_count']} |",
+        f"| 终态尚含 unknown（如 DN400+ 水力）场景数 | {summary['final_unknown_cases']}/{summary['scenario_count']} |",
         f"| 平均工程造价指数 J(S) | {summary['avg_total_cost_score']:.2f} |",
-        f"| 平均帕累托候选数/场景 | {summary['avg_pareto_candidates']:.1f} |",
+        f"| 平均帕累托候选数/场景（全量枚举参照） | {summary['avg_pareto_candidates']:.1f} |",
         f"| NBV 主动相机触发 | {summary['nbv_trigger_count']}/{summary['scenario_count']} |",
         f"| 纵断面渲染触发 | {summary['longitudinal_profile_trigger_count']}/{summary['scenario_count']} |",
-        f"| 算子命中率（本体冷启动） | {summary['operator_hit_rate_cold']:.1%} |",
-        f"| 算子命中率（本体自进化后） | {summary['operator_hit_rate_warm']:.1%} |",
+        f"| 配对 Top-1 算子命中率（无记忆对照组, k={summary['matched_budget_k']}） | {summary['operator_hit_rate_cold_matched']:.1%} |",
+        f"| 配对 Top-1 算子命中率（留一法本体记忆, k={summary['matched_budget_k']}） | {summary['operator_hit_rate_warm_loo_matched']:.1%} |",
+        f"| 限定预算缓解成功率（无记忆对照组, k={summary['matched_budget_k']}） | {summary['budgeted_mitigated_rate_cold']:.1%} |",
+        f"| 限定预算缓解成功率（留一法本体记忆, k={summary['matched_budget_k']}） | {summary['budgeted_mitigated_rate_warm_loo']:.1%} |",
         "",
         "## 逐场景结果",
         "",
-        "| 场景 | 管径 | 病害 | 首次合规 | 最终合规 | 轮次 | 胜出算子 | J(S) | 帕累托候选 |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| 场景 | 管径 | 病害 | 首可执行 | 终可执行 | 终缓解 | 待审特批 | Unknown | 胜出算子 | Cold Hit (k=2) | Warm LOO Hit (k=2) | J(S) |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for row in metrics["scenarios"]:
+        ba = row["budget_ablation"]
         lines.append(
             f"| {row['scenario']} | DN{row['diameter_mm']:.0f} | {row['disease']} |"
-            f" {'✓' if row['first_compliant'] else '✗'} | {'✓' if row['final_compliant'] else '✗'} |"
-            f" {row['rounds']} | {row['winning_operator'] or '-'} | {row['total_cost_score']:.2f} | {row['pareto_candidates']} |"
+            f" {'✓' if row['first_executable'] else '✗'} | {'✓' if row['final_executable'] else '✗'} |"
+            f" {'✓' if row['final_mitigated'] else '✗'} | {row['final_pending_exceptions']} | {row['final_unknown_count']} |"
+            f" {row['winning_operator'] or '-'} |"
+            f" {'✓' if ba['cold_no_memory']['top1_hit'] else '✗'} ({'✓' if ba['cold_no_memory']['mitigated'] else '✗'}) |"
+            f" {'✓' if ba['warm_loo_memory']['top1_hit'] else '✗'} ({'✓' if ba['warm_loo_memory']['mitigated'] else '✗'}) |"
+            f" {row['total_cost_score']:.2f} |"
         )
     lines += [
         "",

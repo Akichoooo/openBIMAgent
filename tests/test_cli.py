@@ -662,3 +662,33 @@ def test_agent_subcommand_error_envelope(tmp_path, capsys, monkeypatch) -> None:
     payload = _json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert payload["status"] == "error"
     assert "no model configured" in payload["error"]
+
+
+def test_agent_subcommand_profile_overrides_env_and_cache(tmp_path, capsys, monkeypatch) -> None:
+    import json as _json
+    import os as _os
+    from openbimagent.providers.registry import ModelRegistry, get_default_registry
+
+    seen_profiles: list[str] = []
+
+    def fake_chat(self, role, messages, tools=None, cancel_event=None, **kw):
+        seen_profiles.append(self.active_profile)
+        return {"content": f"ok:{self.active_profile}", "model_resolved": f"fake-{self.active_profile}"}
+
+    monkeypatch.setattr(ModelRegistry, "chat", fake_chat)
+    monkeypatch.setenv("OPENBIMAGENT_PROFILE", "official")
+    assert get_default_registry().active_profile == "official"
+
+    code = main([
+        "agent", "检查 profile 切换",
+        "--profile", "test",
+        "--sessions-dir", str(tmp_path / "sessions"),
+        "--workdir", str(tmp_path),
+        "--yes", "--json",
+    ])
+    assert code == 0
+    payload = _json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["status"] == "ok"
+    assert seen_profiles == ["test"]
+    assert payload["content"] == "ok:test"
+    assert _os.environ.get("OPENBIMAGENT_PROFILE") == "official"

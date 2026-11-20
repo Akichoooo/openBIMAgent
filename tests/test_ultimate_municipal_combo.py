@@ -15,9 +15,9 @@ import pytest
 
 from openbimagent.server.municipal_workflow import MunicipalWorkflowStore, WorkflowError
 from openbimagent.utility.candidate import (
-    DEFAULT_EXCEPTION_APPROVAL_ID,
     SANDBOX_OPERATORS,
     UtilityCandidate,
+    build_cover_exception_approval,
     check_candidate_state,
     compute_engineering_cost,
     evaluate_repair_sandbox,
@@ -47,7 +47,7 @@ def chain_candidate(
     count = len(anchors)
     grounds = grounds or tuple(11.0 for _ in range(count))
     if slopes is None:
-        slopes = tuple(lookup_pipe_normative_limits(diameter)["min_slope"] for _ in range(count - 1))
+        slopes = tuple(lookup_pipe_normative_limits(diameter)["design_min_slope"] for _ in range(count - 1))
     elif isinstance(slopes, (int, float)):
         slopes = tuple(float(slopes) for _ in range(count - 1))
     return {
@@ -98,16 +98,21 @@ def chain_candidate(
 # =====================================================================================
 
 
-@pytest.mark.parametrize("diameter,min_slope,spacing", [
-    (300.0, 0.003, 40.0),
-    (400.0, 0.002, 40.0),
-    (500.0, 0.0015, 40.0),
-    (600.0, 0.0010, 40.0),
-    (800.0, 0.0010, 50.0),
+@pytest.mark.parametrize("diameter,normative_slope,design_slope,expected_conf,expected_enf,spacing", [
+    (300.0, 0.003, 0.003, "high", "production", 40.0),
+    (400.0, 0.0015, 0.002, "medium", "review_required", 40.0),
+    (500.0, None, 0.0015, None, "review_required", 40.0),
+    (600.0, None, 0.0010, None, "review_required", 40.0),
+    (800.0, None, 0.0010, None, "review_required", 50.0),
 ])
-def test_lookup_pipe_normative_limits_band_table(diameter, min_slope, spacing):
+def test_lookup_pipe_normative_limits_band_table(diameter, normative_slope, design_slope, expected_conf, expected_enf, spacing):
     limits = lookup_pipe_normative_limits(diameter)
-    assert limits["min_slope"] == min_slope
+    assert limits["min_slope"] == normative_slope
+    assert limits["normative_min_slope"] == normative_slope
+    assert limits["design_min_slope"] == design_slope
+    assert limits["min_slope_confidence"] == expected_conf
+    assert limits["min_slope_enforcement"] == expected_enf
+    assert limits["min_slope_verified_for_verdict"] is (diameter == 300.0)
     assert limits["max_well_spacing_m"] == spacing
     assert limits["min_cover_m"] == pytest.approx(0.7)
     assert limits["min_obstacle_clearance_m"] == pytest.approx(0.15)
@@ -133,7 +138,14 @@ def test_network_solver_solves_each_diameter_and_costs_are_real(diameter):
     assert result.compiled_ir is not None
     assert all(segment.diameter_mm == diameter for segment in result.compiled_ir.segments)
     slope_evidence = [item for item in result.compiled_ir.evidence if item.check_name == "slope_in_spec"]
-    assert slope_evidence and all(item.status.value == "pass" for item in slope_evidence)
+    assert slope_evidence
+    validation = validate_utility_candidate(UtilityCandidate(solver_input=payload))
+    if diameter == 300.0:
+        assert all(item.status.value == "pass" for item in slope_evidence)
+        assert validation.executable is True
+    else:
+        assert all(item.status.value == "unknown" for item in slope_evidence)
+        assert validation.executable is False
     cost = compute_engineering_cost(payload)
     assert cost["total_cost_score"] == pytest.approx(cost["excavation_cost_index"] + cost["material_cost_index"], abs=1e-4)
     assert cost["excavation_cost_index"] > 0 and cost["total_length_m"] == pytest.approx(10.0)
@@ -165,6 +177,31 @@ def test_op_slope_regrade_uses_per_diameter_minimum_and_locks_block_only_locked_
     assert patch["path"] == "/segments/0/design_slope" and patch["value"] == 0.002
     locked = evaluate_repair_sandbox(UtilityCandidate(solver_input=candidate), locked_paths=("/segments",))
     assert locked["winner_patches"] == []
+
+
+def test_op_slope_regrade_propagates_downstream_anchor_without_nameerror():
+    from copy import deepcopy
+    from openbimagent.utility.candidate import _op_slope_regrade, freeze_rule_context
+
+    # W1=9.8, L=10m, P1 initial slope=0.001 -> natural(W2)=9.790; W2 explicit anchor=9.785 (> 9.780 + 0.001 after regrade to 0.002).
+    candidate = chain_candidate(400.0, anchors=(9.8, 9.785, None), slopes=(0.001, 0.002), length=10.0)
+    payload = deepcopy(candidate)
+    patches = _op_slope_regrade(payload, context=freeze_rule_context(), locked_paths=())
+    assert payload["nodes"][1]["invert_anchor_m"] == pytest.approx(9.78)
+    assert any(p["path"] == "/nodes/1/invert_anchor_m" for p in patches)
+    ledger = evaluate_repair_sandbox(UtilityCandidate(solver_input=candidate))
+    assert ledger["winning_operator"] == "op_slope_regrade"
+
+
+def test_unified_network_chain_geometry_matches_candidate_and_vision():
+    from openbimagent.utility.candidate import _solve_network_geometry
+    from openbimagent.utility.geometry import solve_network_chain_geometry
+
+    payload = chain_candidate(300.0, anchors=(9.8, None, None), slopes=(0.004, 0.005), length=15.0)
+    direct = solve_network_chain_geometry(payload)
+    wrapped = _solve_network_geometry(payload)
+    assert direct["ok"] is True
+    assert direct == wrapped
 
 
 def test_op_drop_manhole_wins_overhead_conduit_crossing_and_only_touches_unlocked_nodes():
@@ -230,23 +267,74 @@ def test_op_insert_intermediate_manhole_splits_overlength_span():
 
 
 def test_op_concrete_encasement_exception_requires_explicit_approval():
+    # 状态 0：仅加 protection_measure="concrete_encasement"，无绑定审批 → 绝不能伪造成 executable=True 或自动填入默认审批号。
+    bare_encased = chain_candidate(300.0, anchors=(10.02, None))
+    bare_encased["segments"][0]["protection_measure"] = "concrete_encasement"
+    bare_val = validate_utility_candidate(UtilityCandidate(solver_input=bare_encased))
+    assert bare_val.executable is False
+    bare_cover = next(i for i in bare_val.issues if i.check_name == "cover_depth_in_spec")
+    assert bare_cover.evidence["allow_exception_proposal"] is False
+    assert bare_cover.evidence["protection_implemented"] is True
+    assert bare_cover.evidence["exception_applied"] is False
+    assert bare_cover.evidence["exception_approval_status"] == "pending_approval"
+    assert bare_cover.evidence["exception_approval_id"] is None
+
+    # 状态 1：未授权 allow_exception_approval → CEGIS 不得提案加包封。
     candidate = chain_candidate(300.0, anchors=(10.02, None))
-    # 未授权：CEGIS 绝不能自授国标特批 → 无补丁。
     unapproved = evaluate_repair_sandbox(UtilityCandidate(solver_input=candidate), locked_paths=("/nodes/0/invert_anchor_m",))
     assert unapproved["winner_patches"] == []
-    # 显式授权 + 起点锁定：满包混凝土加固受控特批胜出。
-    approved = chain_candidate(300.0, anchors=(10.02, None), constraints={"allow_exception_approval": True})
-    ledger = evaluate_repair_sandbox(UtilityCandidate(solver_input=approved), locked_paths=("/nodes/0/invert_anchor_m",))
+
+    # 状态 1→2：显式允许提案 + 起点锁定 → 提案落实 concrete_encasement，但未绑定审批前仍保持 pending 且 executable=False。
+    proposal_allowed = chain_candidate(300.0, anchors=(10.02, None), constraints={"allow_exception_approval": True})
+    ledger = evaluate_repair_sandbox(UtilityCandidate(solver_input=proposal_allowed), locked_paths=("/nodes/0/invert_anchor_m",))
     assert ledger["winning_operator"] == "op_concrete_encasement_exception"
     segments = next(p["value"] for p in ledger["winner_patches"] if p["path"] == "/segments")
-    assert all(s.get("protection_measure") == "concrete_encasement" for s in segments)
-    patched = deepcopy(approved)
+    assert all(s.get("protection_measure") == "concrete_encasement" and not s.get("exception_approval_id") for s in segments)
+    patched = deepcopy(proposal_allowed)
     patched["segments"] = deepcopy(segments)
-    report = check_candidate_state(patched)
-    assert report["exception_applied"] is True
-    cover_issues = [i for i in report["issues"] if i["check_name"] == "cover_depth_in_spec"]
-    assert cover_issues and all(i.get("exception_applied") and i.get("exception_approval_id") == DEFAULT_EXCEPTION_APPROVAL_ID for i in cover_issues)
-    assert report["violation_count"] == 0
+    pending_report = check_candidate_state(patched)
+    assert pending_report["exception_applied"] is False
+    assert pending_report["pending_exception_count"] == 1
+    assert pending_report["violation_count"] == 1
+    assert pending_report["executable"] is False
+    pending_cover = [i for i in pending_report["issues"] if i["check_name"] == "cover_depth_in_spec"]
+    assert pending_cover and all(
+        i.get("protection_implemented") is True
+        and i.get("exception_applied") is False
+        and i.get("exception_approval_id") is None
+        and i.get("exception_approval_status") == "pending_approval"
+        for i in pending_cover
+    )
+
+    # 状态 3：绑定当前候选、规则与适用范围的审批记录 → 才成立 executable=True。
+    approval = build_cover_exception_approval(
+        patched,
+        approval_id="APR-2026-001",
+        rule_id="MU-ELEV-001",
+        segment_ids=("P1",),
+        surface_contexts=("driveway",),
+        approved_min_cover_m=0.45,
+        approver_id="chief-engineer-zhang",
+        rationale="W1 锚点受现状接入井高程锁定，P1 段采用满包混凝土加固并经专项复核。",
+    )
+    approved_report = check_candidate_state(patched, exception_approvals=[approval])
+    assert approved_report["exception_applied"] is True
+    assert approved_report["pending_exception_count"] == 0
+    assert approved_report["violation_count"] == 0
+    assert approved_report["executable"] is True
+    approved_val = validate_utility_candidate(UtilityCandidate(solver_input=patched), exception_approvals=[approval])
+    assert approved_val.executable is True
+    approved_cover = [i for i in approved_report["issues"] if i["check_name"] == "cover_depth_in_spec"]
+    assert approved_cover and all(i.get("exception_applied") and i.get("exception_approval_id") == "APR-2026-001" for i in approved_cover)
+
+    # 负例：篡改候选/范围不匹配/状态为 pending 时 fail-closed。
+    mutated = deepcopy(patched)
+    mutated["segments"][0]["design_slope"] = 0.004
+    assert validate_utility_candidate(UtilityCandidate(solver_input=mutated), exception_approvals=[approval]).executable is False
+    wrong_surface = approval.model_copy(update={"surface_contexts": ("sidewalk",)})
+    assert validate_utility_candidate(UtilityCandidate(solver_input=patched), exception_approvals=[wrong_surface]).executable is False
+    pending_record = approval.model_copy(update={"status": "pending"})
+    assert validate_utility_candidate(UtilityCandidate(solver_input=patched), exception_approvals=[pending_record]).executable is False
 
 
 def test_pareto_ledger_ranks_lexicographically_and_keeps_compat_fields():
@@ -538,6 +626,25 @@ def test_two_hop_retrieval_returns_recipes_and_filters_demoted(tmp_path):
     assert "> [!WARNING] DEMOTED BY HARNESS PROBE (fail_streak >= 2)" in markdown
     after = retrieve_ontology_recipes({}, [{"rule_id": "MU-WELL-001"}], base_dir=base)
     assert after["cases"] == [] and after["demoted_excluded"] == ["CASE-combo-2"]
+    # 关键隔离：仅案例节点被熔断，系统内置全局算子绝不被毒案例连坐永久除名。
+    assert after["operator_stats"]["Operator/op_insert_intermediate_manhole"]["demoted"] is False
+    assert "op_insert_intermediate_manhole" in after["operator_priority"]
+
+
+def test_sandbox_max_operator_trials_controls_budget():
+    candidate = chain_candidate(300.0, anchors=(9.8, None), length=95.0)
+    # 静态默认排序首位是 op_slope_regrade，op_insert_intermediate_manhole 在第 4 位；
+    # 限制预算 k=1 且用静态序时应无法触达插井，记忆重排置顶后再以 k=1 即可一次命中。
+    limited_cold = evaluate_repair_sandbox(UtilityCandidate(solver_input=candidate), max_operator_trials=1)
+    assert limited_cold["operator_trials_executed"] == 1
+    assert limited_cold["winner_patches"] == []
+    limited_warm = evaluate_repair_sandbox(
+        UtilityCandidate(solver_input=candidate),
+        operator_priority=["op_insert_intermediate_manhole"],
+        max_operator_trials=1,
+    )
+    assert limited_warm["operator_trials_executed"] == 1
+    assert limited_warm["winning_operator"] == "op_insert_intermediate_manhole"
 
 
 def test_probe_pass_path_resets_streak_and_pass_counts(tmp_path):

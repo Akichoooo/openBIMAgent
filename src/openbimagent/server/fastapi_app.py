@@ -274,24 +274,30 @@ def build_m2_readonly_app(
                 status_code=400,
                 content={"status": "error", "error": "缺少 capability 参数"},
             )
-        from openbimagent.core.toolset import current_toolset, is_allowed
+        from openbimagent.core.governance import GovernanceDecision, default_governance_adapter
+        from openbimagent.core.plugin import PluginPolicyForbiddenError
 
-        if not is_allowed(capability):
-            return JSONResponse(status_code=403, content={
-                "status": "error", "code": "toolset_denied",
-                "error": f"工具集 {current_toolset()} 不允许能力 {capability}",
-            })
+        verdict = default_governance_adapter().evaluate_capability(
+            capability,
+            registry=default_plugin_registry,
+            confirm=False,
+            allow_prompt=False,
+        )
+        if verdict.decision is GovernanceDecision.DENY:
+            content: dict[str, object] = {"status": "error", "code": verdict.code}
+            if verdict.code != "policy_denied" and verdict.reason:
+                content["error"] = verdict.reason
+            return JSONResponse(status_code=403, content=content)
+        if verdict.decision is GovernanceDecision.UNAVAILABLE:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "unavailable",
+                    "code": verdict.code,
+                    "error": verdict.reason,
+                },
+            )
         payload = body.get("payload", {})
-        from openbimagent.core.plugin import CapabilityPolicyDecision
-
-        policy = default_plugin_registry.capability_policy_for(capability)
-        if policy and policy.decision is CapabilityPolicyDecision.FORBIDDEN:
-            return JSONResponse(status_code=403, content={"status": "error", "code": "policy_denied"})
-        if policy and policy.decision is CapabilityPolicyDecision.PROMPT:
-            return JSONResponse(status_code=503, content={
-                "status": "unavailable", "code": "approval_binding_required",
-                "error": "Direct invocation has no bound approval; use the run approval workflow",
-            })
         confirm = False
         if not invoke_guard.try_acquire():
             return JSONResponse(
@@ -309,6 +315,11 @@ def build_m2_readonly_app(
             # 求解器为同步 CPU 密集实现：放线程池执行，避免占死事件循环
             res = await asyncio.to_thread(
                 default_plugin_registry.invoke, capability, confirm=confirm, **payload
+            )
+        except PluginPolicyForbiddenError as exc:
+            return JSONResponse(
+                status_code=403,
+                content={"status": "error", "code": exc.code, "error": str(exc)},
             )
         except Exception as exc:  # noqa: BLE001 — 端点返回结构化错误而非 500
             return JSONResponse(

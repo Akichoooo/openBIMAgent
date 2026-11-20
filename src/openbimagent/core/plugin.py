@@ -170,7 +170,11 @@ class CapabilityPolicyRule:
 
 
 class PluginPolicyForbiddenError(PermissionError):
-    """能力被策略禁止 (forbidden)。"""
+    """能力被策略禁止 (forbidden / org_denied / toolset_denied)。"""
+
+    def __init__(self, message: str = "", *, code: str = "policy_denied") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class PluginPolicyPromptRequiredError(PermissionError):
@@ -323,17 +327,19 @@ class PluginRegistry:
         - prompt：必须显式 ``confirm=True`` 方可执行（人工确认语义）
         - allow / 无策略：直接放行
         """
-        policy = self.capability_policy_for(capability)
-        if policy is not None:
-            if policy.decision is CapabilityPolicyDecision.FORBIDDEN:
-                raise PluginPolicyForbiddenError(
-                    f"能力 '{capability}' 被策略禁止 (pattern={policy.pattern}): {policy.justification}"
-                )
-            if policy.decision is CapabilityPolicyDecision.PROMPT and not confirm:
-                raise PluginPolicyPromptRequiredError(
-                    f"能力 '{capability}' 需人工确认 (pattern={policy.pattern}): "
-                    f"{policy.justification}；调用方须显式传 confirm=True"
-                )
+        from openbimagent.core.governance import GovernanceDecision, default_governance_adapter
+
+        gov = default_governance_adapter()
+        verdict = gov.evaluate_capability(
+            capability,
+            registry=self,
+            confirm=confirm,
+            allow_prompt=True,
+        )
+        if verdict.decision is GovernanceDecision.DENY:
+            raise PluginPolicyForbiddenError(verdict.reason, code=verdict.code)
+        if verdict.decision is GovernanceDecision.PROMPT:
+            raise PluginPolicyPromptRequiredError(verdict.reason)
 
         plugin_id = self._capabilities.get(capability)
         if plugin_id is None:
@@ -344,17 +350,10 @@ class PluginRegistry:
             raise RuntimeError(f"提供能力 '{capability}' 的插件 '{plugin_id}' 不可用 (state={getattr(plugin, 'state', None)})")
 
         # P1-2 hooks：pre_tool 可否决（fail-closed），post_tool 观测（成功/异常都触发）
-        from openbimagent.core.hooks import default_hook_bus
-
-        bus = default_hook_bus()
-        bus.check("pre_tool", capability=capability, plugin_id=plugin_id, confirm=confirm)
-        try:
-            result = plugin.invoke_capability(capability, *args, **kwargs)
-        except Exception as exc:
-            bus.emit("post_tool", capability=capability, plugin_id=plugin_id, error=str(exc))
-            raise
-        bus.emit("post_tool", capability=capability, plugin_id=plugin_id, result=type(result).__name__)
-        return result
+        return gov.run_with_hooks(
+            lambda: plugin.invoke_capability(capability, *args, **kwargs),
+            hook_context={"capability": capability, "plugin_id": plugin_id, "confirm": confirm},
+        )
 
     def get_plugin(self, plugin_id: str) -> BIMPlugin | None:
         """获取指定插件实例。"""

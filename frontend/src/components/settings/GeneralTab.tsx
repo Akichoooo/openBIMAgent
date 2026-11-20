@@ -117,6 +117,9 @@ export function GeneralTab() {
 
   return (
     <div className="space-y-6 pb-8 text-neutral-800 dark:text-neutral-200">
+      {/* 页标题（与其他 tab 统一） */}
+      <h2 className="text-xl font-bold tracking-tight text-foreground">通用</h2>
+
       {/* 1. 权限与沙盒设置 (对齐图二、图三首区) */}
       <section className="space-y-3">
         <h3 className="text-xs font-semibold text-neutral-500 dark:text-neutral-400 uppercase tracking-wider px-1">

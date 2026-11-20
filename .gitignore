@@ -68,3 +68,8 @@ domain_packs/*/assets/auto_archive/
 domain_packs/*/wiki_ontology/
 # 消融基准输出
 output/
+# Archify 架构图输出
+.archify/
+docs/架构图/
+.pytest_tmp/
+

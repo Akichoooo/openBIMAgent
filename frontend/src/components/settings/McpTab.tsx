@@ -412,17 +412,13 @@ export const McpTab: React.FC = () => {
       {/* 顶部标题区 (1:1 对齐截图顶部) */}
       <div className="space-y-1.5">
         <h2 className="text-xl font-bold tracking-tight text-foreground">MCP 配置</h2>
-        <div className="flex items-center space-x-2 text-xs text-neutral-500">
-          <span>配置文件:</span>
-          <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800/80 text-neutral-600 dark:text-neutral-300 border border-neutral-200/70 dark:border-neutral-700/70">
-            {configPath}
-          </span>
-        </div>
       </div>
 
-      {/* 副操作栏: MCP 配置标签 + 恢复默认 / 保存 MCP 按钮 */}
+      {/* 副操作栏: 配置文件路径 + 恢复默认 / 保存 MCP 按钮 */}
       <div className="flex items-center justify-between pt-1">
-        <span className="text-xs font-medium text-neutral-500">MCP 配置</span>
+        <span className="font-mono text-[11px] text-neutral-400 max-w-[50%] truncate" title={configPath}>
+          {configPath}
+        </span>
         <div className="flex items-center space-x-2">
           <Button
             variant="outline"
@@ -447,7 +443,7 @@ export const McpTab: React.FC = () => {
       <div className="space-y-3">
         {/* 表格标题栏 */}
         <div className="flex items-center justify-between">
-          <h3 className="text-sm font-semibold text-foreground">MCP Servers</h3>
+          <h3 className="text-sm font-semibold text-foreground">MCP 服务</h3>
           <div className="flex items-center space-x-2">
             <Button
               variant="outline"

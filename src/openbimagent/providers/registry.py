@@ -18,10 +18,10 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-import httpx
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from openbimagent.providers import dialects
+from openbimagent.providers.adapter import call_with_resilience, is_retryable_error
 from openbimagent.providers.dialects import PROVIDER_TYPE_MAP, CircuitBreaker, DialectError, reasoning_payload
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config" / "models.toml"
@@ -351,91 +351,49 @@ class ModelRegistry(BaseModel):
         api_key = self.api_key_for(model.provider)
         attempts = int(self.resilience.retry.get("max", 3))
         base_ms = int(self.resilience.retry.get("base_ms", 1000))
-        last_exc: Exception | None = None
-        for attempt in range(attempts):
-            attempt_diag: dict[str, Any] = {
-                "model": model_name,
-                "provider": model.provider,
-                "endpoint": _provider_endpoint(provider),
-                "retry_index": attempt,
-                "started_at": time.time(),
-                "request_sent": False,
-            }
-            if cancel_event is not None and cancel_event.is_set():
-                attempt_diag.update(outcome="cancelled_before_request", duration_ms=0.0)
-                if diagnostics is not None:
-                    diagnostics.setdefault("attempts", []).append(attempt_diag)
-                result = dialects.aborted_completion(
-                    reason=cancel_reason or "pre_cancelled", diagnostics=attempt_diag
-                )
-                with self._breaker_lock:
-                    self._breaker.record(model_name, False)
-                return result
-            attempt_started = time.perf_counter()
-            try:
-                result = dialects.chat(
-                    dialect,
-                    model=model_name,
-                    messages=messages,
-                    base_url=provider.base_url,
-                    api_key=api_key,
-                    tools=tools,
-                    tool_choice=tool_choice,
-                    timeout_s=self.resilience.timeout_s,
-                    cancel_event=cancel_event,
-                    cancel_reason=cancel_reason,
-                    default_headers=provider.default_headers or None,
-                    extra_params=reasoning_payload(model_name, reasoning_level)
-                    if reasoning_level
-                    else None,
-                    on_delta=get_delta_sink(),
-                    diagnostics=attempt_diag,
-                )
-            except Exception as exc:
-                last_exc = exc
-                attempt_diag.update(
-                    outcome="error",
-                    duration_ms=round((time.perf_counter() - attempt_started) * 1000, 1),
-                    error_type=type(exc).__name__,
-                    error=str(exc)[:500],
-                    http_status=(
-                        exc.response.status_code
-                        if isinstance(exc, httpx.HTTPStatusError)
-                        else attempt_diag.get("http_status")
-                    ),
-                )
-                if diagnostics is not None:
-                    diagnostics.setdefault("attempts", []).append(attempt_diag)
-                with self._breaker_lock:
-                    self._breaker.record(model_name, False)
-                if cancel_event is not None and cancel_event.is_set():
-                    raise  # abort 不重试,直接上抛
-                if not _is_retryable(exc) or attempt == attempts - 1:
-                    raise
-                time.sleep(base_ms / 1000 * (2**attempt))
-            else:
-                attempt_diag["duration_ms"] = round((time.perf_counter() - attempt_started) * 1000, 1)
-                attempt_diag["outcome"] = "aborted" if result.get("aborted") else "completed"
-                attempt_diag["aborted"] = bool(result.get("aborted"))
-                attempt_diag["response_model"] = result.get("response_model")
-                if diagnostics is not None:
-                    diagnostics.setdefault("attempts", []).append(attempt_diag)
-                with self._breaker_lock:
-                    self._breaker.record(model_name, not bool(result.get("aborted")))
-                if result.get("aborted"):
-                    if diagnostics is not None:
-                        diagnostics["aborted"] = True
-                        diagnostics["cancel_reason"] = result.get("cancel_reason") or cancel_reason or "cancel_event"
-                    return result  # caller decides; never treated as a valid report
-                return result
-        raise last_exc  # type: ignore[misc]
+
+        def _invoke(attempt_diag: dict[str, Any]) -> dict[str, Any]:
+            return dialects.chat(
+                dialect,
+                model=model_name,
+                messages=messages,
+                base_url=provider.base_url,
+                api_key=api_key,
+                tools=tools,
+                tool_choice=tool_choice,
+                timeout_s=self.resilience.timeout_s,
+                cancel_event=cancel_event,
+                cancel_reason=cancel_reason,
+                default_headers=provider.default_headers or None,
+                extra_params=reasoning_payload(model_name, reasoning_level)
+                if reasoning_level
+                else None,
+                on_delta=get_delta_sink(),
+                diagnostics=attempt_diag,
+            )
+
+        def _record(success: bool) -> None:
+            with self._breaker_lock:
+                self._breaker.record(model_name, success)
+
+        return call_with_resilience(
+            _invoke,
+            retry_max=attempts,
+            base_ms=base_ms,
+            model_name=model_name,
+            provider_name=model.provider,
+            endpoint=_provider_endpoint(provider),
+            cancel_event=cancel_event,
+            cancel_reason=cancel_reason,
+            diagnostics=diagnostics,
+            retry_predicate=_is_retryable,
+            on_attempt_outcome=_record,
+        )
 
 
 def _is_retryable(exc: Exception) -> bool:
     """瞬时故障才重试:网络层错误、429、5xx;4xx(鉴权/参数)与方言不支持不重试。"""
-    if isinstance(exc, httpx.HTTPStatusError):
-        return exc.response.status_code == 429 or exc.response.status_code >= 500
-    return isinstance(exc, httpx.TransportError)
+    return is_retryable_error(exc)
 
 
 _registry_cache: dict[tuple[str, str | None], ModelRegistry] = {}
@@ -459,8 +417,9 @@ def get_delta_sink() -> Any:
 
 def get_default_registry(profile: str | None = None) -> ModelRegistry:
     """加载仓库内置 config/models.toml(按 (path, profile) 缓存)。"""
-    key = (str(DEFAULT_CONFIG_PATH), profile)
+    resolved_profile = profile or os.environ.get(PROFILE_ENV_VAR) or DEFAULT_PROFILE
+    key = (str(DEFAULT_CONFIG_PATH), resolved_profile)
     with _registry_lock:
         if key not in _registry_cache:
-            _registry_cache[key] = ModelRegistry.load(DEFAULT_CONFIG_PATH, profile=profile)
+            _registry_cache[key] = ModelRegistry.load(DEFAULT_CONFIG_PATH, profile=resolved_profile)
         return _registry_cache[key]

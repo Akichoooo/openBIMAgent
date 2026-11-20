@@ -234,6 +234,7 @@ def chat(
             cancel_event=cancel_event,
             cancel_reason=cancel_reason,
             default_headers=default_headers,
+            on_delta=on_delta,
             diagnostics=diagnostics,
         )
     if dialect is Dialect.ANTHROPIC:
@@ -246,8 +247,11 @@ def chat(
             tool_choice=tool_choice,
             timeout_s=timeout_s,
             cancel_event=cancel_event,
+            cancel_reason=cancel_reason,
             default_headers=default_headers,
             extra_params=extra_params,
+            on_delta=on_delta,
+            diagnostics=diagnostics,
         )
     if dialect is Dialect.OPENAI_RESPONSES:
         return _chat_openai_responses(
@@ -259,8 +263,11 @@ def chat(
             tool_choice=tool_choice,
             timeout_s=timeout_s,
             cancel_event=cancel_event,
+            cancel_reason=cancel_reason,
             default_headers=default_headers,
             extra_params=extra_params,
+            on_delta=on_delta,
+            diagnostics=diagnostics,
         )
     raise NotImplementedError(f"未实现的方言: {dialect}")
 
@@ -277,6 +284,7 @@ def _chat_google_genai(
     cancel_event: threading.Event | None,
     cancel_reason: str | None,
     default_headers: dict[str, str] | None,
+    on_delta: Any = None,
     diagnostics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Google Gen AI SDK 方言:消息/图片/函数调用双向适配为统一 chat.completion 形态。
@@ -351,6 +359,11 @@ def _chat_google_genai(
         return aborted_completion(reason=cancel_reason or "cancel_event", diagnostics=transport)
     result = _google_response_to_completion(response)
     message = result["choices"][0]["message"]
+    if on_delta is not None:
+        if message.get("reasoning"):
+            on_delta("reasoning", message["reasoning"])
+        if message.get("content"):
+            on_delta("delta", message["content"])
     transport.update(
         response_model=str(getattr(response, "model_version", None) or ""),
         content_chars=len(message.get("content") or ""),
@@ -625,113 +638,21 @@ def _chat_openai_completions(
         "Content-Type": "application/json",
     }
 
-    transport = diagnostics if diagnostics is not None else {}
-    started = time.perf_counter()
-    transport.update(
-        transport="openai-completions",
-        model_alias=model,
-        endpoint=url,
-        stream=True,
-        request_started_at=time.time(),
-        request_started_ms=0.0,
-        request_sent=False,
-        request_options=sorted(extra_params) if extra_params else [],
-        cancel_guarantee="socket_close_requested",
+    acc = _new_stream_acc()
+    return _run_sse_chat(
+        transport_name="openai-completions",
+        model=model,
+        url=url,
+        payload=payload,
+        headers=headers,
+        timeout_s=timeout_s,
+        cancel_event=cancel_event,
+        cancel_reason=cancel_reason,
+        extra_params=extra_params,
+        diagnostics=diagnostics,
+        consume_line=lambda line: _consume_sse_line(line, acc, on_delta=on_delta),
+        acc=acc,
     )
-
-    def mark(key: str) -> None:
-        transport[key] = round((time.perf_counter() - started) * 1000, 1)
-
-    if cancel_event is not None and cancel_event.is_set():
-        return aborted_completion(reason=cancel_reason or "pre_cancelled", diagnostics=transport)
-
-    acc: dict[str, Any] = {
-        "content_parts": [],
-        "reasoning_parts": [],
-        "tool_calls": {},
-        "finish_reason": None,
-        "usage": None,
-        "response_model": None,
-    }
-    holder: dict[str, Any] = {}  # 主线程 abort 时要关闭的 client/response
-    errors: list[BaseException] = []
-
-    def _worker() -> None:
-        try:
-            with httpx.Client(timeout=httpx.Timeout(timeout_s)) as client:
-                holder["client"] = client
-                transport["request_sent"] = True
-                with client.stream("POST", url, json=payload, headers=headers) as resp:
-                    holder["response"] = resp
-                    mark("headers_at_ms")
-                    transport["http_status"] = getattr(resp, "status_code", None)
-                    transport["content_type"] = resp.headers.get("content-type", "")
-                    resp.raise_for_status()
-                    # WAF 检测:agentrouter 速率限流时返回 200 + text/html 挑战页,
-                    # 若不拦截会被 _consume_sse_line 静默吞掉(只认 "data:" 行)→ 空响应假成功。
-                    ct = resp.headers.get("content-type", "").lower()
-                    if "text/html" in ct:
-                        raise WAFChallengeError(
-                            f"响应为 HTML(content-type={ct!r}),疑似 Aliyun WAF 挑战页(速率限流);退避后重试"
-                        )
-                    for line in resp.iter_lines():
-                        stripped = line.strip()
-                        if stripped.startswith("data:"):
-                            data_text = stripped[len("data:"):].strip()
-                            if data_text and data_text != "[DONE]":
-                                transport.setdefault("first_event_at_ms", round((time.perf_counter() - started) * 1000, 1))
-                                transport["event_count"] = int(transport.get("event_count", 0)) + 1
-                        before_content = len(acc["content_parts"])
-                        before_reasoning = len(acc["reasoning_parts"])
-                        if not _consume_sse_line(line, acc, on_delta=on_delta):
-                            break
-                        if len(acc["content_parts"]) > before_content:
-                            transport.setdefault("first_content_at_ms", round((time.perf_counter() - started) * 1000, 1))
-                        if len(acc["reasoning_parts"]) > before_reasoning:
-                            transport.setdefault("first_reasoning_at_ms", round((time.perf_counter() - started) * 1000, 1))
-        except BaseException as exc:  # abort 关闭连接时 worker 也会在此落地
-            transport["error_type"] = type(exc).__name__
-            transport["error"] = str(exc)[:500]
-            errors.append(exc)
-
-    thread = threading.Thread(target=_worker, daemon=True)
-    thread.start()
-    aborted = False
-    while thread.is_alive():
-        thread.join(timeout=ABORT_POLL_INTERVAL_S)
-        if cancel_event is not None and cancel_event.is_set():
-            aborted = True
-            transport["cancel_reason"] = cancel_reason or "cancel_event"
-            transport["close_requested"] = True
-            resp = holder.get("response")
-            if resp is not None:
-                resp.close()
-            elif holder.get("client") is not None:
-                holder["client"].close()
-            thread.join(timeout=5)
-            transport["worker_exited"] = not thread.is_alive()
-            break
-    else:
-        transport["worker_exited"] = True
-    if aborted:
-        transport["aborted"] = True
-    transport.update(
-        content_chars=sum(len(part) for part in acc["content_parts"]),
-        reasoning_chars=sum(len(part) for part in acc["reasoning_parts"]),
-        finish_reason=acc.get("finish_reason"),
-        usage_present=bool(acc.get("usage")),
-        response_model=acc.get("response_model"),
-    )
-    mark("ended_at_ms")
-    if errors and not aborted:
-        raise errors[0]
-    result = _assemble_completion(acc, aborted=aborted)
-    if aborted:
-        result["cancel_reason"] = cancel_reason or "cancel_event"
-        transport.setdefault("cancel_reason", result["cancel_reason"])
-    if diagnostics is not None:
-        result["diagnostics"] = transport
-    return result
 
 
 def _consume_sse_line(line: str, acc: dict[str, Any], on_delta: Any = None) -> bool:
@@ -819,13 +740,12 @@ def _stream_sse_with_abort(
     timeout_s: int,
     cancel_event: threading.Event | None,
     consume_line: Any,
+    cancel_reason: str | None = None,
+    acc: dict[str, Any] | None = None,
+    transport: dict[str, Any] | None = None,
+    started: float | None = None,
 ) -> bool:
-    """SSE 流消费 + 全程可 abort(与 _chat_openai_completions 同语义,供 HTTP 方言复用)。
-
-    worker 线程逐行交给 consume_line(返回 False 即收尾),主线程每 0.5s 轮询 cancel_event,
-    置位即关闭连接。返回是否 aborted;非 abort 的异常原样上抛(HTTPStatusError/TransportError
-    由 registry 判定重试,WAF HTML 挑战页统一转 WAFChallengeError)。
-    """
+    """SSE 流消费 + 全程可 abort(供所有 HTTP 流式方言共享,并统一记录 transport 诊断)。"""
     holder: dict[str, Any] = {}
     errors: list[BaseException] = []
 
@@ -833,8 +753,15 @@ def _stream_sse_with_abort(
         try:
             with httpx.Client(timeout=httpx.Timeout(timeout_s)) as client:
                 holder["client"] = client
+                if transport is not None:
+                    transport["request_sent"] = True
                 with client.stream("POST", url, json=payload, headers=headers) as resp:
                     holder["response"] = resp
+                    if transport is not None and started is not None:
+                        transport["headers_at_ms"] = round((time.perf_counter() - started) * 1000, 1)
+                    if transport is not None:
+                        transport["http_status"] = getattr(resp, "status_code", None)
+                        transport["content_type"] = resp.headers.get("content-type", "")
                     resp.raise_for_status()
                     ct = resp.headers.get("content-type", "").lower()
                     if "text/html" in ct:
@@ -842,9 +769,36 @@ def _stream_sse_with_abort(
                             f"响应为 HTML(content-type={ct!r}),疑似 WAF 挑战页(速率限流);退避后重试"
                         )
                     for line in resp.iter_lines():
-                        if not consume_line(line):
+                        if transport is not None and started is not None:
+                            stripped = line.strip()
+                            if stripped.startswith("data:"):
+                                data_text = stripped[len("data:") :].strip()
+                                if data_text and data_text != "[DONE]":
+                                    transport.setdefault(
+                                        "first_event_at_ms",
+                                        round((time.perf_counter() - started) * 1000, 1),
+                                    )
+                                    transport["event_count"] = int(transport.get("event_count", 0)) + 1
+                        before_content = len(acc["content_parts"]) if acc is not None else 0
+                        before_reasoning = len(acc["reasoning_parts"]) if acc is not None else 0
+                        keep_going = consume_line(line)
+                        if transport is not None and started is not None and acc is not None:
+                            if len(acc["content_parts"]) > before_content:
+                                transport.setdefault(
+                                    "first_content_at_ms",
+                                    round((time.perf_counter() - started) * 1000, 1),
+                                )
+                            if len(acc["reasoning_parts"]) > before_reasoning:
+                                transport.setdefault(
+                                    "first_reasoning_at_ms",
+                                    round((time.perf_counter() - started) * 1000, 1),
+                                )
+                        if not keep_going:
                             break
         except BaseException as exc:  # abort 关闭连接时 worker 也会在此落地
+            if transport is not None:
+                transport["error_type"] = type(exc).__name__
+                transport["error"] = str(exc)[:500]
             errors.append(exc)
 
     thread = threading.Thread(target=_worker, daemon=True)
@@ -854,16 +808,89 @@ def _stream_sse_with_abort(
         thread.join(timeout=ABORT_POLL_INTERVAL_S)
         if cancel_event is not None and cancel_event.is_set():
             aborted = True
+            if transport is not None:
+                transport["cancel_reason"] = cancel_reason or "cancel_event"
+                transport["close_requested"] = True
             resp = holder.get("response")
             if resp is not None:
                 resp.close()
             elif holder.get("client") is not None:
                 holder["client"].close()
             thread.join(timeout=5)
+            if transport is not None:
+                transport["worker_exited"] = not thread.is_alive()
             break
+    else:
+        if transport is not None:
+            transport["worker_exited"] = True
+    if transport is not None and started is not None:
+        if acc is not None:
+            transport.update(
+                content_chars=sum(len(part) for part in acc["content_parts"]),
+                reasoning_chars=sum(len(part) for part in acc["reasoning_parts"]),
+                finish_reason=acc.get("finish_reason"),
+                usage_present=bool(acc.get("usage")),
+                response_model=acc.get("response_model"),
+                aborted=aborted,
+            )
+        else:
+            transport["aborted"] = aborted
+        transport["ended_at_ms"] = round((time.perf_counter() - started) * 1000, 1)
     if errors and not aborted:
         raise errors[0]
     return aborted
+
+
+def _run_sse_chat(
+    *,
+    transport_name: str,
+    model: str,
+    url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str],
+    timeout_s: int,
+    cancel_event: threading.Event | None,
+    cancel_reason: str | None,
+    extra_params: dict[str, Any] | None,
+    diagnostics: dict[str, Any] | None,
+    consume_line: Any,
+    acc: dict[str, Any],
+) -> dict[str, Any]:
+    """Run one abortable HTTP SSE completion and attach uniform diagnostics."""
+    transport = diagnostics if diagnostics is not None else {}
+    started = time.perf_counter()
+    transport.update(
+        transport=transport_name,
+        model_alias=model,
+        endpoint=url,
+        stream=True,
+        request_started_at=time.time(),
+        request_started_ms=0.0,
+        request_sent=False,
+        request_options=sorted(extra_params) if extra_params else [],
+        cancel_guarantee="socket_close_requested",
+    )
+    if cancel_event is not None and cancel_event.is_set():
+        return aborted_completion(reason=cancel_reason or "pre_cancelled", diagnostics=transport)
+    aborted = _stream_sse_with_abort(
+        url=url,
+        payload=payload,
+        headers=headers,
+        timeout_s=timeout_s,
+        cancel_event=cancel_event,
+        consume_line=consume_line,
+        cancel_reason=cancel_reason,
+        acc=acc,
+        transport=transport,
+        started=started,
+    )
+    result = _assemble_completion(acc, aborted=aborted)
+    if aborted:
+        result["cancel_reason"] = cancel_reason or "cancel_event"
+        transport.setdefault("cancel_reason", result["cancel_reason"])
+    if diagnostics is not None:
+        result["diagnostics"] = transport
+    return result
 
 
 def _new_stream_acc() -> dict[str, Any]:
@@ -873,6 +900,7 @@ def _new_stream_acc() -> dict[str, Any]:
         "tool_calls": {},
         "finish_reason": None,
         "usage": None,
+        "response_model": None,
     }
 
 
@@ -900,8 +928,11 @@ def _chat_anthropic(
     tool_choice: str | dict[str, Any] | None,
     timeout_s: int,
     cancel_event: threading.Event | None,
+    cancel_reason: str | None = None,
     default_headers: dict[str, str] | None,
     extra_params: dict[str, Any] | None = None,
+    on_delta: Any = None,
+    diagnostics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Anthropic Messages 方言:POST {base_url}/v1/messages,x-api-key + anthropic-version 鉴权。
 
@@ -936,15 +967,20 @@ def _chat_anthropic(
         "Content-Type": "application/json",
     }
     acc = _new_stream_acc()
-    aborted = _stream_sse_with_abort(
+    return _run_sse_chat(
+        transport_name="anthropic",
+        model=model,
         url=url,
         payload=payload,
         headers=headers,
         timeout_s=timeout_s,
         cancel_event=cancel_event,
-        consume_line=lambda line: _consume_anthropic_sse_line(line, acc),
+        cancel_reason=cancel_reason,
+        extra_params=extra_params,
+        diagnostics=diagnostics,
+        consume_line=lambda line: _consume_anthropic_sse_line(line, acc, on_delta=on_delta),
+        acc=acc,
     )
-    return _assemble_completion(acc, aborted=aborted)
 
 
 def _messages_to_anthropic(messages: list[dict[str, Any]]) -> tuple[str | None, list[dict[str, Any]]]:
@@ -1068,7 +1104,7 @@ def _tool_choice_to_anthropic(tool_choice: Any) -> dict[str, Any] | None:
     return None
 
 
-def _consume_anthropic_sse_line(line: str, acc: dict[str, Any]) -> bool:
+def _consume_anthropic_sse_line(line: str, acc: dict[str, Any], on_delta: Any = None) -> bool:
     """解析一行 Anthropic SSE 并入 acc;message_stop 时返回 False。纯函数,可单测。"""
     line = line.strip()
     if not line or not line.startswith("data:"):
@@ -1078,7 +1114,10 @@ def _consume_anthropic_sse_line(line: str, acc: dict[str, Any]) -> bool:
         return True
     event_type = data.get("type")
     if event_type == "message_start":
-        usage = (data.get("message") or {}).get("usage") or {}
+        msg = data.get("message") or {}
+        if msg.get("model"):
+            acc["response_model"] = str(msg["model"])
+        usage = msg.get("usage") or {}
         _accumulate_anthropic_usage(acc, usage)
     elif event_type == "content_block_start":
         block = data.get("content_block") or {}
@@ -1093,8 +1132,12 @@ def _consume_anthropic_sse_line(line: str, acc: dict[str, Any]) -> bool:
         delta_type = delta.get("type")
         if delta_type == "text_delta" and delta.get("text"):
             acc["content_parts"].append(delta["text"])
+            if on_delta is not None:
+                on_delta("delta", delta["text"])
         elif delta_type == "thinking_delta" and delta.get("thinking"):
             acc["reasoning_parts"].append(delta["thinking"])
+            if on_delta is not None:
+                on_delta("reasoning", delta["thinking"])
         elif delta_type == "input_json_delta" and delta.get("partial_json"):
             slot = acc["tool_calls"].get(data.get("index", 0))
             if slot is not None:
@@ -1139,8 +1182,11 @@ def _chat_openai_responses(
     tool_choice: str | dict[str, Any] | None,
     timeout_s: int,
     cancel_event: threading.Event | None,
+    cancel_reason: str | None = None,
     default_headers: dict[str, str] | None,
     extra_params: dict[str, Any] | None = None,
+    on_delta: Any = None,
+    diagnostics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """OpenAI Responses 方言:POST {base_url}/v1/responses,Bearer 鉴权,SSE 流式。
 
@@ -1172,15 +1218,20 @@ def _chat_openai_responses(
         "Content-Type": "application/json",
     }
     acc = _new_stream_acc()
-    aborted = _stream_sse_with_abort(
+    return _run_sse_chat(
+        transport_name="openai-responses",
+        model=model,
         url=url,
         payload=payload,
         headers=headers,
         timeout_s=timeout_s,
         cancel_event=cancel_event,
-        consume_line=lambda line: _consume_responses_sse_line(line, acc),
+        cancel_reason=cancel_reason,
+        extra_params=extra_params,
+        diagnostics=diagnostics,
+        consume_line=lambda line: _consume_responses_sse_line(line, acc, on_delta=on_delta),
+        acc=acc,
     )
-    return _assemble_completion(acc, aborted=aborted)
 
 
 def _messages_to_responses_input(messages: list[dict[str, Any]]) -> tuple[str | None, list[dict[str, Any]]]:
@@ -1294,7 +1345,7 @@ def _tool_choice_to_responses(tool_choice: Any) -> Any | None:
     return None
 
 
-def _consume_responses_sse_line(line: str, acc: dict[str, Any]) -> bool:
+def _consume_responses_sse_line(line: str, acc: dict[str, Any], on_delta: Any = None) -> bool:
     """解析一行 Responses SSE 并入 acc;response.completed 时返回 False。纯函数,可单测。"""
     line = line.strip()
     if not line or not line.startswith("data:"):
@@ -1303,11 +1354,19 @@ def _consume_responses_sse_line(line: str, acc: dict[str, Any]) -> bool:
     if not isinstance(data, dict):
         return True
     event_type = data.get("type")
-    if event_type == "response.output_text.delta" and data.get("delta"):
+    if event_type == "response.created":
+        resp_obj = data.get("response") or {}
+        if resp_obj.get("model"):
+            acc["response_model"] = str(resp_obj["model"])
+    elif event_type == "response.output_text.delta" and data.get("delta"):
         acc["content_parts"].append(data["delta"])
+        if on_delta is not None:
+            on_delta("delta", data["delta"])
     elif event_type in ("response.reasoning_text.delta", "response.reasoning_summary_text.delta"):
         if data.get("delta"):
             acc["reasoning_parts"].append(data["delta"])
+            if on_delta is not None:
+                on_delta("reasoning", data["delta"])
     elif event_type == "response.output_item.added":
         item = data.get("item") or {}
         if item.get("type") == "function_call":
@@ -1328,6 +1387,8 @@ def _consume_responses_sse_line(line: str, acc: dict[str, Any]) -> bool:
             slot["function"]["arguments"] = data["arguments"]
     elif event_type in ("response.completed", "response.incomplete"):
         response = data.get("response") or {}
+        if response.get("model"):
+            acc["response_model"] = str(response["model"])
         usage = response.get("usage") or {}
         if usage:
             prompt = int(usage.get("input_tokens") or 0)

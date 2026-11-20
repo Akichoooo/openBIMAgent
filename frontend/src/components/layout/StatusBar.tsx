@@ -43,7 +43,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   onOpenSettings,
 }) => {
   return (
-    <footer className="h-6 shrink-0 border-t border-border/70 bg-card/80 backdrop-blur-sm text-muted-foreground text-[11px] select-none flex items-center justify-between px-2.5 z-30 font-sans">
+    <footer className="onyx-frame h-6 shrink-0 border-t border-border/70 bg-card/80 backdrop-blur-sm text-muted-foreground text-[11px] select-none flex items-center justify-between px-2.5 z-30 font-sans">
       {/* 左侧：智能体实时状态、会话与工作区 */}
       <div className="flex items-center space-x-2.5 min-w-0">
         {/* Agent 状态感知灯 */}
