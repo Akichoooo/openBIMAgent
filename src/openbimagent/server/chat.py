@@ -25,7 +25,15 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from starlette.responses import StreamingResponse
 
-from openbimagent.providers.dialects import Dialect, chat as dialect_chat, reasoning_payload, stream_openai_completions
+from openbimagent.env import sanitize_no_proxy
+from openbimagent.providers.dialects import (
+    Dialect,
+    PROVIDER_TYPE_MAP,
+    chat as dialect_chat,
+    reasoning_payload,
+    stream_openai_completions,
+    stream_openai_responses,
+)
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _DEFAULT_BASELINE = _REPO_ROOT / "config" / "llm_baseline.local.toml"
@@ -66,18 +74,9 @@ def _read_baseline() -> dict[str, Any]:
         return {}
 
 
-def _sanitize_no_proxy() -> None:
-    for k in ("NO_PROXY", "no_proxy"):
-        val = os.environ.get(k)
-        if val:
-            cleaned = ",".join(p.strip() for p in val.split(",") if not p.strip().startswith("::"))
-            os.environ[k] = cleaned
-
-_sanitize_no_proxy()
-
 def _resolve_llm() -> tuple[str, str, str] | None:
     """(model, base_url, api_key)；若 baseline 为空则回退至首个已启用的自定义供应商。"""
-    _sanitize_no_proxy()
+    sanitize_no_proxy()
     raw = _read_baseline()
     model = str(raw.get("model", "")).strip()
     base_url = str(raw.get("base_url", "")).strip().rstrip("/")
@@ -148,18 +147,68 @@ def _append_message(session_id: str, role: str, content: str) -> None:
     store.append_new(EventType.MESSAGE, {"role": role, "content": content})
 
 
-def _call_llm(model: str, base_url: str, api_key: str, messages: list[dict[str, Any]]) -> dict[str, Any]:
+def _resolve_dialect_and_headers(model: str, base_url: str) -> tuple[Dialect, dict[str, str] | None]:
+    """Resolve provider dialect & default headers from baseline, custom_providers, or models.toml."""
+    raw = _read_baseline()
+    explicit = str(raw.get("provider_type") or raw.get("api_format") or raw.get("dialect") or "").strip().lower()
+    if explicit in PROVIDER_TYPE_MAP:
+        return PROVIDER_TYPE_MAP[explicit], None
+
+    norm_base = base_url.strip().rstrip("/")
+    try:
+        from openbimagent.server.workbench_io import _read_custom_providers
+
+        for cp in _read_custom_providers():
+            cp_base = str(cp.get("base_url") or "").strip().rstrip("/")
+            fmt = str(cp.get("api_format") or "").strip().lower()
+            if cp_base == norm_base and fmt in PROVIDER_TYPE_MAP:
+                return PROVIDER_TYPE_MAP[fmt], None
+    except Exception:
+        pass
+
+    try:
+        from openbimagent.providers.registry import DEFAULT_CONFIG_PATH, ModelRegistry
+
+        if DEFAULT_CONFIG_PATH.is_file():
+            reg = ModelRegistry.load(DEFAULT_CONFIG_PATH)
+            spec = reg.models.get(model)
+            if spec is not None and spec.provider in reg.providers:
+                prov = reg.providers[spec.provider]
+                if prov.type in PROVIDER_TYPE_MAP:
+                    return PROVIDER_TYPE_MAP[prov.type], dict(prov.default_headers or {}) or None
+            for prov in reg.providers.values():
+                if prov.base_url and prov.base_url.strip().rstrip("/") == norm_base and prov.type in PROVIDER_TYPE_MAP:
+                    return PROVIDER_TYPE_MAP[prov.type], dict(prov.default_headers or {}) or None
+    except Exception:
+        pass
+
+    return Dialect.OPENAI_COMPLETIONS, None
+
+
+def _call_llm(
+    model: str,
+    base_url: str,
+    api_key: str,
+    messages: list[dict[str, Any]],
+    *,
+    dialect: Dialect | None = None,
+    default_headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """单次方言调用 + 有界重试（429/5xx/瞬时网络）；4xx 不重试（鉴权/参数错直接见错）。"""
     from openbimagent.providers.adapter import call_with_resilience
 
+    eff_dialect, eff_headers = (
+        (dialect, default_headers) if dialect is not None else _resolve_dialect_and_headers(model, base_url)
+    )
     return call_with_resilience(
         lambda _attempt_diag: dialect_chat(
-            Dialect.OPENAI_COMPLETIONS,
+            eff_dialect,
             model=model,
             messages=messages,
             base_url=base_url,
             api_key=api_key,
             timeout_s=_TIMEOUT_S,
+            default_headers=eff_headers,
         ),
         retry_max=_RETRY_MAX,
         base_ms=_RETRY_BASE_MS,
@@ -227,7 +276,7 @@ def add_chat(app: FastAPI) -> None:
         ]
         try:
             _t0 = time.monotonic()
-            completion = _call_llm(model, base_url, api_key, messages)
+            completion = await asyncio.to_thread(_call_llm, model, base_url, api_key, messages)
             latency_ms = int((time.monotonic() - _t0) * 1000)
         except Exception as exc:
             detail = str(exc)
@@ -357,6 +406,7 @@ def add_chat_stream(app: FastAPI) -> None:
                 },
             )
         model, base_url, api_key = resolved
+        eff_dialect, eff_headers = _resolve_dialect_and_headers(model, base_url)
         history = _session_history(session_id) if session_id else []
         sys_prompt = _SYSTEM_PROMPT
         if mode == "plan":
@@ -379,18 +429,68 @@ def add_chat_stream(app: FastAPI) -> None:
         def _worker() -> None:
             """消费上游 SSE：转发分片进 asyncio 队列；finally 统一落盘+记账+收尾哨兵。"""
             saw_delta = False
+            extra = reasoning_payload(model, effort) if effort else None
             try:
                 for attempt in range(_RETRY_MAX):
                     try:
-                        for ev in stream_openai_completions(
-                            model=model,
-                            messages=messages,
-                            base_url=base_url,
-                            api_key=api_key,
-                            timeout_s=_TIMEOUT_S,
-                            cancel_event=cancel,
-                            extra_params=reasoning_payload(model, effort) if effort else None,
-                        ):
+                        if eff_dialect is Dialect.OPENAI_RESPONSES:
+                            stream_iter = stream_openai_responses(
+                                model=model,
+                                messages=messages,
+                                base_url=base_url,
+                                api_key=api_key,
+                                timeout_s=_TIMEOUT_S,
+                                cancel_event=cancel,
+                                extra_params=extra,
+                                default_headers=eff_headers,
+                            )
+                        elif eff_dialect is Dialect.OPENAI_COMPLETIONS:
+                            stream_kwargs: dict[str, Any] = {
+                                "model": model,
+                                "messages": messages,
+                                "base_url": base_url,
+                                "api_key": api_key,
+                                "timeout_s": _TIMEOUT_S,
+                                "cancel_event": cancel,
+                                "extra_params": extra,
+                            }
+                            if eff_headers:
+                                stream_kwargs["default_headers"] = eff_headers
+                            stream_iter = stream_openai_completions(**stream_kwargs)
+                        else:
+                            # Anthropic / Google GenAI fallback via dialect_chat on_delta
+                            def _on_delta(ev_kind: str, text: str) -> None:
+                                nonlocal saw_delta
+                                if cancel.is_set() or not text:
+                                    return
+                                if ev_kind == "delta":
+                                    saw_delta = True
+                                    state["content"].append(text)
+                                _put({"type": ev_kind, "text": text})
+
+                            completion = dialect_chat(
+                                eff_dialect,
+                                model=model,
+                                messages=messages,
+                                base_url=base_url,
+                                api_key=api_key,
+                                timeout_s=_TIMEOUT_S,
+                                cancel_event=cancel,
+                                default_headers=eff_headers,
+                                extra_params=extra,
+                                on_delta=_on_delta,
+                            )
+                            if not state["content"]:
+                                full_text = _extract_text(completion)
+                                if full_text:
+                                    saw_delta = True
+                                    state["content"].append(full_text)
+                                    _put({"type": "delta", "text": full_text})
+                            if completion.get("usage"):
+                                state["usage"] = completion["usage"]
+                            stream_iter = iter(())
+
+                        for ev in stream_iter:
                             if cancel.is_set():
                                 break
                             kind = ev.get("type")

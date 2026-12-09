@@ -60,9 +60,16 @@ class FrozenRuleContext(StrictFrozenModel):
         return hashlib.sha256(json.dumps(self.model_dump(mode="json"), ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
-def freeze_rule_context() -> FrozenRuleContext:
+def freeze_rule_context(constraint_overlay: Any = None) -> FrozenRuleContext:
     """Compile current sources once per run; callers may save and restore this JSON."""
-    return FrozenRuleContext(municipal_rule_set=compile_municipal_rule_set(), design_limits=compile_municipal_design_limits())
+    limits = compile_municipal_design_limits()
+    if constraint_overlay is not None:
+        from openbimagent.utility.solver_adapters import resolve_design_limits_with_overlay
+
+        resolved = resolve_design_limits_with_overlay(constraint_overlay, base_limits=limits)
+        if resolved is not None:
+            limits = resolved
+    return FrozenRuleContext(municipal_rule_set=compile_municipal_rule_set(), design_limits=limits)
 
 
 class UtilityIssue(StrictFrozenModel):
@@ -863,6 +870,43 @@ def _node_cover_shortfalls(payload: dict[str, Any]) -> list[tuple[int, dict[str,
     return shortfalls
 
 
+def _segments_locked_from(start_idx: int, locked_paths: tuple[str, ...] | list[str]) -> bool:
+    """Return True if /segments or any /segments/{k}... lock with k >= start_idx would break on split/replace."""
+    for lock in locked_paths:
+        if lock.rstrip("/") == "/segments":
+            return True
+        if lock.startswith("/segments/"):
+            rest = lock[len("/segments/"):]
+            head = rest.split("/", 1)[0]
+            if head.isdigit() and int(head) >= start_idx:
+                return True
+    return False
+
+
+def _target_repair_improved(
+    baseline_report: dict[str, Any],
+    trial_report: dict[str, Any],
+    *,
+    cleared_segment_ids: set[str],
+    obstacle_id: str | None = None,
+    check_names: frozenset[str] = CLASH_CHECK_NAMES,
+) -> bool:
+    """Accept a local single-target repair if the repaired segment(s) clear check_names and global failures decrease."""
+    for item in trial_report.get("issues") or []:
+        if item.get("status") != "fail" or item.get("check_name") not in check_names:
+            continue
+        objs = {str(o) for o in (item.get("object_ids") or ())}
+        if objs & cleared_segment_ids:
+            return False
+    base_hard = int(baseline_report.get("hard_clash_count", 0))
+    new_hard = int(trial_report.get("hard_clash_count", 0))
+    base_viol = int(baseline_report.get("violation_count", 0))
+    new_viol = int(trial_report.get("violation_count", 0))
+    if new_viol > base_viol:
+        return False
+    return new_hard < base_hard or (new_hard == base_hard and new_viol < base_viol)
+
+
 def _op_drop_manhole(payload: dict[str, Any], *, context: FrozenRuleContext, locked_paths: tuple[str, ...] | list[str]) -> list[dict[str, Any]]:
     """算子 2：局部跌水井——覆土不足或跨越障碍物时，只下调未锁定节点并标记跌水。"""
     geometry = _solve_network_geometry(payload)
@@ -886,6 +930,7 @@ def _op_drop_manhole(payload: dict[str, Any], *, context: FrozenRuleContext, loc
     # 触发路径 B：管段与障碍物三维外包络冲突（跨越障碍物）——把起端未锁定节点
     # 压到障碍物底面以下（净距 = 最小净距 + 包络半径），CEGIS 逐级加余量验证。
     result = validate_utility_candidate(UtilityCandidate(solver_input=payload), rule_context=context)
+    baseline_report = check_candidate_state(payload, rule_context=context)
     physical_targets = [
         (str(ids[0]) if ids else None, str(ids[1]) if len(ids) > 1 else None)
         for ids in (
@@ -935,12 +980,15 @@ def _op_drop_manhole(payload: dict[str, Any], *, context: FrozenRuleContext, loc
             node["manhole_type"] = "drop_manhole"
             node["drop_height_m"] = round(current - target, 3)
             report = check_candidate_state(trial, rule_context=context)
-            clash_cleared = not any(
-                item.get("status") == "fail" and item.get("check_name") in CLASH_CHECK_NAMES
-                for item in report["issues"]
-            )
-            if clash_cleared and report["violation_count"] == 0:
+            if _target_repair_improved(
+                baseline_report,
+                report,
+                cleared_segment_ids={str(segment_id)},
+                obstacle_id=obstacle_id,
+                check_names=frozenset({"physical_obstacle_clearance"}),
+            ):
                 payload["nodes"] = trial["nodes"]
+                baseline_report = report
                 touched = True
                 break
     if not touched:
@@ -1005,12 +1053,16 @@ def _obstacle_center(obstacle: dict[str, Any]) -> tuple[float, float, float] | N
     return None
 
 
-def _try_detour_offsets(payload: dict[str, Any], segment: dict[str, Any], obstacle: dict[str, Any], sign: float, locked_paths: tuple[str, ...] | list[str]) -> list[dict[str, Any]] | None:
+def _try_detour_offsets(payload: dict[str, Any], segment: dict[str, Any], obstacle: dict[str, Any], sign: float, locked_paths: tuple[str, ...] | list[str], *, context: FrozenRuleContext | None = None, baseline_report: dict[str, Any] | None = None) -> list[dict[str, Any]] | None:
     """沿障碍物包络盒法向构造正交折线绕行（CEGIS 反例驱动：逐步加大偏移直至冲突消除）。
 
     绕行几何为标准三段式：在障碍物投影点前后各 ``standoff`` 处插入两座绕行井，
     均向障碍物法向反侧偏移 ``standoff``，形成"先偏移—平行跨越—再回归"的折线。
     """
+    sid = str(segment["segment_id"])
+    seg_idx = next((i for i, s in enumerate(payload.get("segments") or []) if isinstance(s, dict) and str(s.get("segment_id")) == sid), None)
+    if seg_idx is None or _segments_locked_from(seg_idx, locked_paths):
+        return None
     nodes = {str(n.get("node_id")): n for n in payload.get("nodes") or [] if isinstance(n, dict)}
     start_node, end_node = nodes.get(str(segment.get("start_node_id"))), nodes.get(str(segment.get("end_node_id")))
     if not start_node or not end_node:
@@ -1036,7 +1088,8 @@ def _try_detour_offsets(payload: dict[str, Any], segment: dict[str, Any], obstac
     base = max(1.2, float((norm_limits or {}).get("min_obstacle_clearance_m", 0.15)) + 1.05)
     original_nodes = deepcopy(payload.get("nodes") or [])
     original_segments = deepcopy(payload.get("segments") or [])
-    sid = str(segment["segment_id"])
+    base_state = baseline_report or check_candidate_state(payload, rule_context=context)
+    obs_id = str(obstacle.get("obstacle_id")) if obstacle.get("obstacle_id") else None
     for step in range(13):
         standoff = base + 0.5 * step
         work = deepcopy(payload)
@@ -1086,12 +1139,9 @@ def _try_detour_offsets(payload: dict[str, Any], segment: dict[str, Any], obstac
                 "design_slope": adjusted,
             })
         work["segments"] = [s for s in work.get("segments") or [] if s.get("segment_id") != sid] + sub
-        report = check_candidate_state(work)
-        clash_fixed = not any(
-            item.get("status") == "fail" and item.get("check_name") in CLASH_CHECK_NAMES
-            for item in report["issues"]
-        )
-        if clash_fixed and report["violation_count"] == 0:
+        report = check_candidate_state(work, rule_context=context)
+        detour_ids = {s["segment_id"] for s in sub}
+        if _target_repair_improved(base_state, report, cleared_segment_ids=detour_ids, obstacle_id=obs_id):
             patches = [
                 _patches_for_list_replacement("/nodes", original_nodes, work["nodes"], f"op_lateral_detour: 沿障碍物包络盒法向插入绕行井对 {detour_1}/{detour_2}（偏移 standoff={standoff:.2f}m 避开障碍物中心）"),
                 _patches_for_list_replacement("/segments", original_segments, work["segments"], f"op_lateral_detour: 管段 {sid} 拆分为三段正交折线绕行（总坡降按原值折算）"),
@@ -1133,7 +1183,7 @@ def _op_lateral_detour(payload: dict[str, Any], *, context: FrozenRuleContext, l
             ux, uy = -dy / length, dx / length
             offset = (center[0] - x1) * ux + (center[1] - y1) * uy
             sign = -1.0 if offset > 0 else 1.0
-        patches = _try_detour_offsets(payload, segment, obstacle, sign, locked_paths)
+        patches = _try_detour_offsets(payload, segment, obstacle, sign, locked_paths, context=context)
         if patches:
             return patches
     return []
@@ -1148,8 +1198,8 @@ def _op_insert_intermediate_manhole(payload: dict[str, Any], *, context: FrozenR
     new_nodes: list[dict[str, Any]] = []
     replacement: dict[str, list[dict[str, Any]]] = {}
     counter = 1
-    for segment in payload.get("segments") or []:
-        if not isinstance(segment, dict):
+    for seg_idx, segment in enumerate(payload.get("segments") or []):
+        if not isinstance(segment, dict) or _segments_locked_from(seg_idx, locked_paths):
             continue
         start_node = nodes.get(str(segment.get("start_node_id")))
         end_node = nodes.get(str(segment.get("end_node_id")))
@@ -1220,8 +1270,10 @@ def _op_concrete_encasement_exception(payload: dict[str, Any], *, context: Froze
     nodes = {str(n.get("node_id")): n for n in payload.get("nodes") or [] if isinstance(n, dict)}
     original_segments = deepcopy(payload.get("segments") or [])
     touched = False
-    for segment in payload.get("segments") or []:
+    for seg_idx, segment in enumerate(payload.get("segments") or []):
         if not isinstance(segment, dict) or segment.get("protection_measure") == "concrete_encasement":
+            continue
+        if path_is_locked(f"/segments/{seg_idx}/protection_measure", locked_paths):
             continue
         solved = geometry["segments"].get(str(segment.get("segment_id")))
         if solved is None:
@@ -1269,6 +1321,7 @@ def evaluate_repair_sandbox(
     locked_paths: tuple[str, ...] | list[str] = (),
     exception_approvals: Sequence[CoverExceptionApproval | dict[str, Any]] | None = None,
     max_operator_trials: int | None = None,
+    constraint_overlay: Any = None,
 ) -> dict[str, Any]:
     """CEGIS 多分支拓扑沙箱：按计算预算推演算子并按帕累托字典序选出胜出方案。
 
@@ -1277,7 +1330,11 @@ def evaluate_repair_sandbox(
     沙箱内全部深拷贝推演，绝不改动传入候选。返回完整帕累托账本。
     """
     payload0 = deepcopy(_solver_payload(candidate))
-    context = freeze_rule_context() if rule_context is None else FrozenRuleContext.model_validate(rule_context)
+    context = (
+        freeze_rule_context(constraint_overlay=constraint_overlay)
+        if rule_context is None
+        else FrozenRuleContext.model_validate(rule_context)
+    )
     priority = list(operator_priority) if operator_priority else list(SANDBOX_OPERATORS)
     ordered_names = [name for name in priority if name in _OPERATORS]
     ordered_names += [name for name in SANDBOX_OPERATORS if name not in ordered_names]
@@ -1369,15 +1426,33 @@ def propose_candidate_repairs_with_ledger(
     locked_paths: tuple[str, ...] | list[str] = (),
     exception_approvals: Sequence[CoverExceptionApproval | dict[str, Any]] | None = None,
     max_operator_trials: int | None = None,
+    repair_strategy: Any = None,
+    constraint_overlay: Any = None,
 ) -> dict[str, Any]:
-    """返回完整沙箱帕累托比选账本（含胜出算子与补丁）。"""
+    """返回完整沙箱帕累托比选账本（含胜出算子与补丁）；支持多态替换修复策略端口。"""
+    effective_context = rule_context
+    if effective_context is None and constraint_overlay is not None:
+        effective_context = freeze_rule_context(constraint_overlay=constraint_overlay)
+    if repair_strategy is not None:
+        from openbimagent.ports.solver_ports import get_repair_strategy
+
+        strategy = get_repair_strategy(repair_strategy)
+        return strategy.propose(
+            candidate,
+            operator_priority=operator_priority,
+            rule_context=effective_context,
+            locked_paths=locked_paths,
+            exception_approvals=exception_approvals,
+            max_operator_trials=max_operator_trials,
+        )
     return evaluate_repair_sandbox(
         candidate,
         operator_priority=operator_priority,
-        rule_context=rule_context,
+        rule_context=effective_context,
         locked_paths=locked_paths,
         exception_approvals=exception_approvals,
         max_operator_trials=max_operator_trials,
+        constraint_overlay=constraint_overlay,
     )
 
 
@@ -1389,6 +1464,8 @@ def propose_candidate_repairs(
     operator_priority: list[str] | None = None,
     exception_approvals: Sequence[CoverExceptionApproval | dict[str, Any]] | None = None,
     max_operator_trials: int | None = None,
+    repair_strategy: Any = None,
+    constraint_overlay: Any = None,
 ) -> list[dict[str, Any]]:
     """Propose bounded input edits without mutating or executing the candidate.
 
@@ -1405,4 +1482,6 @@ def propose_candidate_repairs(
         locked_paths=locked_paths,
         exception_approvals=exception_approvals,
         max_operator_trials=max_operator_trials,
+        repair_strategy=repair_strategy,
+        constraint_overlay=constraint_overlay,
     )["winner_patches"]

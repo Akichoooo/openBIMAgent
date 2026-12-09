@@ -179,3 +179,46 @@ def test_stream_empty_reply_emits_error(client: TestClient, tmp_path: Path, monk
     events = _parse_sse(resp.text)
     err = [d for e, d in events if e == "error"][0]
     assert "模型返回为空" in err["error"]
+
+
+def test_stream_openai_responses_dialect_from_custom_provider(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tmp_path.joinpath("llm_baseline.local.toml").write_text(
+        'model = "gpt-6.2-sol"\nbase_url = "https://api.999555999.com/v1"\napi_key = "sk-resp"\n',
+        encoding="utf-8",
+    )
+    tmp_path.joinpath("custom_providers.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "api999",
+                    "base_url": "https://api.999555999.com/v1",
+                    "api_format": "openai-responses",
+                    "models": ["gpt-6.2-sol"],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    sid = _make_session(tmp_path)
+
+    import openbimagent.server.chat as chat_mod
+
+    def fail_completions(*args: Any, **kwargs: Any):
+        raise AssertionError("Should not route openai-responses provider through chat/completions")
+
+    def fake_responses(*args: Any, **kwargs: Any):
+        yield {"type": "reasoning", "text": "thinking"}
+        yield {"type": "delta", "text": "OpenAI Responses OK"}
+        yield {"type": "usage", "usage": {"prompt_tokens": 5, "completion_tokens": 4, "total_tokens": 9}}
+
+    monkeypatch.setattr(chat_mod, "stream_openai_completions", fail_completions)
+    monkeypatch.setattr(chat_mod, "stream_openai_responses", fake_responses)
+
+    resp = client.post("/api/v1/chat/stream", json={"message": "测试 responses 方言", "session_id": sid})
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+    kinds = [e for e, _ in events]
+    assert "delta" in kinds and kinds[-1] == "done"
+    assert "".join(d["text"] for e, d in events if e == "delta") == "OpenAI Responses OK"

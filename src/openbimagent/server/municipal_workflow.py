@@ -18,11 +18,13 @@ from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException
 
-
-class WorkflowError(ValueError):
-    def __init__(self, message: str, status: int = 409):
-        super().__init__(message)
-        self.status = status
+from openbimagent.server.paths import (
+    WorkflowError,  # noqa: F401
+    _sessions_dir,
+    get_default_workflow_store,  # noqa: F401
+    register_workflow_store_factory,
+    set_default_workflow_store,
+)
 
 
 def _hash(value: Any) -> str:
@@ -83,14 +85,31 @@ class MunicipalWorkflowStore:
     No claim of a transaction across the filesystem and an external CAD host.
     """
 
-    def __init__(self, root: Path, *, validator: Callable = _validate, ontology_base_dir: Path | None = None):
-        self.root = Path(root)
+    def __init__(
+        self,
+        root: Path | None = None,
+        *,
+        root_resolver: Callable[[], Path] | None = None,
+        validator: Callable = _validate,
+        ontology_base_dir: Path | None = None,
+    ):
+        self._fixed_root = Path(root) if root is not None else None
+        self._root_resolver = root_resolver
+        if self._fixed_root is None and self._root_resolver is None:
+            raise ValueError("MunicipalWorkflowStore 需要 root 或 root_resolver")
         self.validator = validator
         self._guard = threading.RLock()
         self._host_guard = threading.Lock()
         self._instance = uuid4().hex
         # BIM-Wiki-Ontology 存储目录；None 走模块缺省（domain_packs/municipal_utility/wiki_ontology）。
         self.ontology_base_dir = Path(ontology_base_dir) if ontology_base_dir is not None else None
+
+    @property
+    def root(self) -> Path:
+        if self._root_resolver is not None:
+            return Path(self._root_resolver())
+        assert self._fixed_root is not None
+        return self._fixed_root
 
     def _path(self, session_id: str) -> Path:
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session_id):
@@ -400,6 +419,15 @@ class MunicipalWorkflowStore:
                     audit["applied_patches"] = deepcopy(proposals)
                 snapshot = deepcopy(state)
 
+            skip_visual = bool(body.get("skip_visual", False))
+            if skip_visual:
+                if not proposals:
+                    converged = bool((state.get("validation") or {}).get("executable", False))
+                    rounds_completed = max(0, round_idx - 1) if round_idx > 1 else 0
+                    break
+                rounds_completed = round_idx
+                continue
+
             output_dir = self._path(sid).parent / f"auto-r{snapshot['revision']}-round-{round_idx}-{uuid4().hex[:8]}"
             report = visual_checker(
                 snapshot,
@@ -425,6 +453,9 @@ class MunicipalWorkflowStore:
                         "failure_code": last_report.get("failure_code"), "report": deepcopy(last_report),
                     })
                     self._write(sid, state)
+                if proposals and repair_proposer and repair_proposer(deepcopy(state)):
+                    rounds_completed = round_idx
+                    continue
                 break
 
             patches = [item for item in (last_report.get("patches") or [])
@@ -891,17 +922,14 @@ def _failure_rule_ids(validation: dict) -> set[str]:
 
 
 _DEFAULT_WORKFLOW_STORE: "MunicipalWorkflowStore | None" = None
-
-
-def get_default_workflow_store() -> "MunicipalWorkflowStore | None":
-    return _DEFAULT_WORKFLOW_STORE
+register_workflow_store_factory(MunicipalWorkflowStore)
 
 
 def add_municipal_workflow(app: FastAPI) -> None:
     global _DEFAULT_WORKFLOW_STORE
-    from openbimagent.server.runs import _sessions_dir
-    store = MunicipalWorkflowStore(_sessions_dir() / "municipal")
+    store = MunicipalWorkflowStore(root_resolver=lambda: _sessions_dir() / "municipal")
     _DEFAULT_WORKFLOW_STORE = store
+    set_default_workflow_store(store)
     app.state.municipal_workflow = store
 
     def call(sid: str, fn: Callable, *args: Any) -> Any:
@@ -974,7 +1002,10 @@ def add_municipal_workflow(app: FastAPI) -> None:
         if action not in actions:
             raise HTTPException(404, detail="未知管网操作")
         fn, extra = actions[action]
-        return {"state": call(session_id, fn, body, *extra)}
+        result = call(session_id, fn, body, *extra)
+        if action == "auto-refine" and isinstance(result, dict) and "state" in result:
+            return {"state": result["state"], "auto_refine": {k: v for k, v in result.items() if k != "state"}}
+        return {"state": result}
 
     @app.get("/api/v1/municipal/{session_id}/delivery/ifc", tags=["Municipal workbench"])
     def download_ifc(session_id: str):

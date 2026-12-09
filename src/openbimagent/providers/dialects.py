@@ -67,6 +67,8 @@ _MODEL_REASONING_MAP: dict[str, Any] = {
     "gpt-5.5": _effort_map,
     "gpt-5.6-luna": _effort_map,
     "gpt-5.6-terra": _effort_map,
+    "gpt-6.2-astra": _payload_fn(lambda lv: {"reasoning": {"effort": _EFFORT[lv]}}),
+    "gpt-6.2-sol": _payload_fn(lambda lv: {"reasoning": {"effort": _EFFORT[lv]}}),
     "glm-5.2": _payload_fn(lambda lv: {"reasoning_effort": {"off": "none", "low": "low", "medium": "high", "high": "high", "max": "max"}[lv]}),
     "glm-5.2-ar": _payload_fn(lambda lv: {"reasoning_effort": {"off": "none", "low": "low", "medium": "high", "high": "high", "max": "max"}[lv]}),
 }
@@ -85,6 +87,41 @@ def reasoning_payload(model: str, level: str | None) -> dict[str, Any]:
     return mapper(normalized)
 
 
+def _stream_sse_events(
+    *,
+    url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str],
+    timeout_s: int,
+    cancel_event: threading.Event | None,
+    consume_line: Any,
+    acc: dict[str, Any],
+) -> Iterator[dict[str, Any]]:
+    """Shared HTTP SSE line streamer yielding delta/reasoning/usage chunks."""
+    with httpx.Client(timeout=httpx.Timeout(timeout_s)) as client:
+        with client.stream("POST", url, json=payload, headers=headers) as resp:
+            resp.raise_for_status()
+            # WAF 挑战页(200 + text/html)不拦截会被 _consume_sse_line 吞掉成空响应假成功
+            ct = resp.headers.get("content-type", "").lower()
+            if "text/html" in ct:
+                raise WAFChallengeError(
+                    f"响应为 HTML(content-type={ct!r}),疑似 Aliyun WAF 挑战页(速率限流);退避后重试"
+                )
+            for line in resp.iter_lines():
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                before_content = len(acc["content_parts"])
+                before_reasoning = len(acc["reasoning_parts"])
+                if not consume_line(line, acc):
+                    break
+                for piece in acc["reasoning_parts"][before_reasoning:]:
+                    yield {"type": "reasoning", "text": piece}
+                for piece in acc["content_parts"][before_content:]:
+                    yield {"type": "delta", "text": piece}
+    if acc["usage"]:
+        yield {"type": "usage", "usage": acc["usage"]}
+
+
 def stream_openai_completions(
     *,
     model: str,
@@ -94,6 +131,7 @@ def stream_openai_completions(
     timeout_s: int = 120,
     cancel_event: threading.Event | None = None,
     extra_params: dict[str, Any] | None = None,
+    default_headers: dict[str, str] | None = None,
 ) -> Iterator[dict[str, Any]]:
     """openai-compatible 流式生成器:逐 delta 产出事件,server/chat.py 逐帧转发 SSE。
 
@@ -114,37 +152,53 @@ def stream_openai_completions(
         "stream_options": {"include_usage": True},
         **(extra_params or {}),
     }
-    headers = {"Authorization": f"Bearer {api_key or ''}", "Content-Type": "application/json"}
-    acc: dict[str, Any] = {
-        "content_parts": [],
-        "reasoning_parts": [],
-        "tool_calls": {},
-        "finish_reason": None,
-        "usage": None,
+    headers = {**(default_headers or {}), "Authorization": f"Bearer {api_key or ''}", "Content-Type": "application/json"}
+    acc = _new_stream_acc()
+    yield from _stream_sse_events(
+        url=url,
+        payload=payload,
+        headers=headers,
+        timeout_s=timeout_s,
+        cancel_event=cancel_event,
+        consume_line=_consume_sse_line,
+        acc=acc,
+    )
+
+
+def stream_openai_responses(
+    *,
+    model: str,
+    messages: list[dict[str, Any]],
+    base_url: str | None,
+    api_key: str,
+    timeout_s: int = 120,
+    cancel_event: threading.Event | None = None,
+    extra_params: dict[str, Any] | None = None,
+    default_headers: dict[str, str] | None = None,
+) -> Iterator[dict[str, Any]]:
+    """openai-responses 流式生成器:POST {base}/v1/responses,产出 delta/reasoning/usage 事件。"""
+    base = (base_url or OPENAI_RESPONSES_DEFAULT_BASE_URL).rstrip("/")
+    url = f"{base}/responses" if base.endswith("/v1") else f"{base}/v1/responses"
+    instructions, input_items = _messages_to_responses_input(messages)
+    payload: dict[str, Any] = {
+        "model": model,
+        "input": input_items,
+        "stream": True,
+        **(extra_params or {}),
     }
-    with httpx.Client(timeout=httpx.Timeout(timeout_s)) as client:
-        with client.stream("POST", url, json=payload, headers=headers) as resp:
-            resp.raise_for_status()
-            # WAF 挑战页(200 + text/html)不拦截会被 _consume_sse_line 吞掉成空响应假成功
-            ct = resp.headers.get("content-type", "").lower()
-            if "text/html" in ct:
-                raise WAFChallengeError(
-                    f"响应为 HTML(content-type={ct!r}),疑似 Aliyun WAF 挑战页(速率限流);退避后重试"
-                )
-            for line in resp.iter_lines():
-                if cancel_event is not None and cancel_event.is_set():
-                    return
-                # 只透传正文与 reasoning 增量;usage 收尾一帧;tool_calls 在 chat 端点不在契约内
-                before_content = len(acc["content_parts"])
-                before_reasoning = len(acc["reasoning_parts"])
-                if not _consume_sse_line(line, acc):
-                    break
-                for piece in acc["reasoning_parts"][before_reasoning:]:
-                    yield {"type": "reasoning", "text": piece}
-                for piece in acc["content_parts"][before_content:]:
-                    yield {"type": "delta", "text": piece}
-    if acc["usage"]:
-        yield {"type": "usage", "usage": acc["usage"]}
+    if instructions:
+        payload["instructions"] = instructions
+    headers = {**(default_headers or {}), "Authorization": f"Bearer {api_key or ''}", "Content-Type": "application/json"}
+    acc = _new_stream_acc()
+    yield from _stream_sse_events(
+        url=url,
+        payload=payload,
+        headers=headers,
+        timeout_s=timeout_s,
+        cancel_event=cancel_event,
+        consume_line=_consume_responses_sse_line,
+        acc=acc,
+    )
 
 
 class Dialect(StrEnum):
