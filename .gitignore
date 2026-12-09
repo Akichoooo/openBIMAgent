@@ -68,6 +68,8 @@ domain_packs/*/assets/auto_archive/
 domain_packs/*/wiki_ontology/
 # 消融基准输出
 output/
+# PPT 实证截图（本机跑批产物，二进制不入库）
+ppt_real_assets/
 # Archify 架构图输出
 .archify/
 docs/架构图/
