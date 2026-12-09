@@ -38,3 +38,15 @@ def load_dotenv(path: Path | str | None = None, *, override: bool = False) -> di
         os.environ[key] = value
         applied[key] = value
     return applied
+
+
+def sanitize_no_proxy() -> None:
+    """移除 ``NO_PROXY`` / ``no_proxy`` 中触发 httpx IPv6 CIDR 解析崩溃的 ``::*`` 条目。"""
+    for key in ("NO_PROXY", "no_proxy"):
+        val = os.environ.get(key)
+        if val:
+            cleaned = ",".join(part.strip() for part in val.split(",") if not part.strip().startswith("::"))
+            os.environ[key] = cleaned
+
+
+__all__ = ["REPO_ROOT", "load_dotenv", "sanitize_no_proxy"]

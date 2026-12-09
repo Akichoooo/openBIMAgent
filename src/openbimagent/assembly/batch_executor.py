@@ -29,12 +29,19 @@ batch 名(playbook phases.batches 声明,如「主体」)经 pipeline 与 ir["ba
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from openbimagent.assembly.code_snippets import capture_snippet
+from openbimagent.assembly.correction_layers import (
+    build_default_batch_chain,
+    chain_to_agent_fn,
+)
+from openbimagent.core.correction import BaseCorrectionLayer, CorrectionContext
 from openbimagent.orchestrator.dispatch import BatchReport, Verdict
 from openbimagent.vision.render_loop import RenderLoopResult, run_render_loop
 from openbimagent.vision.rubric import Critic
@@ -67,8 +74,11 @@ def make_batch_executor(
     on_html_report: OnHtmlReport | None = None,
     scad_loop_fn: Callable[..., ScadLoopResult] = run_scad_loop,
     render_loop_fn: Callable[..., RenderLoopResult] = run_render_loop,
+    question_callback: Callable[..., Any] | None = None,
+    extra_correction_layers: Sequence[BaseCorrectionLayer] = (),
+    disabled_layer_ids: Sequence[str] = (),
 ) -> Callable[[str, str | None], BatchReport]:
-    """构造批次执行器(符合 orchestrator.AgentFn 形态)。
+    """构造批次执行器(基于两级多态 CorrectionChain，符合 orchestrator.AgentFn 形态)。
 
     batch_names 与 ir["batches"] 按声明序一一对应(同序映射);executor 内部按
     batch_names.index(batch) 取该批资产 id 列表。approval_fn 非空时在 execute_code
@@ -82,63 +92,47 @@ def make_batch_executor(
     render_acceptance = acceptance.get("blender_loop") or {}
     has_geometric_ir = _has_geometric_info(ir)
 
-    def agent_fn(batch: str, rework: str | None) -> BatchReport:
-        idx = _batch_index(batch, batch_names)
-        batch_assets = list(ir.get("batches", [[]])[idx]) if idx < len(ir.get("batches", [])) else [batch]
-        batch_label = batch_names[idx] if idx < len(batch_names) else batch
-        batch_work = work_dir / f"batch_{idx + 1:02d}_{_slug(batch_label)}"
-        batch_work.mkdir(parents=True, exist_ok=True)
+    def _run_scad(ctx: CorrectionContext) -> Any:
+        if scad_critic is None or not has_geometric_ir:
+            return None
+        return _run_scad_phase(
+            scad_loop_fn=scad_loop_fn,
+            ir=ir,
+            batch_assets=ctx.batch_assets,
+            work_dir=ctx.artifacts["batch_work"],
+            acceptance=scad_acceptance,
+            critic=scad_critic,
+            session=session,
+        )
 
-        # 1. SCAD 环(可选):仅在 scad_critic 注入且 IR 含 primitive 字段时跑(M0 语义 IR 跳过)
-        if scad_critic is not None and has_geometric_ir:
-            scad_result = _run_scad_phase(
-                scad_loop_fn=scad_loop_fn,
-                ir=ir,
-                batch_assets=batch_assets,
-                work_dir=batch_work,
-                acceptance=scad_acceptance,
-                critic=scad_critic,
-                session=session,
-            )
-            if scad_result is not None and not scad_result.converged:
-                return BatchReport(
-                    Verdict.FIX,
-                    hint=f"SCAD 环未收敛:{scad_result.terminate_reason}(best={scad_result.best_score:.1f})",
-                    rework_instruction=f"SCAD 环返工:best_score={scad_result.best_score:.1f},"
-                    f"reason={scad_result.terminate_reason};请按 critic 反馈调整 IR 几何参数后重跑",
-                )
+    def _check_approval(ctx: CorrectionContext) -> bool:
+        if approval_fn is None:
+            return True
+        from openbimagent.assembly.approval_preview import summarize_batch_assets
 
-        # 2. 审批门:execute_code 前 CLI 确认(ARCH §6.5)
-        if approval_fn is not None:
-            from openbimagent.assembly.approval_preview import summarize_batch_assets
+        return approval_fn(
+            "execute_code",
+            {
+                "batch": ctx.batch_name,
+                "batch_assets": ctx.batch_assets,
+                "blend_path": str(blend),
+                # 执行预览:代码在门后才生成,预览 = 将要操作的对象清单(诚实降级,不假装有代码 diff)
+                "assets_preview": summarize_batch_assets(ir, ctx.batch_assets),
+                "editable_scope": ctx.batch_assets,
+            },
+        )
 
-            approved = approval_fn(
-                "execute_code",
-                {
-                    "batch": batch,
-                    "batch_assets": batch_assets,
-                    "blend_path": str(blend),
-                    # 执行预览:代码在门后才生成,预览 = 将要操作的对象清单(诚实降级,不假装有代码 diff)
-                    "assets_preview": summarize_batch_assets(ir, batch_assets),
-                    "editable_scope": batch_assets,
-                },
-            )
-            if not approved:
-                return BatchReport(
-                    Verdict.ESCALATE,
-                    hint=f"用户拒绝 execute_code 审批门(batch={batch})",
-                )
-
-        # 3. Blender 环(builder_fn 产 bpy 代码 → execute_code → critic 六维)
+    def _run_host_render(ctx: CorrectionContext) -> BatchReport:
+        batch_label = str(ctx.artifacts["batch_label"])
         render_result = _run_render_phase(
             render_loop_fn=render_loop_fn,
-            batch_assets=batch_assets,
+            batch_assets=ctx.batch_assets,
             blend_path=blend,
             acceptance=render_acceptance,
             client=client,
             critic=render_critic,
             builder_fn=builder_fn,
-            work_dir=batch_work,
+            work_dir=ctx.artifacts["batch_work"],
             ir=ir,
             session=session,
             cameras=cameras,
@@ -146,17 +140,40 @@ def make_batch_executor(
             turntable_frames=turntable_frames,
             image_size=image_size,
             batch_label=batch_label,
-            dispatch_rework=rework,
+            dispatch_rework=ctx.rework_instruction,
         )
-
-        # 4. HTML 验收页路径回调(CLI 打印)
         if render_result.html_report is not None and on_html_report is not None:
             on_html_report(render_result.html_report, batch_label)
-
-        # 5. 收敛判定 → BatchReport
         return _map_render_result(render_result, batch_label)
 
-    return agent_fn
+    chain = build_default_batch_chain(
+        scad_runner=_run_scad if (scad_critic is not None and has_geometric_ir) else None,
+        approval_checker=_check_approval if approval_fn is not None else None,
+        host_mapper=_run_host_render,
+        extra_layers=extra_correction_layers,
+        disabled_layer_ids=disabled_layer_ids,
+    )
+
+    def _ctx_factory(batch: str, rework: str | None) -> CorrectionContext:
+        idx = _batch_index(batch, batch_names)
+        batch_assets = list(ir.get("batches", [[]])[idx]) if idx < len(ir.get("batches", [])) else [batch]
+        batch_label = batch_names[idx] if idx < len(batch_names) else batch
+        batch_work = work_dir / f"batch_{idx + 1:02d}_{_slug(batch_label)}"
+        batch_work.mkdir(parents=True, exist_ok=True)
+        sess_path = getattr(session, "path", None)
+        return CorrectionContext(
+            scope="batch",
+            session_id=sess_path.stem if sess_path is not None else "",
+            raw_ir=ir,
+            batch_name=batch,
+            batch_assets=batch_assets,
+            rework_instruction=rework,
+            artifacts={"batch_work": batch_work, "batch_label": batch_label},
+            session=session,
+            question_callback=question_callback,
+        )
+
+    return chain_to_agent_fn(chain, _ctx_factory)
 
 
 # ---------- SCAD 环(可选) ----------
@@ -222,7 +239,7 @@ def _run_render_phase(
         if hasattr(client, "connect") and not getattr(client, "is_connected", False):
             await client.connect()
         try:
-            render_result = await render_loop_fn(
+            render_kwargs: dict[str, Any] = dict(
                 batch=batch_assets,
                 blend_path=blend_path,
                 min_score=min_score,
@@ -240,6 +257,15 @@ def _run_render_phase(
                 batch_label=batch_label,
                 dispatch_rework=dispatch_rework,
             )
+            try:
+                params = inspect.signature(render_loop_fn).parameters
+                if "on_snippet_capture" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                ):
+                    render_kwargs["on_snippet_capture"] = capture_snippet
+            except (TypeError, ValueError):
+                pass
+            render_result = await render_loop_fn(**render_kwargs)
             # 保存交付物(.blend 工程 / 英雄镜头渲染 x1)供 deliver 门禁 C5 核对:
             # best_snapshot → blend_path;末轮视口截图 → 英雄镜头渲染 x1.png。
             # 纯文件复制不调 Blender(避免 client 生命周期/测试 fake 兼容问题);失败不阻断。

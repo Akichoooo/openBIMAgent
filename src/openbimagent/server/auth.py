@@ -1,8 +1,9 @@
 """本地工作台 Bearer 认证与 Host/Origin 边界。
 
 Token 来源：环境变量 OPENBIMAGENT_WORKBENCH_TOKEN 或 config/workbench.local.toml。
-正式工作台 API 包括敏感读取均需认证；显式 M2 只读装配保留开放读取。
-Token 不注入匿名 HTML；本机操作员自行配置客户端凭据。认证不等于审批或执行隔离。
+正式工作台 API 包括敏感读取均需认证；显式 M2 只读装配保留开放读取且绝不向 HTML 注入 token。
+仅对通过严格本机环回同源校验（loopback peer + 无跨域 Origin / Sec-Fetch-Site: cross-site）
+的正式工作台首页 HTML 按需注入 bootstrap token。认证不等于审批或执行隔离。
 唯一例外：浏览器 EventSource 无法设置自定义头，GET /api/v1/sessions/{id}/events/stream
 允许 ?token=<workbench token> 替代 Authorization 并豁免 X-Request-ID；token 不落入日志。
 """

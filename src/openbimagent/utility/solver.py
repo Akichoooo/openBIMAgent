@@ -242,8 +242,11 @@ class StraightGravitySolverInput(StrictFrozenModel):
 
 
 class UtilitySolverResult(StrictFrozenModel):
-    compiled_ir: CompiledUtilityIR
+    compiled_ir: CompiledUtilityIR | None = None
     domain_gate: DomainGateReport
+    solver_name: str = UTILITY_SOLVER_NAME
+    solver_version: str = UTILITY_SOLVER_VERSION
+    diagnostics: dict[str, Any] = Field(default_factory=dict)
 
 
 

@@ -27,8 +27,8 @@ import ifcopenshell.validate as ifcvalidate
 from lxml import etree as LET
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from openbimagent.assembly.rule_projection import RuleDeliveryEvidence
-from openbimagent.assembly.semantic_snapshot import SemanticObjectKind, SemanticSnapshot
+from openbimagent.contracts.rule_projection import RuleDeliveryEvidence
+from openbimagent.contracts.semantic_snapshot import SemanticObjectKind, SemanticSnapshot
 from openbimagent.deliver.manifest import DeliveryManifestResult, commit_delivery_manifest
 from openbimagent.orchestrator.actor import ActorRef, ActorType
 from openbimagent.utility.contracts import (
@@ -996,10 +996,19 @@ def _optional_facet_value(parent: ET.Element, name: str) -> str | None:
     return _facet_value(parent, name)
 
 
+_W3C_XSI_NS_STUB = (
+    b'<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" '
+    b'targetNamespace="http://www.w3.org/2001/XMLSchema-instance"/>'
+)
+
+
 class _W3cSchemaResolver(LET.Resolver):
     """Resolve the IDS schema's W3C imports from pinned local files only."""
 
     def resolve(self, url, pubid, context):  # noqa: ANN001 - lxml resolver signature
+        if url == XSI_NS:
+            # lxml schema imports bypass no_network=True; return local empty XSI stub offline
+            return self.resolve_string(_W3C_XSI_NS_STUB, context)
         entry = W3C_XSD_FILES.get(url)
         if entry is None:
             return None

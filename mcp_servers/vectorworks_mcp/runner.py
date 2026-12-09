@@ -105,7 +105,10 @@ _HOST_API_VERSION = "2024"
 _STATE_VERSION = "1.0"
 _SEMANTIC_SNAPSHOT_VERSION = "1.0"
 _GEOMETRY_SNAPSHOT_VERSION = "1.1"
-_PIPE_GEOMETRY_TOLERANCE_M = 1e-5
+#: 权威协议几何比对容差与 openbimagent.utility.contracts.GEOMETRY_TOLERANCE_M (1e-6 m) 对齐；
+#: 宿主 IPC 顶点坐标回读受 6 位小数导出与三角剖分影响采用 HOST_READBACK_TOLERANCE_M (1e-5 m)。
+GEOMETRY_TOLERANCE_M = 1e-6
+_PIPE_GEOMETRY_TOLERANCE_M = 1e-5  # = HOST_READBACK_TOLERANCE_M (openbimagent.utility.contracts)
 _READBACK_TOLERANCE_BASIS = (
     "numeric readback resolution only: 1e-5 m (0.01 mm) bound for host vertex "
     "readback at the protocol's six-decimal-metre precision; not a surface "

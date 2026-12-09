@@ -49,12 +49,12 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from openbimagent.assembly.blender_plan import (
+from openbimagent.contracts.host_plans import (
     BlenderCapabilities,
     BlenderExecutionPlan,
     BlenderExecutionReceipt,
     BlenderPlanError,
-    validate_plan_capabilities,
+    validate_blender_plan_capabilities as validate_plan_capabilities,
 )
 
 DEFAULT_HOST = "127.0.0.1"

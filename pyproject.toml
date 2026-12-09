@@ -12,6 +12,9 @@ dependencies = [
     "google-genai",
     "fastmcp",
     "ifcopenshell>=0.8.5",
+    "lxml",
+    "matplotlib",
+    "fonttools<4.69",
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.30.0",
 ]

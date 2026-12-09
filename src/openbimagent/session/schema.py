@@ -70,6 +70,11 @@ class CustomType(StrEnum):
     HOST_EVENT = "host_event"
     LLM_PLANNER = "llm_planner"
     IFC_DELIVERY = "ifc_delivery"
+    INTERACTIVE_QUESTION = "interactive_question"
+    INTERACTIVE_ANSWER = "interactive_answer"
+    RUN_INTERRUPTED = "run_interrupted"
+    RUN_RESUMED = "run_resumed"
+    CONSTRAINT_OVERRIDE_AUDIT = "constraint_override_audit"
 
 
 class MessagePayload(BaseModel):

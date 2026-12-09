@@ -205,6 +205,11 @@ when_to_use: {when_to_use}
 """
 
 
+def _sanitize_yaml_scalar(value: str, limit: int) -> str:
+    """将文本收敛为单行安全标量，防止换行符破坏 SKILL.md YAML frontmatter。"""
+    return re.sub(r"[\r\n\t]+|\s{2,}", " ", str(value)).strip()[:limit]
+
+
 def distill_candidate(
     skills_root: Path,
     *,
@@ -227,12 +232,14 @@ def distill_candidate(
         f"{i + 1}. 阶段 {stage}"
         for i, stage in enumerate(["clarify（槽位确认）", "planner/solver（确定性求解）", "domain_gate（规则核验）", "deliver（审批交付）"])
     )
+    safe_brief = _sanitize_yaml_scalar(brief, 200)
+    safe_playbook = _sanitize_yaml_scalar(playbook, 60)
     path.write_text(
         _CANDIDATE_TEMPLATE.format(
             name=slug,
-            description=f"从「{brief[:40]}」蒸馏的{playbook}交付经验",
-            when_to_use=brief[:60],
-            title=f"{playbook} 交付经验 · {brief[:30]}",
+            description=_sanitize_yaml_scalar(f"从「{safe_brief[:40]}」蒸馏的{safe_playbook}交付经验", 120),
+            when_to_use=safe_brief[:60],
+            title=f"{safe_playbook} 交付经验 · {safe_brief[:30]}",
             session_id=session_id,
             archived_at=archived_at,
             brief=brief,

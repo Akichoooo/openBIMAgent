@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from openbimagent.core.permissions import Permission
+from openbimagent.core.ports import AGENTS_DIR, SubagentRuntimeError
 from openbimagent.orchestrator.actor import ActorLike, actor_ref
 from openbimagent.orchestrator.approval import ApprovalBroker, ApprovalDecision, DecisionReceipt
 from openbimagent.orchestrator.artifacts import ArtifactStore
@@ -60,13 +61,8 @@ if TYPE_CHECKING:
     from openbimagent.core.loop import ApprovalCallback, ChatFn
     from openbimagent.orchestrator.ipc import IpcDiscovery, RuntimeIpcServer
 
-AGENTS_DIR = Path(__file__).resolve().parents[3] / "agents"
 MAX_FORK_CONTEXT_CHARS = 50_000
 _FRONTMATTER = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?(.*)\Z", re.DOTALL)
-
-
-class SubagentRuntimeError(RuntimeError):
-    """请求、角色或运行时配置无效。"""
 
 
 @dataclass(frozen=True)
@@ -177,6 +173,7 @@ class LocalSubagentRuntime:
         self._lease = RuntimeLease(self.state_store.root / ".runtime.lock")
         self._shutdown_lock = threading.RLock()
         self._executor: ThreadPoolExecutor | None = None
+        self._active_foreground: set[str] = set()
         self._background: dict[str, _BackgroundRun] = {}
         self._background_lock = threading.RLock()
         self._cancel_local = threading.local()
@@ -204,7 +201,12 @@ class LocalSubagentRuntime:
             if self._executor is None:
                 raise SubagentRuntimeError("Runtime 已关闭，不能再执行 foreground 请求")
             prepared = self._prepare(request, parent_session, status=SubagentStatus.CREATED)
+            self._active_foreground.add(request.request_id)
+        try:
             return self._execute_prepared(prepared)
+        finally:
+            with self._shutdown_lock:
+                self._active_foreground.discard(request.request_id)
 
     def submit(self, request: SubagentRequest, *, parent_session: SessionStore) -> SubagentHandle:
         """提交 P1a 进程内 background 请求，立即返回稳定 handle。"""
@@ -499,10 +501,10 @@ class LocalSubagentRuntime:
                     for run in self._background.values()
                     if run.future is not None and not run.future.done()
                 ]
-            if not wait and unfinished:
+            if not wait and (unfinished or self._active_foreground):
                 raise SubagentRuntimeError(
-                    "存在运行中的 background 任务时 shutdown(wait=False) 无法安全释放 Runtime lease: "
-                    + ", ".join(unfinished)
+                    "存在运行中的子代理任务时 shutdown(wait=False) 无法安全释放 Runtime lease: "
+                    + ", ".join([*unfinished, *sorted(self._active_foreground)])
                 )
             self._executor = None
             if cancel_pending:

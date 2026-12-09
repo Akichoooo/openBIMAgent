@@ -24,7 +24,7 @@ from typing import Any, Callable
 
 import httpx
 
-from openbimagent.benchmark.academic_bench import MethodBenchmarkMetrics
+from openbimagent.benchmark.metrics import MethodBenchmarkMetrics
 from openbimagent.benchmark.geometric_diff import (
     GeometricDiffReport,
     compare_inverts,

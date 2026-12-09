@@ -95,6 +95,7 @@ async def run_render_loop(
     image_size: int = 512,
     batch_label: str = "",
     dispatch_rework: str | None = None,
+    on_snippet_capture: Callable[..., Any] | None = None,
 ) -> RenderLoopResult:
     """对一批资产执行 Blender 精检环直到收敛(≥min_score)或耗尽 max_iters。
 
@@ -265,19 +266,18 @@ async def run_render_loop(
         # 7. 收敛判定(四选一;顺序同 ADR-0004:fallback 先于 delta,防缓慢下降误判)
         if score >= min_score:
             terminate_reason, converged = "perfect_score", True
-            # RAG few-shot 语料捕获:只有过验收线的代码才入池(验收门保护语料库质量)
-            try:
-                from openbimagent.assembly.code_snippets import capture_snippet
-
-                session_path = getattr(session, "path", None)
-                capture_snippet(
-                    code,
-                    batch_ctx,
-                    score=score,
-                    session_id=session_path.stem if session_path is not None else None,
-                )
-            except Exception:  # noqa: BLE001 — 语料捕获是增益项,失败不得影响环收敛
-                pass
+            # RAG few-shot 语料捕获:由装配层注入回调，保持 vision 层单向依赖边界
+            if on_snippet_capture is not None:
+                try:
+                    session_path = getattr(session, "path", None)
+                    on_snippet_capture(
+                        code,
+                        batch_ctx,
+                        score=score,
+                        session_id=session_path.stem if session_path is not None else None,
+                    )
+                except Exception:  # noqa: BLE001 — 语料捕获是增益项,失败不得影响环收敛
+                    pass
             break
         if prev_score is not None:
             consecutive_drops = consecutive_drops + 1 if score < prev_score else 0

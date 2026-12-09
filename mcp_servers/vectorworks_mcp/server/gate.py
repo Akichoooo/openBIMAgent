@@ -11,6 +11,7 @@ OPENBIMAGENT (phase2 D): 副作用操作 (创建墙体/导出 IFC/删除对象) 
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import re
@@ -21,6 +22,117 @@ from typing import Any, Callable
 # - Delete*/Del*: 删除对象/类/记录,不可逆
 # - Close: 关闭文档,可能丢数据
 # - Save/SaveAs: 写文件,覆盖风险
+# 严格禁止的系统与沙箱逃逸调用关键词（即使携带 _approved=True 或经 approval_fn 也不放行）
+FORBIDDEN_CODE_KEYWORDS: tuple[str, ...] = (
+    "os.",
+    "subprocess",
+    "sys.",
+    "__import__",
+    "getattr",
+    "setattr",
+    "eval(",
+    "exec(",
+    "open(",
+    "pathlib",
+    "shutil",
+)
+
+_FORBIDDEN_CODE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("os.", re.compile(r"(?<![A-Za-z0-9_])os\s*\.")),
+    ("subprocess", re.compile(r"\bsubprocess\b")),
+    ("sys.", re.compile(r"(?<![A-Za-z0-9_])sys\s*\.")),
+    ("__import__", re.compile(r"\b__import__\b")),
+    ("getattr", re.compile(r"\bgetattr\s*\(|\bgetattr\b")),
+    ("setattr", re.compile(r"\bsetattr\s*\(|\bsetattr\b")),
+    ("eval(", re.compile(r"\beval\s*\(")),
+    ("exec(", re.compile(r"\bexec\s*\(")),
+    ("open(", re.compile(r"(?<![A-Za-z0-9_.])open\s*\(")),
+    ("pathlib", re.compile(r"\bpathlib\b")),
+    ("shutil", re.compile(r"\bshutil\b")),
+)
+
+
+_ALLOWED_IMPORT_MODULES: frozenset[str] = frozenset({
+    "vs",
+    "math",
+    "json",
+    "typing",
+    "collections",
+    "itertools",
+    "functools",
+    "dataclasses",
+    "enum",
+    "re",
+    "copy",
+    "decimal",
+    "fractions",
+})
+_FORBIDDEN_AST_CALL_BUILTINS: frozenset[str] = frozenset({
+    "eval",
+    "exec",
+    "open",
+    "getattr",
+    "setattr",
+    "delattr",
+    "compile",
+    "__import__",
+    "globals",
+    "locals",
+    "vars",
+    "breakpoint",
+    "input",
+})
+_FORBIDDEN_AST_REF_NAMES: frozenset[str] = frozenset({
+    "__builtins__",
+    "__import__",
+    "__loader__",
+    "__spec__",
+    "eval",
+    "exec",
+    "getattr",
+    "setattr",
+    "delattr",
+    "compile",
+    "globals",
+    "locals",
+    "vars",
+})
+
+
+def find_forbidden_code_keyword(code: str) -> str | None:
+    """检测代码中是否包含禁止的系统/反射逃逸调用（词法正则 + AST 语法树扫描）。"""
+    for label, pattern in _FORBIDDEN_CODE_PATTERNS:
+        if pattern.search(code):
+            return label
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top_pkg = alias.name.split(".")[0]
+                if top_pkg not in _ALLOWED_IMPORT_MODULES:
+                    return f"import:{alias.name}"
+        elif isinstance(node, ast.ImportFrom):
+            top_pkg = (node.module or "").split(".")[0]
+            if node.level > 0 or not top_pkg or top_pkg not in _ALLOWED_IMPORT_MODULES:
+                return f"import:{node.module or '.'}"
+            for alias in node.names:
+                if alias.name == "*":
+                    return f"import:{node.module}.*"
+        elif isinstance(node, ast.Attribute):
+            if node.attr.startswith("__"):
+                return node.attr
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_AST_CALL_BUILTINS:
+                return node.func.id
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            if node.id in _FORBIDDEN_AST_REF_NAMES:
+                return node.id
+    return None
+
+
 HIGH_RISK_KEYWORDS: tuple[str, ...] = (
     "ExportIFC",
     "IFC_Export",
@@ -34,7 +146,7 @@ HIGH_RISK_KEYWORDS: tuple[str, ...] = (
     "SaveAs",
     "SaveAcquire",
     "DoMenuText",  # 触发菜单命令,副作用不可控
-)
+) + FORBIDDEN_CODE_KEYWORDS
 
 # 操作摘要分类规则 (key=代码中匹配子串, value=摘要前缀)
 _SUMMARY_RULES: tuple[tuple[str, str], ...] = (
@@ -78,7 +190,7 @@ SUMMARY_MAX_LEN = 200
 
 def _semantic_params(params: dict[str, Any]) -> dict[str, Any]:
     """移除审批控制字段；控制状态不得改变被审批 payload 的身份。"""
-    return {key: value for key, value in params.items() if key != "_approved"}
+    return {key: value for key, value in params.items() if key not in {"_approved", "_mcp_approved"}}
 
 
 def generate_handoff_summary(command: str, params: dict[str, Any]) -> str:
@@ -170,6 +282,8 @@ def requires_approval(command: str, params: dict[str, Any]) -> bool:
         return False
 
     code = params.get("code", "")
+    if find_forbidden_code_keyword(code) is not None:
+        return True
     return any(kw in code for kw in HIGH_RISK_KEYWORDS)
 
 
@@ -205,12 +319,25 @@ def check_gate(
     # 第 2 重:hash
     params_hash = compute_params_hash(params)
 
-    # 第 3 重:审批
+    # 禁止的系统/逃逸调用无论是否带有 _approved/_mcp_approved 一律强制拒绝
+    if command == "execute_code":
+        forbidden = find_forbidden_code_keyword(str(params.get("code", "")))
+        if forbidden is not None:
+            return {
+                "ok": False,
+                "handoff": summary,
+                "params_hash": params_hash,
+                "requires_approval": True,
+                "approved": False,
+                "reason": f"检测到禁止的高危系统/逃逸调用 {forbidden!r}: {summary} (hash={params_hash})",
+            }
+
+    # 第 3 重:审批（外部 MCP 传入的 _mcp_approved 不直接视作内部宿主级 _approved=True）
     needs_approval = requires_approval(command, params)
     approved = False
 
     if needs_approval:
-        # 显式放行:params 含 _approved=True (测试/批处理场景)
+        # 显式放行:仅限内部宿主级 _approved=True；外部 MCP 标记须经 approval_fn 确认
         if params.get("_approved") is True:
             approved = True
         elif approval_fn is not None:

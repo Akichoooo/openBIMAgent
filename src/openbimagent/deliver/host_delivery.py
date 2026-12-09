@@ -8,13 +8,13 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from openbimagent.assembly.semantic_snapshot import (
+from openbimagent.contracts.host_plans import VECTORWORKS_PIPE_MESH_SEGMENTS
+from openbimagent.contracts.semantic_snapshot import (
     SemanticSnapshot,
     SnapshotHost,
     compare_semantic_snapshots,
     expected_semantic_snapshot,
 )
-from openbimagent.assembly.vectorworks_plan import VECTORWORKS_PIPE_MESH_SEGMENTS
 from openbimagent.utility.contracts import CompiledUtilityIR
 from openbimagent.utility.geometry import execution_geometry, resolve_dimensions
 

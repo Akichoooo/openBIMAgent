@@ -24,7 +24,8 @@ def _trust_file_path() -> Path:
     return Path(override) if override else _TRUST_FILE
 
 
-def _read_roots() -> set[str]:
+def read_roots() -> set[str]:
+    """读取 ~/.openbimagent/trust.json 中的已信任项目根目录集合。"""
     path = _trust_file_path()
     if not path.is_file():
         return set()
@@ -34,6 +35,9 @@ def _read_roots() -> set[str]:
         return set()
     roots = data.get("trusted_roots") if isinstance(data, dict) else None
     return {str(r) for r in roots} if isinstance(roots, list) else set()
+
+
+_read_roots = read_roots  # 兼容旧下划线引用
 
 
 def _write_roots(roots: set[str]) -> None:
@@ -96,4 +100,4 @@ def revoke(directory: Path | str) -> None:
         _write_roots(roots)
 
 
-__all__ = ["approve", "is_project_local", "is_trusted", "require_trust", "revoke"]
+__all__ = ["approve", "is_project_local", "is_trusted", "read_roots", "require_trust", "revoke"]

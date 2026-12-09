@@ -10,28 +10,12 @@ import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from openbimagent.utility.contracts import resolve_dimensions
+
 if TYPE_CHECKING:
     from openbimagent.utility.contracts import CompiledUtilityIR, Coordinate3D, PipeSegment
 
 Point = tuple[float, float, float]
-
-
-def resolve_dimensions(inner: float | None, outer: float | None, wall: float | None) -> tuple[float | None, float | None]:
-    """Derive only from explicitly supplied physical dimensions, never from DN."""
-    if any(value is not None and (not math.isfinite(value) or value <= 0) for value in (inner, outer, wall)):
-        raise ValueError("physical pipe dimensions must be finite and positive")
-    if inner is not None and wall is not None:
-        expected = inner + 2 * wall
-        if outer is not None and not math.isclose(outer, expected, abs_tol=1e-6):
-            raise ValueError("outer diameter must equal inner diameter + 2 * wall thickness")
-        outer = expected
-    if outer is not None and wall is not None and inner is None:
-        inner = outer - 2 * wall
-        if inner <= 0:
-            raise ValueError("wall thickness leaves no positive inner diameter")
-    if inner is not None and outer is not None and outer < inner:
-        raise ValueError("outer diameter cannot be smaller than inner diameter")
-    return inner, outer
 
 
 def axis_centerline(segment: PipeSegment) -> tuple[Coordinate3D, ...] | None:

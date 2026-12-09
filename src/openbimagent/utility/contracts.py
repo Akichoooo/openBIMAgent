@@ -15,7 +15,10 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 COMPILED_UTILITY_IR_VERSION = "1.1"
+#: IR / Solver / IFC 几何比对权威容差（1e-6 m = 0.001 mm，六位小数精度基准）。
 GEOMETRY_TOLERANCE_M = 1e-6
+#: 宿主 File-IPC 回读网格数值容差（1e-5 m = 0.01 mm；与 vectorworks_mcp/runner.py 对齐）。
+HOST_READBACK_TOLERANCE_M = 1e-5
 SLOPE_TOLERANCE = 1e-9
 
 
@@ -118,6 +121,26 @@ class UtilityNode(StrictFrozenModel):
         return self
 
 
+def resolve_dimensions(
+    inner: float | None, outer: float | None, wall: float | None
+) -> tuple[float | None, float | None]:
+    """Derive only from explicitly supplied physical dimensions, never from DN."""
+    if any(value is not None and (not math.isfinite(value) or value <= 0) for value in (inner, outer, wall)):
+        raise ValueError("physical pipe dimensions must be finite and positive")
+    if inner is not None and wall is not None:
+        expected = inner + 2 * wall
+        if outer is not None and not math.isclose(outer, expected, abs_tol=1e-6):
+            raise ValueError("outer diameter must equal inner diameter + 2 * wall thickness")
+        outer = expected
+    if outer is not None and wall is not None and inner is None:
+        inner = outer - 2 * wall
+        if inner <= 0:
+            raise ValueError("wall thickness leaves no positive inner diameter")
+    if inner is not None and outer is not None and outer < inner:
+        raise ValueError("outer diameter cannot be smaller than inner diameter")
+    return inner, outer
+
+
 class PipeSegment(StrictFrozenModel):
     segment_id: str = Field(min_length=1, max_length=256)
     system_id: str = Field(min_length=1, max_length=256)
@@ -141,8 +164,6 @@ class PipeSegment(StrictFrozenModel):
 
     @model_validator(mode="after")
     def _dimensions_are_consistent(self) -> "PipeSegment":
-        from openbimagent.utility.geometry import resolve_dimensions
-
         resolve_dimensions(self.inner_diameter_mm, self.outer_diameter_mm, self.wall_thickness_mm)
         return self
 
@@ -426,7 +447,6 @@ def _validate_segment_geometry(segment: PipeSegment, start_port: UtilityPort, en
         raise ValueError(f"segment {segment.segment_id!r} centerline 终点与 end port 不一致")
     offset_m = 0.0
     if segment.centerline_reference == "axis":
-        from openbimagent.utility.geometry import resolve_dimensions
         inner, _ = resolve_dimensions(segment.inner_diameter_mm, segment.outer_diameter_mm, segment.wall_thickness_mm)
         if inner is None:
             raise ValueError("axis centerline requires known inner diameter to relate to invert elevations")
@@ -471,12 +491,16 @@ __all__ = [
     "EvidenceStatus",
     "EvidenceSubjectType",
     "FlowRegime",
+    "GEOMETRY_TOLERANCE_M",
+    "HOST_READBACK_TOLERANCE_M",
     "NodeType",
     "PipeSegment",
     "PortDirection",
     "RuleEvidence",
+    "SLOPE_TOLERANCE",
     "UtilityNode",
     "UtilityPort",
     "UtilitySystem",
     "UtilitySystemType",
+    "resolve_dimensions",
 ]

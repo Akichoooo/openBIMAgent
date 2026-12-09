@@ -17,7 +17,12 @@ from enum import Enum
 from typing import Any, Callable, TypeVar
 
 from openbimagent.core.hooks import HookBus, default_hook_bus
-from openbimagent.core.permissions import Permission, check_permission
+from openbimagent.core.permissions import (
+    LocalPermissionMode,
+    Permission,
+    check_permission_with_mode,
+    normalize_permission_mode,
+)
 from openbimagent.core.requirements import is_org_denied
 from openbimagent.core.toolset import current_toolset
 from openbimagent.core.toolset import is_allowed as toolset_is_allowed
@@ -129,8 +134,9 @@ class ToolGovernanceAdapter:
         permission_rules: dict[str, Permission] | None = None,
         *,
         permission_key: str | None = None,
+        permission_mode: LocalPermissionMode | str = LocalPermissionMode.DEFAULT,
     ) -> GovernanceVerdict:
-        """评估 AgentLoop 工具调用：org_locked -> role permission -> read/write ceiling。"""
+        """评估 AgentLoop 工具调用：org_locked -> permission_mode + role permission -> read/write ceiling。"""
         perm_key = permission_key or build_tool_permission_key(name, args)
         if is_org_denied(perm_key):
             return GovernanceVerdict(
@@ -140,11 +146,27 @@ class ToolGovernanceAdapter:
                 permission_key=perm_key,
                 org_locked=True,
             )
-        perm = check_permission(perm_key, permission_rules)
-        if name == "mcp_call" and args.get("tool") == "lookup_api" and perm is Permission.ASK:
-            perm = Permission.ALLOW
-        if name == "mcp_call" and args.get("tool") == "execute_plan" and perm is Permission.ALLOW:
-            perm = Permission.ASK
+        mode = normalize_permission_mode(permission_mode)
+        perm = check_permission_with_mode(
+            perm_key,
+            permission_rules,
+            mode=mode,
+            is_external=(name == "external_directory"),
+            args=args,
+        )
+        if mode is LocalPermissionMode.DEFAULT:
+            if name == "mcp_call" and args.get("tool") == "lookup_api" and perm is Permission.ASK:
+                perm = Permission.ALLOW
+            if name == "mcp_call" and args.get("tool") == "execute_plan" and perm is Permission.ALLOW:
+                perm = Permission.ASK
+        elif mode is LocalPermissionMode.AUTO:
+            mcp_tool = str(args.get("tool") or "")
+            if (
+                name == "mcp_call"
+                and (mcp_tool in {"execute_vs_code", "execute_blender_code", "execute_code"} or mcp_tool.endswith("_code"))
+                and perm is Permission.ALLOW
+            ):
+                perm = Permission.ASK
 
         if perm is Permission.DENY:
             return GovernanceVerdict(

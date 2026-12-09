@@ -118,7 +118,7 @@ def test_execute_plan_tool_forwards_typed_payload_and_approval() -> None:
                 {
                     "plan": plan,
                     "output_path": r"D:\devloop\G6_Test\openbimagent_g6.vwx",
-                    "_approved": True,
+                    "_mcp_approved": True,
                 },
             )
         ]
@@ -147,7 +147,7 @@ def test_execute_vs_code_tool(monkeypatch: pytest.MonkeyPatch) -> None:
         assert approved_result["ok"] is True
         assert fake.calls[-1] == (
             "execute_code",
-            {"code": "vs.IFC_ExportWithUI('x.ifc')", "_approved": True},
+            {"code": "vs.IFC_ExportWithUI('x.ifc')", "_mcp_approved": True},
         )
     finally:
         server._client = None  # type: ignore[attr-defined]

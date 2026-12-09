@@ -13,11 +13,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from openbimagent.assembly.vectorworks_plan import (
+from openbimagent.contracts.host_plans import (
     VectorworksCapabilities,
     VectorworksExecutionPlan,
     VectorworksExecutionReceipt,
-    validate_plan_capabilities,
+    validate_vectorworks_plan_capabilities as validate_plan_capabilities,
 )
 
 COMMAND_TIMEOUT = 60.0

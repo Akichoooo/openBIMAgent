@@ -28,19 +28,30 @@ def _requirements_path() -> Path | None:
     return candidate if candidate.is_file() else None
 
 
+_FAIL_CLOSED_DENY_LOCKS: frozenset[str] = frozenset({"*", "*:*"})
+
+
 @lru_cache(maxsize=1)
 def _load_locks() -> frozenset[str]:
     path = _requirements_path()
-    if path is None:
+    if path is None or not path.exists():
         return frozenset()
     try:
         data: dict[str, Any] = tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError):
+        return _FAIL_CLOSED_DENY_LOCKS
+    if not isinstance(data, dict):
+        return _FAIL_CLOSED_DENY_LOCKS
+    if "deny" not in data:
         return frozenset()
-    deny = data.get("deny") or {}
-    tools = deny.get("tools") if isinstance(deny, dict) else None
+    deny = data.get("deny")
+    if not isinstance(deny, dict):
+        return _FAIL_CLOSED_DENY_LOCKS
+    tools = deny.get("tools")
+    if tools is None:
+        return frozenset()
     if not isinstance(tools, list):
-        return frozenset()
+        return _FAIL_CLOSED_DENY_LOCKS
     return frozenset(str(item) for item in tools)
 
 

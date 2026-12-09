@@ -21,12 +21,13 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from openbimagent.core.ports import SubagentRuntimePort
 from openbimagent.orchestrator.actor import ActorRef, ActorType
 from openbimagent.schema_gate.gate import gate_or_fix
 from openbimagent.session.schema import uuid7
 
 if TYPE_CHECKING:
-    from openbimagent.orchestrator.runtime import LocalSubagentRuntime
+    pass
 
 IPC_PROTOCOL_VERSION = "1.0"
 IPC_HOST = "127.0.0.1"
@@ -159,7 +160,7 @@ class RuntimeIpcServer:
 
     def __init__(
         self,
-        runtime: "LocalSubagentRuntime",
+        runtime: SubagentRuntimePort,
         *,
         root: Path | None = None,
         timeout_s: float = IPC_DEFAULT_TIMEOUT_S,

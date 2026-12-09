@@ -26,7 +26,7 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
 
-from openbimagent.server.contracts import M2ErrorCode, make_m2_api_error
+from openbimagent.server.contracts import M2ErrorCode, M2SseCursor, make_m2_api_error
 from openbimagent.server.sse_identity import validate_m2_sse_stream_id
 from openbimagent.server.sse_projection import M2SseProjector, SseProjectionError
 from openbimagent.session.store import SessionStore
@@ -146,6 +146,7 @@ def add_sse_endpoint(app: FastAPI, *, sessions_dir: Path, budget: M2SseStreamBud
             return _sse_error_response(request_id, M2ErrorCode.INVALID_REQUEST)
         if not stream_budget.try_acquire():
             return _sse_error_response(request_id, M2ErrorCode.RATE_LIMITED)
+        released_by_stream = False
         try:
             try:
                 limit = _parse_int(request.query_params.get("limit"), M2_SSE_REPLAY_LIMIT, label="limit")
@@ -157,11 +158,38 @@ def add_sse_endpoint(app: FastAPI, *, sessions_dir: Path, budget: M2SseStreamBud
             store = SessionStore(session_path)
             events = projector.project(session_id=session_id, events=store.get_event_chain())
             last_event_id = request.headers.get("last-event-id")
-            if last_event_id or request.query_params.get("cursor"):
-                cursor = None
-                for event in events:
-                    if event.event_id == last_event_id:
-                        cursor = projector.cursor_for(event)
+            raw_cursor = request.query_params.get("cursor")
+            if last_event_id or raw_cursor:
+                cursor: M2SseCursor | None = None
+                if last_event_id:
+                    for event in events:
+                        if event.event_id == last_event_id:
+                            cursor = projector.cursor_for(event)
+                            break
+                elif raw_cursor:
+                    stripped = raw_cursor.strip()
+                    if stripped.startswith("{"):
+                        try:
+                            cursor = M2SseCursor.model_validate_json(stripped)
+                        except Exception as exc:
+                            raise SseProjectionError(
+                                M2ErrorCode.INVALID_REQUEST, "SSE cursor 格式非法"
+                            ) from exc
+                    else:
+                        for event in events:
+                            if event.event_id == stripped:
+                                cursor = projector.cursor_for(event)
+                                break
+                        if cursor is None and stripped.isdigit():
+                            seq = int(stripped)
+                            for event in events:
+                                if event.sequence == seq:
+                                    cursor = projector.cursor_for(event)
+                                    break
+                        if cursor is None:
+                            raise SseProjectionError(
+                                M2ErrorCode.INVALID_REQUEST, f"无效或未知的 SSE cursor: {stripped[:64]}"
+                            )
                 if cursor is not None:
                     events = projector.replay(
                         session_id=session_id, events=events, cursor=cursor, limit=limit
@@ -172,23 +200,27 @@ def add_sse_endpoint(app: FastAPI, *, sessions_dir: Path, budget: M2SseStreamBud
                 events = events[-limit:]
 
             def _stream() -> Any:
-                # G2:首事件 server.connected(opencode 语义),让客户端确认连上并拿到会话元数据。
-                connected = json.dumps(
-                    {
-                        "server": "openbimagent-m2",
-                        "session_id": session_id,
-                        "replay_events": len(events),
-                    },
-                    ensure_ascii=False,
-                    sort_keys=True,
-                )
-                yield f"event: server.connected\ndata: {connected}\n\n"
-                for event in events:
-                    data = event.model_dump(mode="json")
-                    yield f"id: {event.event_id}\n"
-                    yield f"event: {event.event_type}\n"
-                    yield f"data: {json.dumps(data, ensure_ascii=False, sort_keys=True)}\n\n"
+                try:
+                    # G2:首事件 server.connected(opencode 语义),让客户端确认连上并拿到会话元数据。
+                    connected = json.dumps(
+                        {
+                            "server": "openbimagent-m2",
+                            "session_id": session_id,
+                            "replay_events": len(events),
+                        },
+                        ensure_ascii=False,
+                        sort_keys=True,
+                    )
+                    yield f"event: server.connected\ndata: {connected}\n\n"
+                    for event in events:
+                        data = event.model_dump(mode="json")
+                        yield f"id: {event.event_id}\n"
+                        yield f"event: {event.event_type}\n"
+                        yield f"data: {json.dumps(data, ensure_ascii=False, sort_keys=True)}\n\n"
+                finally:
+                    stream_budget.release()
 
+            released_by_stream = True
             return StreamingResponse(
                 _stream(),
                 media_type="text/event-stream",
@@ -197,7 +229,8 @@ def add_sse_endpoint(app: FastAPI, *, sessions_dir: Path, budget: M2SseStreamBud
                     "X-Content-Type-Options": "nosniff",
                 },
             )
-        except SseProjectionError:
-            return _sse_error_response(request_id, M2ErrorCode.INVALID_REQUEST)
+        except SseProjectionError as exc:
+            return _sse_error_response(request_id, exc.code)
         finally:
-            stream_budget.release()
+            if not released_by_stream:
+                stream_budget.release()

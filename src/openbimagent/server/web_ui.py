@@ -1543,15 +1543,48 @@ window.addEventListener('load', () => {
 
 
 def add_web_ui(app: FastAPI, token: str | None = None) -> None:
+    from ipaddress import ip_address
+    from urllib.parse import urlsplit
+
     dist = _FRONTEND_DIST
     if (dist / "assets").is_dir():
         app.mount("/assets", StaticFiles(directory=dist / "assets"), name="frontend-dist-assets")
     token_json = json.dumps(token or "").replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
 
+    def _is_loopback_host(host: str | None) -> bool:
+        if host in {"localhost", "127.0.0.1", "::1"}:
+            return True
+        try:
+            return ip_address(host or "").is_loopback
+        except ValueError:
+            return False
+
+    def _allows_bootstrap_token(request: Request) -> bool:
+        if not token:
+            return False
+        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch_site == "cross-site":
+            return False
+        origin = request.headers.get("origin")
+        if origin:
+            try:
+                parsed = urlsplit(origin)
+                if parsed.scheme not in ("http", "https") or not _is_loopback_host(parsed.hostname):
+                    return False
+            except ValueError:
+                return False
+        peer = request.client.host if request.client else None
+        host = request.url.hostname
+        in_process = peer == "testclient" and host in {"testserver", "localhost", "127.0.0.1", "::1"}
+        if in_process:
+            return True
+        return _is_loopback_host(host) and (peer == "testclient" or _is_loopback_host(peer))
+
     @app.get("/", include_in_schema=False)
     async def _web_ui(request: Request) -> HTMLResponse:
         index = dist / "index.html"
         html = index.read_text(encoding="utf-8") if index.is_file() else PAGE
-        bootstrap = f"<script>window.__WB_TOKEN = {token_json};</script>"
-        html = html.replace("</head>", bootstrap + "</head>", 1)
+        if _allows_bootstrap_token(request):
+            bootstrap = f"<script>window.__WB_TOKEN = {token_json};</script>"
+            html = html.replace("</head>", bootstrap + "</head>", 1)
         return HTMLResponse(content=html, status_code=200, headers={"Cache-Control": "no-store"})

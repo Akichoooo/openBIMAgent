@@ -116,14 +116,14 @@ def make_web_approval_fn(
                     sessions_dir,
                     session_id,
                     "approval_decided",
-                    {"ticket_id": "auto-yolo", "operation": operation, "decision": "cancelled", "actor": "system:stop"},
+                    {"ticket_id": "auto-yolo", "approval_id": "auto-yolo", "operation": operation, "decision": "cancelled", "actor": "system:stop"},
                 )
                 return False
             _append_session_event(
                 sessions_dir,
                 session_id,
                 "approval_decided",
-                {"ticket_id": "auto-yolo", "operation": operation, "decision": "approved", "actor": "system:yolo_autonomous"},
+                {"ticket_id": "auto-yolo", "approval_id": "auto-yolo", "operation": operation, "decision": "approved", "actor": "system:yolo_autonomous"},
             )
             return True
         return approve
@@ -132,12 +132,14 @@ def make_web_approval_fn(
         from openbimagent.session.schema import uuid7
 
         if cancel_event is not None and cancel_event.is_set():
+            cancel_id = f"cancelled-{uuid7()}"
             _append_session_event(
                 sessions_dir,
                 session_id,
                 "approval_decided",
                 {
-                    "approval_id": f"cancelled-{uuid7()}",
+                    "ticket_id": cancel_id,
+                    "approval_id": cancel_id,
                     "operation": operation,
                     "decision": "cancelled",
                     "actor": "system:stop",
@@ -166,15 +168,22 @@ def make_web_approval_fn(
             sessions_dir,
             session_id,
             "approval_requested",
-            {"approval_id": ticket_id, "operation": operation, "params": params, "requested_at": ticket["requested_at"]},
+            {
+                "ticket_id": ticket_id,
+                "approval_id": ticket_id,
+                "operation": operation,
+                "params": params,
+                "requested_at": ticket["requested_at"],
+            },
         )
         deadline = time.monotonic() + _timeout_s()
         decided = False
         while True:
             if cancel_event is not None and cancel_event.is_set():
-                if ticket["decision"] is None:
-                    ticket["decision"] = "cancelled"
-                    ticket["actor"] = "system:stop"
+                with _lock:
+                    if ticket["decision"] is None:
+                        ticket["decision"] = "cancelled"
+                        ticket["actor"] = "system:stop"
                 break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -186,23 +195,28 @@ def make_web_approval_fn(
         with _lock:
             _pending.pop(ticket_id, None)
             _persist_locked()
-        if ticket["decision"] is None and not decided:
-            ticket["decision"] = "timeout"
-        ticket["decided_at"] = _utcnow()
+            if ticket["decision"] is None and not decided:
+                ticket["decision"] = "timeout"
+            ticket["decided_at"] = _utcnow()
+            final_decision = ticket["decision"]
+            final_actor = ticket["actor"]
+            final_decided_at = ticket["decided_at"]
+            final_instruction = ticket.get("instruction")
         _append_session_event(
             sessions_dir,
             session_id,
             "approval_decided",
             {
+                "ticket_id": ticket_id,
                 "approval_id": ticket_id,
                 "operation": operation,
-                "decision": ticket["decision"],
-                "actor": ticket["actor"],
-                "decided_at": ticket["decided_at"],
-                **({"instruction": ticket["instruction"]} if ticket.get("instruction") else {}),
+                "decision": final_decision,
+                "actor": final_actor,
+                "decided_at": final_decided_at,
+                **({"instruction": final_instruction} if final_instruction else {}),
             },
         )
-        return ticket["decision"] == "approved"
+        return final_decision == "approved"
 
     return approve
 

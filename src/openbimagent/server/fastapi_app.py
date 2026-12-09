@@ -120,44 +120,43 @@ def build_m2_readonly_app(
     if settings is not None:
         app.state.mode = settings.mode
         app.state.workspace_roots = settings.workspace_roots
-        from openbimagent.server.chat import add_chat, add_chat_stream
-        from openbimagent.server.runs import add_runs
         from openbimagent.server.approvals import add_approvals
-        from openbimagent.server.workspaces import register_workspace_routes
+        from openbimagent.server.chat import add_chat, add_chat_stream
+        from openbimagent.server.municipal_workflow import add_municipal_workflow
+        from openbimagent.server.questions import add_questions
+        from openbimagent.server.runs import add_runs
         from openbimagent.server.workbench_io import add_workbench_io
+        from openbimagent.server.workspaces import register_workspace_routes
 
         add_chat(app)
         add_chat_stream(app)
         add_runs(app)
         add_approvals(app)
+        add_questions(app)
         register_workspace_routes(app)
         add_workbench_io(app)
+        add_municipal_workflow(app)
     elif sessions_dir is not None:
         # 显式 M2 只读装配（无 settings）：注册语义投影 SSE；正式工作台的规范
         # 跟随端点 /events/stream 已由 add_runs 在上方注册，此处不重复、不覆盖。
         add_sse_endpoint(app, sessions_dir=sessions_dir, budget=sse_budget)
     workbench_token = (settings.token if settings else None) or load_or_create_token()
-    add_web_ui(app, token=workbench_token)
-    from openbimagent.server.municipal_workflow import add_municipal_workflow
-
-    add_municipal_workflow(app)
+    # 仅正式工作台模式向本地 HTML 注入 bootstrap token；严格 M2 只读模式不注入。
+    add_web_ui(app, token=workbench_token if settings is not None else None)
 
     @app.middleware("http")
     async def feature_availability(request: Request, call_next):
         path = request.url.path
-        # These legacy exports have no parameter/plan-bound approval receipt.
-        # Never turn a browser confirm flag into host execution authorization.
-        if path in ("/api/v1/demo/export-blender", "/api/v1/demo/export-vectorworks"):
-            # Authentication middleware must run first (registered last below).
-            return JSONResponse(status_code=503, content={
-                "status": "unavailable", "code": "approval_binding_required",
-                "error": "Use the run approval workflow; direct demo exports are disabled",
-            })
         if getattr(app.state, "control_plane_unavailable", False) and (
             path.startswith("/api/v1/attempts") or path.startswith("/api/v1/lineages")
         ):
             return JSONResponse(status_code=503, content={"status": "unavailable", "code": "control_plane_unavailable"})
-        if settings and settings.mode != "demo" and path.startswith("/api/v1/demo/"):
+        if (
+            settings
+            and settings.mode != "demo"
+            and path.startswith("/api/v1/demo/")
+            and path not in ("/api/v1/demo/export-blender", "/api/v1/demo/export-vectorworks")
+        ):
             return JSONResponse(status_code=503, content={"status": "unavailable", "code": "demo_mode_required"})
         return await call_next(request)
 
@@ -165,7 +164,6 @@ def build_m2_readonly_app(
     add_auth(app, workbench_token, protect_reads=settings is not None)
 
     invoke_guard = InvokeConcurrencyGuard(invoke_max_concurrency)
-    export_guard = InvokeConcurrencyGuard(1)  # 真机导出串行：Blender/VW 共用，防并发多宿主写盘
 
     @app.get("/api/v1/mcp/health", tags=["Workbench"])
     async def mcp_health() -> dict:
@@ -273,6 +271,13 @@ def build_m2_readonly_app(
             return JSONResponse(
                 status_code=400,
                 content={"status": "error", "error": "缺少 capability 参数"},
+            )
+        if settings is None and (
+            str(capability).startswith(("memory:", "mcp:")) or str(capability).endswith(".execute")
+        ):
+            return JSONResponse(
+                status_code=403,
+                content={"status": "error", "code": "readonly_mode", "error": "M2 只读装配禁止写类能力调用"},
             )
         from openbimagent.core.governance import GovernanceDecision, default_governance_adapter
         from openbimagent.core.plugin import PluginPolicyForbiddenError
@@ -415,101 +420,33 @@ def build_m2_readonly_app(
 
     @app.post(
         "/api/v1/demo/export-blender",
-        summary="真实 Blender 5.2 受控导出（prompt 策略，body 须 confirm=true）",
+        summary="遗留直连导出已禁用（请改用带参数绑定审批回执的运行工作流）",
         tags=["Plugins"],
     )
-    async def export_blender(request: Request) -> Response:
-        """微内核全链路真机导出：自愈求解 → 策略门 → headless Blender execute_plan。
-
-        能力 ``cad_host:blender.execute`` 默认 prompt 策略；本端点把 body 的
-        ``confirm`` 透传给 invoke，未确认时由策略门拒绝（人确认语义在调用方）。
-        """
-        from openbimagent.core.plugin import default_plugin_registry
-
-        body = await request.json()
-        confirm = bool(body.get("confirm", False))
-        if not export_guard.try_acquire():
-            return JSONResponse(
-                status_code=INVOKE_OVERLOADED_STATUS_CODE,
-                content={
-                    "status": "error",
-                    "error": {
-                        "code": INVOKE_OVERLOADED_ERROR_CODE,
-                        "message": INVOKE_OVERLOADED_MESSAGE,
-                    },
-                },
-            )
-        try:
-            from openbimagent.benchmark.self_healing_ablation import build_demo_invocation
-
-            solved = await asyncio.to_thread(
-                default_plugin_registry.invoke, "solver:self_healing", **build_demo_invocation()
-            )
-            if not solved.converged or solved.final_ir is None:
-                return {"status": "error", "error": "演示场景未收敛，无 IR 可导出"}
-            receipt = await asyncio.to_thread(
-                default_plugin_registry.invoke,
-                "cad_host:blender.execute",
-                ir=solved.final_ir,
-                confirm=confirm,
-            )
-            return {"status": "success", "receipt": receipt}
-        except Exception as exc:  # noqa: BLE001 — 结构化错误而非 500
-            return JSONResponse(
-                status_code=200,
-                content={"status": "error", "error": str(exc)},
-            )
-        finally:
-            export_guard.release()
+    async def export_blender() -> JSONResponse:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "unavailable",
+                "code": "approval_binding_required",
+                "error": "Use the run approval workflow; direct demo exports are disabled",
+            },
+        )
 
     @app.post(
         "/api/v1/demo/export-vectorworks",
-        summary="真实 Vectorworks 受控导出（prompt 策略，body 须 confirm=true）",
+        summary="遗留直连导出已禁用（请改用带参数绑定审批回执的运行工作流）",
         tags=["Plugins"],
     )
-    async def export_vectorworks(request: Request) -> Response:
-        """微内核全链路真机导出：自愈求解 → 策略门 → VW 宿主 runner execute_plan。
-
-        前置：VW 应用已运行且已加载 runner（jobs 目录经
-        OPENBIMAGENT_VW_JOBS_DIR/RESULTS_DIR/AUTHORIZED_ROOT 配置一致）。
-        """
-        from openbimagent.core.plugin import default_plugin_registry
-
-        body = await request.json()
-        confirm = bool(body.get("confirm", False))
-        if not export_guard.try_acquire():
-            return JSONResponse(
-                status_code=INVOKE_OVERLOADED_STATUS_CODE,
-                content={
-                    "status": "error",
-                    "error": {
-                        "code": INVOKE_OVERLOADED_ERROR_CODE,
-                        "message": INVOKE_OVERLOADED_MESSAGE,
-                    },
-                },
-            )
-        try:
-            from openbimagent.benchmark.self_healing_ablation import build_demo_invocation
-
-            solved = await asyncio.to_thread(
-                default_plugin_registry.invoke, "solver:self_healing", **build_demo_invocation()
-            )
-            if not solved.converged or solved.final_ir is None:
-                return {"status": "error", "error": "演示场景未收敛，无 IR 可导出"}
-            receipt = await asyncio.to_thread(
-                default_plugin_registry.invoke,
-                "cad_host:vectorworks.execute",
-                ir=solved.final_ir,
-                confirm=confirm,
-            )
-            return {"status": "success", "receipt": receipt}
-        except Exception as exc:  # noqa: BLE001 — 结构化错误而非 500
-            return JSONResponse(
-                status_code=200,
-                content={"status": "error", "error": str(exc)},
-            )
-        finally:
-            export_guard.release()
+    async def export_vectorworks() -> JSONResponse:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "unavailable",
+                "code": "approval_binding_required",
+                "error": "Use the run approval workflow; direct demo exports are disabled",
+            },
+        )
 
     @app.get(
         "/api/v1/demo/rule-tree",
@@ -653,5 +590,22 @@ def build_demo_app() -> FastAPI:
     return create_app(AppSettings(mode="demo"))
 
 
-# Bind uvicorn to 127.0.0.1; middleware also rejects non-local peers/hosts.
-app = create_app(AppSettings(mode=os.environ.get("OPENBIMAGENT_APP_MODE", "local-production")))
+_MODULE_APP: FastAPI | None = None
+_MODULE_APP_LOCK = threading.Lock()
+
+
+def __getattr__(name: str):
+    """按需延迟初始化模块级 app，避免纯 import 触发写盘建 token 与加载 pending 队列。"""
+    global _MODULE_APP
+    if name == "app":
+        with _MODULE_APP_LOCK:
+            if _MODULE_APP is None:
+                _MODULE_APP = create_app(
+                    AppSettings(mode=os.environ.get("OPENBIMAGENT_APP_MODE", "local-production"))
+                )
+            return _MODULE_APP
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+if __name__ in ("<run_path>", "__main__"):
+    app = __getattr__("app")

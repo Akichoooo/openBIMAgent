@@ -20,11 +20,19 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal
 
 from openbimagent.core.governance import build_tool_permission_key
-from openbimagent.core.permissions import Permission
+from openbimagent.core.permissions import LocalPermissionMode, Permission, normalize_permission_mode
+from openbimagent.core.ports import (
+    AGENTS_DIR,
+    SubagentRuntimeError,
+    SubagentRuntimePort,
+    build_subagent_request,
+    resolve_api_lookup_port,
+    resolve_default_provider_registry,
+    resolve_deliver_manifest_port,
+)
 from openbimagent.session.schema import EventType
 
 if TYPE_CHECKING:
-    from openbimagent.orchestrator.runtime import LocalSubagentRuntime
     from openbimagent.session.store import SessionStore
 
 ToolName = Literal["read", "write", "edit", "bash", "mcp_call", "vision_check", "subagent", "deliver"]
@@ -74,7 +82,7 @@ WORKSPACE_INSTRUCTIONS_FILENAME = "WORKSPACE.md"
 _PROJECT_ROOT_MARKERS = (".git", "pyproject.toml")
 MAX_WORKSPACE_INSTRUCTIONS_CHARS = 6_000
 
-_PROTECTED_WRITE_SEGMENTS = frozenset({"agents", "schemas", "config", ".openbimagent"})
+_PROTECTED_WRITE_SEGMENTS = frozenset({"agents", "schemas", "config", ".openbimagent", ".git"})
 """F3 自保护:禁止 agent 改写自身治理配置(角色 ceiling/门禁 schema/模型与信任配置)。"""
 
 _PROTECTED_WRITE_FILES = frozenset({"pyproject.toml", ".gitattributes", ".gitignore", "uv.lock"})
@@ -89,12 +97,21 @@ def _is_self_protection_violation(path: Path, workdir: Path) -> bool:
         rel = Path(path).resolve().relative_to(Path(workdir).resolve())
     except ValueError:
         return False
-    parts = rel.parts
+    parts = tuple(part.lower() for part in rel.parts)
     if parts and parts[0] in _PROTECTED_WRITE_SEGMENTS:
         return True
     if parts and parts[-1] in _PROTECTED_WRITE_FILES:
         return True
     return False
+
+
+def _is_external_path(path: Path, workdir: Path) -> bool:
+    """目标路径解析后是否位于 workdir 子树之外。"""
+    try:
+        Path(path).resolve().relative_to(Path(workdir).resolve())
+        return False
+    except ValueError:
+        return True
 
 TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "read": {
@@ -294,10 +311,8 @@ SteerCallback = Callable[[], tuple[str, ...]]
 
 
 def _default_chat_fn(role: str, messages: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
-    """缺省模型入口:仓库 config/models.toml + 当前 profile(延迟导入,避免硬依赖)。"""
-    from openbimagent.providers.registry import get_default_registry
-
-    return get_default_registry().chat(role, messages, **kwargs)
+    """缺省模型入口:仓库 config/models.toml + 当前 profile(经端口延迟解析,避免硬依赖)。"""
+    return resolve_default_provider_registry().chat(role, messages, **kwargs)
 
 
 def _cli_approval(tool_name: str, args: dict[str, Any]) -> bool:
@@ -324,11 +339,13 @@ class AgentLoop:
         approval_request_callback: ApprovalRequestCallback | None = None,
         steer_callback: SteerCallback | None = None,
         permission_rules: dict[str, Permission] | None = None,
+        permission_mode: LocalPermissionMode | str = LocalPermissionMode.DEFAULT,
+        question_callback: Callable[..., Any] | None = None,
         max_steps: int = 10,
         workdir: Path | None = None,
         system_prompt: str | None = None,
         role: str = "orchestrator",
-        subagent_runtime: LocalSubagentRuntime | None = None,
+        subagent_runtime: SubagentRuntimePort | None = None,
         depth: int = 0,
         mcp_clients: dict[str, Any] | None = None,
         vision_checker: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
@@ -353,6 +370,8 @@ class AgentLoop:
         self.approval_request_callback = approval_request_callback
         self.steer_callback = steer_callback
         self.permission_rules = permission_rules or {}
+        self.permission_mode: LocalPermissionMode = normalize_permission_mode(permission_mode)
+        self.question_callback = question_callback
         self._cancel_event: threading.Event | None = None
         self.max_steps = max_steps
         self.workdir = Path(workdir) if workdir else Path.cwd()
@@ -378,36 +397,51 @@ class AgentLoop:
         # C6 项目指令:WORKSPACE.md(项目根→workdir)注入 system prompt,超预算截断不失败
         base_prompt = system_prompt or DEFAULT_SYSTEM_PROMPT
         instructions = _load_workspace_instructions(self.workdir)
-        self.system_prompt = f"{base_prompt}\n\n[项目约定]\n{instructions}" if instructions else base_prompt
         # D2 sibling roster:挂载 subagent 工具时把可派发角色清单注入 system prompt,
         # 让模型知道能派谁(描述路由);只读列出角色名,不泄露各角色 prompt 正文。
+        role_menu = ""
         if "subagent" in self.tools:
             roles = _available_agent_roles()
             if roles:
-                self.system_prompt += "\n\n[可派发子代理角色] " + "、".join(roles)
-        est_tokens = (len(self.system_prompt) + len(json.dumps(self._tool_schemas(), ensure_ascii=False))) // 4
+                role_menu = "\n\n[可派发子代理角色] " + "、".join(roles)
+        if instructions:
+            self.system_prompt = f"{base_prompt}\n\n[项目约定]\n{instructions}{role_menu}"
+        else:
+            self.system_prompt = f"{base_prompt}{role_menu}"
+        est_tokens = self._estimate_prompt_tokens(self.system_prompt)
         if est_tokens > MAX_SYSTEM_PROMPT_TOKENS and instructions:
-            budget_chars = MAX_SYSTEM_PROMPT_TOKENS * 4 - len(base_prompt) - len(
-                json.dumps(self._tool_schemas(), ensure_ascii=False)
-            ) - 64
-            if budget_chars > 0:
-                self.system_prompt = (
-                    f"{base_prompt}\n\n[项目约定]\n{instructions[:budget_chars]}\n…[项目约定超预算已截断]"
-                )
-                est_tokens = (
-                    len(self.system_prompt) + len(json.dumps(self._tool_schemas(), ensure_ascii=False))
-                ) // 4
+            fixed_prompt = f"{base_prompt}\n\n[项目约定]\n\n…[项目约定超预算已截断]{role_menu}"
+            fixed_bytes = self._estimate_tokens([{"role": "system", "content": fixed_prompt}])
+            max_instr_bytes = MAX_SYSTEM_PROMPT_TOKENS * 4 - fixed_bytes - 16
+            if max_instr_bytes > 0:
+                clipped = instructions.encode("utf-8")[:max_instr_bytes].decode("utf-8", errors="ignore")
+                while clipped and self._estimate_prompt_tokens(
+                    f"{base_prompt}\n\n[项目约定]\n{clipped}\n…[项目约定超预算已截断]{role_menu}"
+                ) > MAX_SYSTEM_PROMPT_TOKENS:
+                    clipped = clipped[:len(clipped) // 2]
+                if clipped:
+                    self.system_prompt = (
+                        f"{base_prompt}\n\n[项目约定]\n{clipped}\n…[项目约定超预算已截断]{role_menu}"
+                    )
+                    est_tokens = self._estimate_prompt_tokens(self.system_prompt)
         if est_tokens > MAX_SYSTEM_PROMPT_TOKENS:
             raise ValueError(f"system prompt + 工具定义约 {est_tokens} token,超过预算 {MAX_SYSTEM_PROMPT_TOKENS}")
         self.messages: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
 
-    def _context_window(self) -> int:
-        from openbimagent.providers.registry import get_default_registry
+    def set_permission_mode(self, mode: LocalPermissionMode | str) -> LocalPermissionMode:
+        """动态切换 AgentLoop 当前权限档位并返回归一化枚举。"""
+        self.permission_mode = normalize_permission_mode(mode)
+        return self.permission_mode
 
+    def _context_window(self) -> int:
         try:
-            return get_default_registry().model_for_role(self.role).context_window or DEFAULT_CONTEXT_WINDOW
+            return resolve_default_provider_registry().model_for_role(self.role).context_window or DEFAULT_CONTEXT_WINDOW
         except (KeyError, ValueError, OSError):
             return DEFAULT_CONTEXT_WINDOW
+
+    def _estimate_prompt_tokens(self, system_content: str) -> int:
+        # 基于 _estimate_tokens() 的统一 UTF-8 序列化字节口径，按 4B/token 换算 system+tools 预算。
+        return self._estimate_tokens([{"role": "system", "content": system_content}]) // 4
 
     def _estimate_tokens(self, messages: list[dict[str, Any]] | None = None) -> int:
         # UTF-8 字节上界避免把中文、JSON 工具参数按英文字符/4 低估；不是供应商 tokenizer。
@@ -425,7 +459,13 @@ class AgentLoop:
         latest_user = next((message for message in reversed(self.messages) if message.get("role") == "user"), None)
         if first_user is not None:
             anchors.append(first_user)
-        latest = [latest_user] if latest_user is not None and latest_user is not first_user else []
+        # 仅当最近一条 user 消息本身位于整条消息历史末尾时才置后为 latest，
+        # 避免在其后已产生 assistant/tool 消息时将 user 挪到工具结果之后破坏因果顺序。
+        latest = (
+            [latest_user]
+            if latest_user is not None and latest_user is not first_user and self.messages[-1] is latest_user
+            else []
+        )
         protected_ids = {id(message) for message in [*anchors, *latest]}
         groups: list[list[dict[str, Any]]] = []
         for message in self.messages:
@@ -696,12 +736,36 @@ class AgentLoop:
         from openbimagent.core.hooks import HookVeto
 
         gov = default_governance_adapter()
-        verdict = gov.evaluate_tool_call(name, args, self.permission_rules, permission_key=perm_key)
+        verdict = gov.evaluate_tool_call(
+            name,
+            args,
+            self.permission_rules,
+            permission_key=perm_key,
+            permission_mode=self.permission_mode,
+        )
         if verdict.decision is GovernanceDecision.DENY:
             ui_view: dict[str, Any] = {"permission": "deny"}
             if verdict.org_locked:
                 ui_view["org_locked"] = True
             return _tool_result("denied", verdict.reason, ui_view)
+
+        ext_verdict = None
+        if name in {"write", "edit"} and args.get("path"):
+            target_path = self._resolve(args["path"])
+            if _is_external_path(target_path, self.workdir):
+                ext_verdict = gov.evaluate_tool_call(
+                    "external_directory",
+                    {"path": str(target_path)},
+                    self.permission_rules,
+                    permission_key="external_directory",
+                    permission_mode=self.permission_mode,
+                )
+                if ext_verdict.decision is GovernanceDecision.DENY:
+                    ui_view = {"permission": "deny", "external_directory": True}
+                    if ext_verdict.org_locked:
+                        ui_view["org_locked"] = True
+                    return _tool_result("denied", ext_verdict.reason, ui_view)
+
         approval_granted = False
         if verdict.decision is GovernanceDecision.PROMPT:
             try:
@@ -720,8 +784,36 @@ class AgentLoop:
             if not approved:
                 return _tool_result("rejected", f"工具 {perm_key} 被用户拒绝。", {"permission": "rejected"})
             approval_granted = True
+
+        if ext_verdict is not None and ext_verdict.decision is GovernanceDecision.PROMPT:
+            try:
+                ext_approved = (
+                    self.approval_request_callback(
+                        "external_directory", "external_directory", args, self._cancel_event
+                    )
+                    if self.approval_request_callback is not None
+                    else self.approval_callback("external_directory", args)
+                )
+            except Exception as exc:
+                return _tool_result(
+                    "rejected",
+                    f"外部目录写权限 external_directory 审批不可用,已按 fail-closed 拒绝: {exc}",
+                    {"permission": "approval_unavailable", "external_directory": True, "error": str(exc)},
+                )
+            if not ext_approved:
+                return _tool_result(
+                    "rejected",
+                    "外部目录写权限 external_directory 被用户拒绝。",
+                    {"permission": "rejected", "external_directory": True},
+                )
+            approval_granted = True
         try:
-            if name == "mcp_call" and args.get("tool") == "execute_plan" and not approval_granted:
+            if (
+                name == "mcp_call"
+                and args.get("tool") == "execute_plan"
+                and not approval_granted
+                and self.permission_mode not in {LocalPermissionMode.AUTO, LocalPermissionMode.TURBO}
+            ):
                 return _tool_result("rejected", "typed execute_plan 未获得显式审批。", {"permission": "approval_required"})
             return gov.run_with_hooks(
                 lambda: self._run_tool(name, args),
@@ -883,13 +975,17 @@ class AgentLoop:
         if tool in {"execute_code", "execute_vs_code"}:
             raise PermissionError("AgentLoop 只允许 typed execute_plan，拒绝自由脚本执行")
         if tool == "execute_plan":
-            plan = args.get("plan")
+            nested = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
+            plan = args.get("plan") if args.get("plan") is not None else nested.get("plan")
             if not isinstance(plan, dict):
                 raise ValueError("typed execute_plan 必须提供 plan 对象")
-            output_path = args.get("output_path")
+            output_path = args.get("output_path") if args.get("output_path") is not None else nested.get("output_path")
             if not output_path:
                 raise ValueError("typed execute_plan 必须提供 output_path")
-            approved = bool(args.get("approved", False))
+            raw_approved = args.get("approved")
+            if raw_approved is None:
+                raw_approved = nested.get("approved", False)
+            approved = bool(raw_approved)
             idempotency_key = str(plan.get("idempotency_key", ""))
             canonical_sha256 = str(plan.get("canonical_sha256", ""))
             if not idempotency_key or not canonical_sha256:
@@ -924,7 +1020,7 @@ class AgentLoop:
                 f"lookup_api 仅支持 vectorworks 宿主(收到 {server});blender 无离线签名索引。",
                 {"server": server},
             )
-        from openbimagent.mcp_clients.vectorworks import lookup_vs_signatures
+        lookup_vs_signatures = resolve_api_lookup_port()
 
         params = args.get("arguments") or {}
         if not isinstance(params, dict):
@@ -970,9 +1066,6 @@ class AgentLoop:
 
     def _tool_subagent(self, args: dict[str, Any]) -> dict[str, Any]:
         """派发或管理受控 child Session；模型不能指定 model/tools/permissions。"""
-        from openbimagent.orchestrator.contracts import ExecutionMode, SubagentRequest
-        from openbimagent.orchestrator.runtime import SubagentRuntimeError
-
         if self.depth > 0:
             raise SubagentRuntimeError("子代理禁嵌套：child AgentLoop 不能继续派发")
         if self.subagent_runtime is None:
@@ -1021,7 +1114,8 @@ class AgentLoop:
         if action != "dispatch":
             raise SubagentRuntimeError(f"未知 subagent action: {action}")
 
-        request = SubagentRequest.create(
+        creator = getattr(self.subagent_runtime, "create_request", None)
+        req_kwargs = dict(
             parent_session_id=self.session.session_id,
             role=str(args["role"]),
             task=str(args["task"]),
@@ -1030,7 +1124,9 @@ class AgentLoop:
             artifact_contract=args.get("artifact_contract", "summary-v1"),
             output_schema=args.get("output_schema"),
         )
-        if request.execution_mode is ExecutionMode.BACKGROUND:
+        request = creator(**req_kwargs) if callable(creator) else build_subagent_request(**req_kwargs)
+        mode_val = getattr(request.execution_mode, "value", request.execution_mode)
+        if str(mode_val) == "background":
             handle = self.subagent_runtime.submit(request, parent_session=self.session)
             data = handle.model_dump(mode="json")
             return _tool_result(
@@ -1044,7 +1140,7 @@ class AgentLoop:
 
     def _tool_deliver(self, args: dict[str, Any]) -> dict[str, Any]:
         """G2 确定性交付：统一 Artifact Manifest、路径/hash/Domain Gate 与幂等门禁。"""
-        from openbimagent.deliver.manifest import commit_delivery_manifest
+        commit_delivery_manifest = resolve_deliver_manifest_port()
 
         result = commit_delivery_manifest(
             workdir=self.workdir,
@@ -1156,8 +1252,6 @@ def _elide_message(message: dict[str, Any], *, keep_chars: int = ELIDE_KEEP_CHAR
 def _available_agent_roles() -> list[str]:
     """D2:列出 agents/ 下可派发的角色名(供 sibling roster 注入 orchestrator 上下文)。"""
     try:
-        from openbimagent.orchestrator.runtime import AGENTS_DIR
-
         if not AGENTS_DIR.is_dir():
             return []
         return sorted(path.stem for path in AGENTS_DIR.glob("*.md") if path.is_file())
@@ -1233,8 +1327,20 @@ def _normalize_response(resp: dict[str, Any]) -> tuple[str, list[dict[str, Any]]
     tool_calls: list[dict[str, Any]] = []
     for i, tc in enumerate(msg.get("tool_calls") or []):
         fn = tc.get("function") or {}
-        arguments = fn.get("arguments") or {}
-        if isinstance(arguments, str):
-            arguments = json.loads(arguments or "{}")
+        raw_arguments = fn.get("arguments")
+        if raw_arguments is None:
+            arguments: dict[str, Any] = {}
+        elif isinstance(raw_arguments, dict):
+            arguments = raw_arguments
+        elif isinstance(raw_arguments, str):
+            try:
+                parsed = json.loads(raw_arguments or "{}")
+            except json.JSONDecodeError:
+                parsed = {"_raw_invalid_arguments": raw_arguments}
+            if not isinstance(parsed, dict):
+                parsed = {"_raw_invalid_arguments": raw_arguments}
+            arguments = parsed
+        else:
+            arguments = {"_raw_invalid_arguments": raw_arguments}
         tool_calls.append({"id": tc.get("id") or f"call_{i}", "name": fn.get("name"), "arguments": arguments})
     return content, tool_calls, bool(resp.get("aborted"))

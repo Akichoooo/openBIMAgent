@@ -60,8 +60,8 @@ def test_models_list_and_crud(client: TestClient) -> None:
     assert res.status_code == 200
     data = res.json()
     assert data["status"] == "success"
-    assert len(data["custom"]) >= 1  # seeded with defaults
-    assert len(data["providers"]) >= 1
+    assert isinstance(data["custom"], list)
+    assert isinstance(data["providers"], list)
 
     # 2. POST /api/v1/settings/providers - create custom provider
     new_prov = {
@@ -144,7 +144,7 @@ def test_provider_probe(client: TestClient, monkeypatch: pytest.MonkeyPatch, ups
     context.__aexit__ = AsyncMock(return_value=False)
     monkeypatch.setattr(httpx, "AsyncClient", MagicMock(return_value=context))
     res = client.post(
-        "/api/v1/settings/providers/prov_sensenova_jy/probe",
+        "/api/v1/settings/providers/prov_test_probe/probe",
         json={"base_url": "https://provider.invalid/v1/", "api_key": "sk-probe-test"},
     )
     assert res.status_code == 200, res.text

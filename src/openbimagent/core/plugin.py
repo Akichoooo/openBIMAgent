@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Callable
@@ -166,7 +167,8 @@ class CapabilityPolicyRule:
 
     @property
     def specificity(self) -> int:
-        return len(self.pattern[:-1]) if self.pattern.endswith("*") else len(self.pattern)
+        prefix_len = len(self.pattern[:-1]) if self.pattern.endswith("*") else len(self.pattern)
+        return prefix_len * 2 + (0 if self.pattern.endswith("*") else 1)
 
 
 class PluginPolicyForbiddenError(PermissionError):
@@ -231,68 +233,86 @@ class PluginRegistry:
     """插件注册中心与微内核调度器 (Microkernel Core)。"""
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self._plugins: dict[str, BIMPlugin] = {}
         self._profiles: dict[str, BIMProfile] = {}
+        self._active_profiles: list[str] = []
+        self._base_capabilities: dict[str, str] = {}  # plugin register 时的原始能力映射
         self._capabilities: dict[str, str] = {}  # capability_name -> plugin_id
         self._profile_patches: dict[str, dict[str, str | None]] = {}  # profile_id -> 激活前原绑定
         self._capability_policies: tuple[CapabilityPolicyRule, ...] = ()  # 已按特异性降序
         self._context = BIMPluginContext(registry=self)
+
+    def _recompute_capabilities_locked(self) -> None:
+        """基于插件原始绑定，按当前激活 Profile 顺序重放 overrides 重建能力路由表。"""
+        rebuilt = dict(self._base_capabilities)
+        for active_id in self._active_profiles:
+            prof = self._profiles.get(active_id)
+            if prof is None:
+                continue
+            for ov in prof.overrides:
+                rebuilt[ov.capability] = ov.plugin_id
+        self._capabilities = rebuilt
 
     def register(self, plugin: BIMPlugin, check_dependencies: bool = False) -> None:
         """原子性注册并挂载插件。
         
         保证：setup 成功后才提交能力映射，setup 失败时完全回滚，避免脏状态残留。
         """
-        if plugin.plugin_id in self._plugins:
-            raise ValueError(f"Plugin ID 已存在: {plugin.plugin_id}")
+        with self._lock:
+            if plugin.plugin_id in self._plugins:
+                raise ValueError(f"Plugin ID 已存在: {plugin.plugin_id}")
 
-        if check_dependencies and plugin.requires_capabilities:
-            missing = [req for req in plugin.requires_capabilities if req not in self._capabilities]
-            if missing:
-                raise ValueError(f"插件 {plugin.plugin_id} 缺少前置依赖能力: {missing}")
+            if check_dependencies and plugin.requires_capabilities:
+                missing = [req for req in plugin.requires_capabilities if req not in self._capabilities]
+                if missing:
+                    raise ValueError(f"插件 {plugin.plugin_id} 缺少前置依赖能力: {missing}")
 
-        # 1. 尝试执行 setup 初始化
-        try:
-            plugin.setup(self._context)
-        except Exception as exc:
-            plugin.state = PluginLifecycleState.ERROR
-            plugin.error_message = str(exc)
-            logger.exception("插件 setup 失败，已执行原子回滚: %s: %s", plugin.plugin_id, exc)
-            raise
+            # 1. 尝试执行 setup 初始化
+            try:
+                plugin.setup(self._context)
+            except Exception as exc:
+                plugin.state = PluginLifecycleState.ERROR
+                plugin.error_message = str(exc)
+                logger.exception("插件 setup 失败，已执行原子回滚: %s: %s", plugin.plugin_id, exc)
+                raise
 
-        # 2. setup 成功后原子提交
-        self._plugins[plugin.plugin_id] = plugin
-        for cap in plugin.provides_capabilities:
-            self._capabilities[cap] = plugin.plugin_id
+            # 2. setup 成功后原子提交
+            self._plugins[plugin.plugin_id] = plugin
+            for cap in plugin.provides_capabilities:
+                self._base_capabilities[cap] = plugin.plugin_id
+            self._recompute_capabilities_locked()
 
-        logger.info("插件原子加载成功: %s (v%s)", plugin.plugin_id, plugin.version)
+            logger.info("插件原子加载成功: %s (v%s)", plugin.plugin_id, plugin.version)
 
     def unregister(self, plugin_id: str) -> None:
         """安全卸载插件并清理能力映射与资源。"""
-        plugin = self._plugins.get(plugin_id)
-        if plugin is None:
-            return
+        with self._lock:
+            plugin = self._plugins.get(plugin_id)
+            if plugin is None:
+                return
 
-        try:
-            plugin.teardown(self._context)
-        except Exception as exc:
-            logger.error("插件 teardown 异常: %s: %s", plugin_id, exc)
+            try:
+                plugin.teardown(self._context)
+            except Exception as exc:
+                logger.error("插件 teardown 异常: %s: %s", plugin_id, exc)
 
-        for cap in plugin.provides_capabilities:
-            if self._capabilities.get(cap) == plugin_id:
-                del self._capabilities[cap]
+            for cap in plugin.provides_capabilities:
+                if self._base_capabilities.get(cap) == plugin_id:
+                    del self._base_capabilities[cap]
+            self._recompute_capabilities_locked()
 
-        del self._plugins[plugin_id]
-        logger.info("插件卸载完成: %s", plugin_id)
+            del self._plugins[plugin_id]
+            logger.info("插件卸载完成: %s", plugin_id)
 
     def set_capability_policies(self, rules: tuple[CapabilityPolicyRule, ...] | list[CapabilityPolicyRule]) -> None:
-        """整体替换能力策略表（失败关闭：任一规则非法即拒绝整表）。
+        """整体替换能力策略表（失败关闭：任一规则非法或存在平局冲突即拒绝整表）。
 
         默认无策略 = 全部 allow（开放内核、治理显式开启）。策略属治理层，
         与 Profile 补丁层（组合层）正交：Profile 改绑定不改权限，策略改权限不改绑定。
         """
         validated: list[CapabilityPolicyRule] = []
-        seen: set[str] = set()
+        seen_rules: dict[str, CapabilityPolicyRule] = {}
         for rule in rules:
             pattern = rule.pattern
             if not pattern or (pattern.endswith("*") and len(pattern) < 2):
@@ -303,14 +323,23 @@ class PluginRegistry:
                 raise ValueError(f"能力策略 decision 非法: {rule.decision!r}")
             if not rule.justification or not rule.justification.strip():
                 raise ValueError(f"能力策略 {pattern!r} 缺少 justification（拒绝信息必须可解释）")
-            if pattern in seen:
+            if pattern in seen_rules:
+                if seen_rules[pattern].decision != rule.decision:
+                    raise ValueError(f"策略规则存在平局冲突: {pattern!r}")
                 raise ValueError(f"能力策略 pattern 重复: {pattern!r}")
-            seen.add(pattern)
+            for prev in validated:
+                if prev.specificity == rule.specificity and prev.decision != rule.decision:
+                    p1 = prev.pattern.rstrip("*")
+                    p2 = pattern.rstrip("*")
+                    if prev.matches(p2) or rule.matches(p1):
+                        raise ValueError(f"策略规则存在平局冲突: {prev.pattern!r} vs {pattern!r}")
+            seen_rules[pattern] = rule
             validated.append(rule)
-        self._capability_policies = tuple(
-            sorted(validated, key=lambda item: (-item.specificity, item.pattern))
-        )
-        logger.info("能力策略表已更新: %d 条", len(self._capability_policies))
+        with self._lock:
+            self._capability_policies = tuple(
+                sorted(validated, key=lambda item: (-item.specificity, item.pattern))
+            )
+        logger.info("能力策略表已更新: %d 条", len(validated))
 
     def capability_policy_for(self, capability: str) -> CapabilityPolicyRule | None:
         """返回命中的能力策略（特异性最强优先）；无策略表时返回 None。"""
@@ -330,24 +359,25 @@ class PluginRegistry:
         from openbimagent.core.governance import GovernanceDecision, default_governance_adapter
 
         gov = default_governance_adapter()
-        verdict = gov.evaluate_capability(
-            capability,
-            registry=self,
-            confirm=confirm,
-            allow_prompt=True,
-        )
-        if verdict.decision is GovernanceDecision.DENY:
-            raise PluginPolicyForbiddenError(verdict.reason, code=verdict.code)
-        if verdict.decision is GovernanceDecision.PROMPT:
-            raise PluginPolicyPromptRequiredError(verdict.reason)
+        with self._lock:
+            verdict = gov.evaluate_capability(
+                capability,
+                registry=self,
+                confirm=confirm,
+                allow_prompt=True,
+            )
+            if verdict.decision is GovernanceDecision.DENY:
+                raise PluginPolicyForbiddenError(verdict.reason, code=verdict.code)
+            if verdict.decision is GovernanceDecision.PROMPT:
+                raise PluginPolicyPromptRequiredError(verdict.reason)
 
-        plugin_id = self._capabilities.get(capability)
-        if plugin_id is None:
-            raise ValueError(f"未找到提供能力 '{capability}' 的可用活跃插件。当前已提供能力: {list(self._capabilities.keys())}")
+            plugin_id = self._capabilities.get(capability)
+            if plugin_id is None:
+                raise ValueError(f"未找到提供能力 '{capability}' 的可用活跃插件。当前已提供能力: {list(self._capabilities.keys())}")
 
-        plugin = self._plugins.get(plugin_id)
-        if plugin is None or plugin.state != PluginLifecycleState.ACTIVE:
-            raise RuntimeError(f"提供能力 '{capability}' 的插件 '{plugin_id}' 不可用 (state={getattr(plugin, 'state', None)})")
+            plugin = self._plugins.get(plugin_id)
+            if plugin is None or plugin.state != PluginLifecycleState.ACTIVE:
+                raise RuntimeError(f"提供能力 '{capability}' 的插件 '{plugin_id}' 不可用 (state={getattr(plugin, 'state', None)})")
 
         # P1-2 hooks：pre_tool 可否决（fail-closed），post_tool 观测（成功/异常都触发）
         return gov.run_with_hooks(
@@ -374,7 +404,8 @@ class PluginRegistry:
 
     def register_profile(self, profile: BIMProfile) -> None:
         """注册一个工程专家 Profile。"""
-        self._profiles[profile.profile_id] = profile
+        with self._lock:
+            self._profiles[profile.profile_id] = profile
 
     def get_profile(self, profile_id: str) -> BIMProfile | None:
         """获取 Profile。"""
@@ -386,62 +417,67 @@ class PluginRegistry:
 
     def activate_profile(self, profile_id: str) -> list[str]:
         """激活一个 Profile：校验插件可用性，并应用补丁层能力重定向。"""
-        profile = self._profiles.get(profile_id)
-        if profile is None:
-            raise ValueError(f"Profile 未找到: {profile_id}")
+        with self._lock:
+            profile = self._profiles.get(profile_id)
+            if profile is None:
+                raise ValueError(f"Profile 未找到: {profile_id}")
 
-        missing_plugins: list[str] = []
-        for pid in profile.plugin_ids:
-            p = self._plugins.get(pid)
-            if p is None or p.state != PluginLifecycleState.ACTIVE:
-                missing_plugins.append(pid)
+            missing_plugins: list[str] = []
+            for pid in profile.plugin_ids:
+                p = self._plugins.get(pid)
+                if p is None or p.state != PluginLifecycleState.ACTIVE:
+                    missing_plugins.append(pid)
 
-        if missing_plugins:
-            raise ValueError(f"Profile '{profile_id}' 包含不可用插件: {missing_plugins}")
+            if missing_plugins:
+                raise ValueError(f"Profile '{profile_id}' 包含不可用插件: {missing_plugins}")
 
-        # 补丁层失败关闭校验：目标插件必须在 Profile 内、活跃且具备能力 Handler
-        for ov in profile.overrides:
-            if ov.plugin_id not in profile.plugin_ids:
-                raise ValueError(
-                    f"Profile '{profile_id}' 补丁目标插件 {ov.plugin_id} 未列入 plugin_ids"
+            # 补丁层失败关闭校验：目标插件必须在 Profile 内、活跃且具备能力 Handler
+            for ov in profile.overrides:
+                if ov.plugin_id not in profile.plugin_ids:
+                    raise ValueError(
+                        f"Profile '{profile_id}' 补丁目标插件 {ov.plugin_id} 未列入 plugin_ids"
+                    )
+                target = self._plugins.get(ov.plugin_id)
+                if target is None or target.state != PluginLifecycleState.ACTIVE:
+                    raise ValueError(f"Profile '{profile_id}' 补丁目标插件不可用: {ov.plugin_id}")
+                if not target.has_handler(ov.capability):
+                    raise ValueError(
+                        f"Profile '{profile_id}' 补丁目标 {ov.plugin_id} 未注册能力 {ov.capability} 的 Handler"
+                    )
+
+            # 更新激活顺序并基于原始绑定重放所有活跃 Profile（支持非 LIFO 停用精确还原）
+            if profile_id in self._active_profiles:
+                self._active_profiles.remove(profile_id)
+            else:
+                saved: dict[str, str | None] = {}
+                for ov in profile.overrides:
+                    if ov.capability not in saved:
+                        saved[ov.capability] = self._capabilities.get(ov.capability)
+                self._profile_patches[profile_id] = saved
+            self._active_profiles.append(profile_id)
+            self._recompute_capabilities_locked()
+            for ov in profile.overrides:
+                logger.info(
+                    "Profile '%s' 补丁生效: %s -> %s (%s)",
+                    profile_id,
+                    ov.capability,
+                    ov.plugin_id,
+                    ov.reason or "无说明",
                 )
-            target = self._plugins.get(ov.plugin_id)
-            if target is None or target.state != PluginLifecycleState.ACTIVE:
-                raise ValueError(f"Profile '{profile_id}' 补丁目标插件不可用: {ov.plugin_id}")
-            if not target.has_handler(ov.capability):
-                raise ValueError(
-                    f"Profile '{profile_id}' 补丁目标 {ov.plugin_id} 未注册能力 {ov.capability} 的 Handler"
-                )
 
-        # 应用补丁：记录激活前原绑定（重复激活时以当前状态为准重建）
-        saved: dict[str, str | None] = {}
-        for ov in profile.overrides:
-            if ov.capability not in saved:
-                saved[ov.capability] = self._capabilities.get(ov.capability)
-        for ov in profile.overrides:
-            self._capabilities[ov.capability] = ov.plugin_id
-            logger.info(
-                "Profile '%s' 补丁生效: %s -> %s (%s)",
-                profile_id,
-                ov.capability,
-                ov.plugin_id,
-                ov.reason or "无说明",
-            )
-        self._profile_patches[profile_id] = saved
-
-        return list(profile.plugin_ids)
+            return list(profile.plugin_ids)
 
     def deactivate_profile(self, profile_id: str) -> None:
-        """停用一个 Profile，并将其补丁层能力绑定还原到激活前状态。"""
-        saved = self._profile_patches.pop(profile_id, None)
-        if saved is None:
-            return
-        for capability, previous_plugin_id in saved.items():
-            if previous_plugin_id is None:
-                self._capabilities.pop(capability, None)
-            else:
-                self._capabilities[capability] = previous_plugin_id
-            logger.info("Profile '%s' 补丁还原: %s -> %s", profile_id, capability, previous_plugin_id)
+        """停用一个 Profile，并基于原始绑定重放剩余活跃 Profile 以精确还原能力绑定。"""
+        with self._lock:
+            was_active = profile_id in self._active_profiles
+            if was_active:
+                self._active_profiles.remove(profile_id)
+            saved = self._profile_patches.pop(profile_id, None)
+            if not was_active and saved is None:
+                return
+            self._recompute_capabilities_locked()
+            logger.info("Profile '%s' 已停用并重算能力映射", profile_id)
 
     def export_inventory(self) -> dict[str, Any]:
         """导出 DSH 兼容的完整插件清单与 UI 插槽配置。"""
@@ -494,386 +530,26 @@ class PluginRegistry:
         }
 
 
-# =========================================================================
-# 内置标准核心插件 (Built-in Standard Plugins with Real Handlers)
-# =========================================================================
+_BOOTSTRAP_EXPORTS: frozenset[str] = frozenset({
+    "AcademicBenchmarkPlugin",
+    "CADHostBlenderPlugin",
+    "CADHostVectorworksPlugin",
+    "MemoryPlugin",
+    "MunicipalDirectPlugin",
+    "MunicipalUtilityPlugin",
+    "NoopPhysicsAblationPlugin",
+    "RuleCompliancePlugin",
+    "SpatialGraphPlugin",
+    "create_default_plugin_registry",
+    "default_plugin_registry",
+})
 
 
-class MunicipalUtilityPlugin(BIMPlugin):
-    """市政管线综合求解器核心插件。"""
+def __getattr__(name: str) -> Any:
+    """PEP 562 惰性兼容转发：保持旧路径可用，同时不形成微内核反向依赖。"""
+    if name in _BOOTSTRAP_EXPORTS:
+        import importlib
 
-    plugin_id = "plugin.core.municipal_utility"
-    name = "市政管网确定性求解器"
-    version = "1.5.0"
-    description = "提供重力流、多节点管网、A* 标高自适应走廊、水力流速与规则自愈求解器"
-    provides_capabilities = (
-        "solver:straight_gravity",
-        "solver:network_gravity",
-        "solver:grid_route",
-        "solver:hydraulic",
-        "solver:self_healing",
-    )
-    declared_slots = (
-        UISlotSpec(
-            slot_key="workbench:tab.compiled_ir",
-            plugin_id="plugin.core.municipal_utility",
-            title="Compiled IR",
-            description="CompiledUtilityIR v1.0 不可变几何与拓扑定义",
-            target_area="workbench",
-            icon="code",
-        ),
-        UISlotSpec(
-            slot_key="chat:card.hydraulic_calc",
-            plugin_id="plugin.core.municipal_utility",
-            title="水力核算卡片",
-            description="Manning 均匀流速与容量裕量核算结果卡片",
-            target_area="chat",
-            icon="activity",
-        ),
-    )
-
-    def setup(self, ctx: BIMPluginContext) -> None:
-        super().setup(ctx)
-        # 延迟动态导入，避免循环依赖，真正将求解函数挂载到能力执行器上
-        from openbimagent.utility import (
-            solve_grid_route,
-            solve_hydraulic_network,
-            solve_network_gravity_utility,
-            solve_self_healing_route,
-            solve_straight_gravity_utility,
-        )
-
-        self.register_handler("solver:straight_gravity", solve_straight_gravity_utility)
-        self.register_handler("solver:network_gravity", solve_network_gravity_utility)
-        self.register_handler("solver:grid_route", solve_grid_route)
-        self.register_handler("solver:hydraulic", solve_hydraulic_network)
-        self.register_handler("solver:self_healing", solve_self_healing_route)
-
-
-class RuleCompliancePlugin(BIMPlugin):
-    """国家标准自动合规审查 (ACC) 插件。"""
-
-    plugin_id = "plugin.core.rule_compliance"
-    name = "GB 50289-2016 规范审查引擎"
-    version = "1.1.0"
-    description = "提供管线综合间距、覆土深度、最小坡度与防淤流速 4 态判定与签名证据包"
-    provides_capabilities = (
-        "rules:gb50289",
-        "evidence:municipal_bundle",
-    )
-    declared_slots = (
-        UISlotSpec(
-            slot_key="workbench:tab.rules_tree",
-            plugin_id="plugin.core.rule_compliance",
-            title="GB 50289 规则树",
-            description="国家标准四态审查判定树与证据溯源",
-            target_area="workbench",
-            icon="check-circle",
-        ),
-        UISlotSpec(
-            slot_key="workbench:tab.artifacts",
-            plugin_id="plugin.core.rule_compliance",
-            title="交付工件清单",
-            description="IFC4X3 / IDS 1.0 / VWX 不可变清单",
-            target_area="workbench",
-            icon="file-text",
-        ),
-    )
-
-    def setup(self, ctx: BIMPluginContext) -> None:
-        super().setup(ctx)
-        from openbimagent.utility import (
-            compile_municipal_rule_evidence_bundle,
-            compile_municipal_rule_set,
-        )
-
-        self.register_handler("rules:gb50289", compile_municipal_rule_set)
-        self.register_handler("evidence:municipal_bundle", compile_municipal_rule_evidence_bundle)
-
-
-class CADHostBlenderPlugin(BIMPlugin):
-    """Blender 5.2 真实三维 CAD 宿主驱动插件。"""
-
-    plugin_id = "plugin.host.blender_mcp"
-    name = "Blender 3D CAD 宿主驱动"
-    version = "5.2.1"
-    description = "基于 Blender MCP 的高保真 3D 几何建模、材质赋予与离线渲染快照"
-    provides_capabilities = (
-        "cad_host:blender",
-        "cad_host:blender.execute",
-        "vision:blender_render",
-    )
-    declared_slots = (
-        UISlotSpec(
-            slot_key="header:status.blender_mcp",
-            plugin_id="plugin.host.blender_mcp",
-            title="Blender MCP",
-            description="Blender 5.2.0 LTS 宿主连接状态指示灯",
-            target_area="header",
-            icon="box",
-        ),
-        UISlotSpec(
-            slot_key="workbench:tab.viewport_3d",
-            plugin_id="plugin.host.blender_mcp",
-            title="3D 视口",
-            description="WebGL Three.js 交互式 3D 管道与视口渲染",
-            target_area="workbench",
-            icon="eye",
-        ),
-    )
-
-    def setup(self, ctx: BIMPluginContext) -> None:
-        super().setup(ctx)
-        from openbimagent.assembly.blender_plan import BlenderBuilder
-
-        self.register_handler("cad_host:blender", lambda ir, **kw: BlenderBuilder().build(ir, **kw))
-
-        def _execute_real(ir, output_path=None, **_ignored):
-            # 真机受控执行：启动 headless Blender 5.2 → execute_plan → 回执（约 10–30s）
-            from openbimagent.assembly.blender_host_executor import execute_blender_export
-
-            return execute_blender_export(ir, output_path=output_path)
-
-        self.register_handler("cad_host:blender.execute", _execute_real)
-
-
-class CADHostVectorworksPlugin(BIMPlugin):
-    """Vectorworks 2024 工程 CAD 宿主驱动插件。"""
-
-    plugin_id = "plugin.host.vectorworks_mcp"
-    name = "Vectorworks 2024 CAD 宿主驱动"
-    version = "2024.0.1"
-    description = "基于 Vectorworks MCP 的工程施工图、2D/3D 混合图元与 VWX 原生工件生成"
-    provides_capabilities = (
-        "cad_host:vectorworks",
-        "cad_host:vectorworks.execute",
-    )
-    declared_slots = (
-        UISlotSpec(
-            slot_key="header:status.vwx_mcp",
-            plugin_id="plugin.host.vectorworks_mcp",
-            title="Vectorworks MCP",
-            description="Vectorworks 2024 工程 CAD 宿主状态指示灯",
-            target_area="header",
-            icon="layers",
-        ),
-    )
-
-    def setup(self, ctx: BIMPluginContext) -> None:
-        super().setup(ctx)
-        from openbimagent.assembly.vectorworks_plan import VectorworksBuilder
-
-        self.register_handler("cad_host:vectorworks", lambda ir, **kw: VectorworksBuilder().build(ir, **kw))
-
-        def _execute_real(ir, output_path=None, **_ignored):
-            # 真机受控执行：MCP server(自动拉起) → 文件 IPC → VW 宿主 runner；
-            # 需 OPENBIMAGENT_VW_JOBS_DIR/RESULTS_DIR/AUTHORIZED_ROOT 显式配置
-            from openbimagent.assembly.vectorworks_host_executor import execute_vectorworks_export
-
-            return execute_vectorworks_export(ir, output_path=output_path)
-
-        self.register_handler("cad_host:vectorworks.execute", _execute_real)
-
-
-class SpatialGraphPlugin(BIMPlugin):
-    """三维空间拓扑图谱引擎插件。"""
-
-    plugin_id = "plugin.engine.spatial_graph"
-    name = "3D Spatial Graph 空间图谱引擎"
-    version = "1.0.0"
-    description = "提供空间邻域检索、三维管线垂直交叉分析与水力 DAG 有向无环性验证"
-    provides_capabilities = (
-        "graph:spatial_3d",
-        "graph:dag_verifier",
-    )
-    declared_slots = (
-        UISlotSpec(
-            slot_key="workbench:tab.spatial_graph",
-            plugin_id="plugin.engine.spatial_graph",
-            title="空间图谱 & 自愈",
-            description="3D 拓扑图谱 DAG 分析与规则自愈闭环时间线",
-            target_area="workbench",
-            icon="share-2",
-        ),
-    )
-
-    def setup(self, ctx: BIMPluginContext) -> None:
-        super().setup(ctx)
-        from openbimagent.utility import SpatialBIMGraph
-
-        self.register_handler("graph:spatial_3d", SpatialBIMGraph.build_from_ir)
-        self.register_handler("graph:dag_verifier", lambda ir: SpatialBIMGraph.build_from_ir(ir).check_hydraulic_dag())
-
-
-class AcademicBenchmarkPlugin(BIMPlugin):
-    """BIMBench-Municipal 学术实验与消融评测插件。"""
-
-    plugin_id = "plugin.benchmark.academic_suite"
-    name = "BIMBench 学术实验套件"
-    version = "2026.1.0"
-    description = "自动化执行 B1–B10 消融实验与论文标准量化对比指标生成"
-    requires_capabilities = (
-        "solver:self_healing",
-        "rules:gb50289",
-    )
-    provides_capabilities = (
-        "benchmark:academic_ablation",
-    )
-    declared_slots = ()
-
-    def setup(self, ctx: BIMPluginContext) -> None:
-        super().setup(ctx)
-        from openbimagent.benchmark.academic_bench import run_academic_benchmark
-
-        self.register_handler("benchmark:academic_ablation", run_academic_benchmark)
-
-
-class MunicipalDirectPlugin(BIMPlugin):
-    """消融实验直连基线插件：关闭冲突驱动自愈的单轮求解。
-
-    不改变默认能力绑定（默认 ``solver:self_healing`` 仍由 MunicipalUtilityPlugin
-    提供）；仅当消融 Profile 通过补丁层重定向时才接管该能力。
-    """
-
-    plugin_id = "plugin.ablation.direct_solver"
-    name = "无自愈直连求解基线"
-    version = "1.0.0"
-    description = "消融对照组：max_iterations=1 单轮直连求解，关闭缓冲区膨胀与重规划自愈循环"
-    provides_capabilities = (
-        "solver:direct_no_healing",
-    )
-
-    def setup(self, ctx: BIMPluginContext) -> None:
-        super().setup(ctx)
-        from openbimagent.utility.self_healing_route import solve_self_healing_route
-
-        def _direct_no_healing(
-            *,
-            network_input,
-            route_input,
-            rule_set=None,
-            synthetic_obstacles=(),
-            max_iterations=1,
-        ):
-            # 消融语义：单轮求解即返回，不触发冲突学习与走廊剪枝
-            return solve_self_healing_route(
-                network_input=network_input,
-                route_input=route_input,
-                rule_set=rule_set,
-                synthetic_obstacles=synthetic_obstacles,
-                max_iterations=1,
-            )
-
-        self.register_handler("solver:direct_no_healing", _direct_no_healing)
-        # 为消融 Profile 的补丁重定向注册同名能力 Handler
-        self.register_handler("solver:self_healing", _direct_no_healing)
-
-
-class MemoryPlugin(BIMPlugin):
-    """长期记忆能力；写入/删除由注册表的 prompt 策略保护。"""
-
-    plugin_id = "plugin.core.memory"
-    name = "轻量记忆层"
-    version = "1.0.0"
-    description = "MEMORY.md/USER.md 持久化记忆；写入和删除需人工确认"
-    provides_capabilities = ("memory:record", "memory:recall", "memory:delete")
-
-    def setup(self, ctx: BIMPluginContext) -> None:
-        super().setup(ctx)
-        from openbimagent.core.memory import default_memory_store
-
-        def _record(file: str = "memory", entry: str = "") -> dict:
-            return default_memory_store().append(file, entry)
-
-        def _recall(max_entries: int = 8) -> dict:
-            store = default_memory_store()
-            return {"memory": store.tail("memory", max_entries), "user": store.tail("user", max_entries)}
-
-        def _delete(file: str = "memory", line: int = 0) -> dict:
-            deleted = default_memory_store().delete_line(file, int(line))
-            return {"deleted": deleted, "file": file, "line": int(line)}
-
-        self.register_handler("memory:record", _record)
-        self.register_handler("memory:recall", _recall)
-        self.register_handler("memory:delete", _delete)
-
-
-def create_default_plugin_registry() -> PluginRegistry:
-    """初始化装载所有核心系统插件与标准 Profiles（开启严格依赖校验）。"""
-    registry = PluginRegistry()
-
-    # 1. 注册核心系统插件 (严格按依赖拓扑顺序注册并开启 check_dependencies)
-    registry.register(MunicipalUtilityPlugin(), check_dependencies=True)
-    registry.register(RuleCompliancePlugin(), check_dependencies=True)
-    registry.register(CADHostBlenderPlugin(), check_dependencies=True)
-    registry.register(CADHostVectorworksPlugin(), check_dependencies=True)
-    registry.register(SpatialGraphPlugin(), check_dependencies=True)
-    registry.register(AcademicBenchmarkPlugin(), check_dependencies=True)
-    registry.register(MunicipalDirectPlugin(), check_dependencies=True)
-    registry.register(MemoryPlugin(), check_dependencies=True)
-
-    # 2. 默认治理策略（Codex execpolicy prompt 语义；治理显式、最小化）
-    registry.set_capability_policies(DEFAULT_CAPABILITY_POLICIES)
-
-    # 2. 注册预设专家 Profile
-    registry.register_profile(
-        BIMProfile(
-            profile_id="profile.municipal.complete",
-            name="市政综合管网全流程专家",
-            description="包含四大确定性求解器、GB 50289 规则库、空间图谱与 Blender/VWX 双宿主驱动",
-            plugin_ids=(
-                "plugin.core.municipal_utility",
-                "plugin.core.rule_compliance",
-                "plugin.host.blender_mcp",
-                "plugin.host.vectorworks_mcp",
-                "plugin.engine.spatial_graph",
-                "plugin.benchmark.academic_suite",
-            ),
-        )
-    )
-
-    registry.register_profile(
-        BIMProfile(
-            profile_id="profile.academic.evaluation",
-            name="学术评测与消融实验方案",
-            description="专注 Benchmark 场景复现、规则自愈验证与论文图表数据输出",
-            plugin_ids=(
-                "plugin.core.municipal_utility",
-                "plugin.core.rule_compliance",
-                "plugin.engine.spatial_graph",
-                "plugin.benchmark.academic_suite",
-            ),
-        )
-    )
-
-    # 3. 消融补丁 Profile：重定向 solver:self_healing 到单轮直连基线（对标 DSH patch layer）
-    registry.register_profile(
-        BIMProfile(
-            profile_id="profile.ablation.no_self_healing",
-            name="消融实验:关闭规则自愈",
-            description="将 solver:self_healing 能力补丁重定向至单轮直连求解器，用于 BIMBench 消融对照；停用后自动还原自愈能力",
-            plugin_ids=(
-                "plugin.core.municipal_utility",
-                "plugin.core.rule_compliance",
-                "plugin.ablation.direct_solver",
-            ),
-            overrides=(
-                CapabilityOverride(
-                    capability="solver:self_healing",
-                    plugin_id="plugin.ablation.direct_solver",
-                    reason="消融: max_iterations=1 单轮直连，关闭冲突驱动自愈循环",
-                ),
-            ),
-        )
-    )
-
-    # 4. 发现并加载外部插件 (OPENBIMAGENT_PLUGINS_DIR，未配置时零行为变化)
-    from openbimagent.core.plugin_loader import load_external_plugins
-
-    load_external_plugins(registry)
-
-    return registry
-
-
-# 全局默认单例
-default_plugin_registry = create_default_plugin_registry()
+        bootstrap = importlib.import_module("openbimagent.bootstrap")
+        return getattr(bootstrap, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

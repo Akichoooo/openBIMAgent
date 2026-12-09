@@ -20,7 +20,7 @@ import warnings
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, Iterator
+from typing import Any, BinaryIO, Callable, Iterator
 
 from openbimagent.schema_gate.gate import gate_or_fix
 from openbimagent.session.schema import (
@@ -43,6 +43,9 @@ INDEX_FILENAME = "index.json"
 
 _INDEX_LOCKS: dict[str, threading.RLock] = {}
 _INDEX_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: dict[Path, threading.RLock] = {}
+_SHARED_HEADS: dict[Path, tuple[tuple[int, int], str | None]] = {}
+_PATH_LOCKS_GUARD = threading.Lock()
 
 
 def _index_lock(path: Path) -> threading.RLock:
@@ -50,6 +53,23 @@ def _index_lock(path: Path) -> threading.RLock:
     key = str(Path(path).resolve())
     with _INDEX_LOCKS_GUARD:
         return _INDEX_LOCKS.setdefault(key, threading.RLock())
+
+
+def _path_lock(path: Path) -> threading.RLock:
+    """同进程内按 session JSONL 解析路径共享锁。"""
+    key = Path(path).resolve()
+    with _PATH_LOCKS_GUARD:
+        return _PATH_LOCKS.setdefault(key, threading.RLock())
+
+
+def _get_shared_head(resolved_path: Path) -> tuple[tuple[int, int], str | None] | None:
+    with _PATH_LOCKS_GUARD:
+        return _SHARED_HEADS.get(resolved_path)
+
+
+def _set_shared_head(resolved_path: Path, stat_key: tuple[int, int], head: str | None) -> None:
+    with _PATH_LOCKS_GUARD:
+        _SHARED_HEADS[resolved_path] = (stat_key, head)
 
 
 @contextmanager
@@ -136,24 +156,74 @@ class SessionStore:
     """
 
     def __init__(self, path: Path, *, title: str | None = None, playbook: str | None = None) -> None:
-        """打开(必要时创建)一个 session 文件,并在 index.json 中登记/更新本会话条目。"""
+        """打开(必要时创建)一个 session 文件,并在 index.json 中按需登记/更新本会话条目。"""
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.touch(exist_ok=True)
-        self._lock = threading.RLock()  # append → _sync_index 会重入,需可重入锁
-        self._head: str | None = None  # 当前分支头指针(最后一条事件 id)
-        self._created_at = _utc_now_iso()
-        self._title = title or "未命名会话"
-        self._playbook = playbook
-        # 重开已有会话时沿用索引里的元数据与头指针
+        self._resolved_path = self.path.resolve()
+        self._lock = _path_lock(self.path)  # 同进程共享路径 RLock，避免多实例写同一文件分叉
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            existed = self.path.is_file()
+            if not existed:
+                self.path.touch(exist_ok=True)
+            self._head: str | None = None  # 当前分支头指针(最后一条事件 id)
+            self._created_at = _utc_now_iso()
+            self._title = title or "未命名会话"
+            self._playbook = playbook
+            # 重开已有会话时沿用索引里的元数据与头指针
+            entry = self._index_entry()
+            if entry is not None:
+                self._title = title or entry.get("title", self._title)
+                self._playbook = playbook or entry.get("playbook")
+                self._created_at = entry.get("created_at", self._created_at)
+            events = self.load()
+            file_head = events[-1].id if events else None
+            stat_key = self._path_stat_key()
+            shared = _get_shared_head(self._resolved_path)
+            if shared is not None and shared[0] == stat_key:
+                self._head = shared[1]
+            elif (
+                entry is not None
+                and "head_event_id" in entry
+                and entry.get("event_count") == len(events)
+                and (entry["head_event_id"] is None or entry["head_event_id"] in self._by_id)
+            ):
+                self._head = entry["head_event_id"]
+                _set_shared_head(self._resolved_path, stat_key, self._head)
+            else:
+                self._head = file_head
+                _set_shared_head(self._resolved_path, stat_key, self._head)
+            needs_sync = (
+                not existed
+                or entry is None
+                or (title is not None and entry.get("title") != self._title)
+                or (playbook is not None and entry.get("playbook") != self._playbook)
+            )
+            if needs_sync:
+                self._sync_index()
+
+    def _path_stat_key(self) -> tuple[int, int]:
+        st = self.path.stat()
+        return (st.st_mtime_ns, st.st_size)
+
+    def _sync_head_if_stale(self) -> None:
+        """在持有路径锁的前提下对齐进程内最新 head（兼容多实例并发 append/rewind）。"""
+        stat_key = self._path_stat_key()
+        shared = _get_shared_head(self._resolved_path)
+        if shared is not None and shared[0] == stat_key:
+            self._head = shared[1]
+            return
+        events = self.load()
         entry = self._index_entry()
-        if entry is not None:
-            self._title = title or entry.get("title", self._title)
-            self._playbook = playbook or entry.get("playbook")
-            self._created_at = entry.get("created_at", self._created_at)
-        for event in self.load():
-            self._head = event.id  # 文件顺序即追加顺序,最后一条即当前头
-        self._sync_index()
+        if (
+            entry is not None
+            and "head_event_id" in entry
+            and entry.get("event_count") == len(events)
+            and (entry["head_event_id"] is None or entry["head_event_id"] in self._by_id)
+        ):
+            self._head = entry["head_event_id"]
+        else:
+            self._head = events[-1].id if events else None
+        _set_shared_head(self._resolved_path, stat_key, self._head)
 
     # ---------- 基本读写 ----------
 
@@ -174,6 +244,7 @@ class SessionStore:
                 f.write(line + "\n")
                 f.flush()
             self._head = event.id
+            _set_shared_head(self._resolved_path, self._path_stat_key(), self._head)
             self._sync_index()
 
     def append_new(
@@ -184,11 +255,13 @@ class SessionStore:
     ) -> SessionEvent:
         """构造(自动 uuid + 单调 timestamp)并追加;parent_id 缺省挂当前头指针。
 
-        头指针读取与 append 在同一把 RLock 内完成:并发写者(run_plan 并发批次、
-        后台子代理回写父会话)不会同时读到同一旧 head 而产生兄弟分叉,
-        事件链在多写者下仍保持单链(RLock 可重入,append 内部再次取锁安全)。
+        头指针读取与 append 在同一把路径 RLock 内完成:并发写者(run_plan 并发批次、
+        后台子代理或同路径多 SessionStore 实例)先同步最新 head，不会同时读到旧 head
+        产生非预期兄弟分叉。
         """
         with self._lock:
+            if parent_id is None:
+                self._sync_head_if_stale()
             event = new_event(type, payload, parent_id=parent_id if parent_id is not None else self._head)
             self.append(event)
         return event
@@ -357,21 +430,24 @@ class SessionStore:
         被"倒带"的旧分支仍可经 /tree 回访(Claude Code /rewind 的树形实现);
         返回移出当前 head 主干的事件数。
         """
-        self.load()
-        if event_id not in self._by_id:
-            raise KeyError(f"事件 {event_id!r} 不在会话 {self.session_id!r} 中")
-        old_head = self._head
-        if old_head == event_id:
-            return 0
-        chain = self.get_event_chain(old_head)
-        removed = 0
-        for event in reversed(chain):
-            if event.id == event_id:
-                break
-            removed += 1
         with self._lock:
+            self.load()
+            self._sync_head_if_stale()
+            if event_id not in self._by_id:
+                raise KeyError(f"事件 {event_id!r} 不在会话 {self.session_id!r} 中")
+            old_head = self._head
+            if old_head == event_id:
+                return 0
+            chain = self.get_event_chain(old_head)
+            removed = 0
+            for event in reversed(chain):
+                if event.id == event_id:
+                    break
+                removed += 1
             self._head = event_id
-        return removed
+            _set_shared_head(self._resolved_path, self._path_stat_key(), self._head)
+            self._sync_index()
+            return removed
 
     def summarize_no_llm(self) -> dict[str, Any]:
         """E4 无 LLM 会话摘要(grok):纯结构化元数据投影,零模型调用、零延迟。
@@ -658,6 +734,50 @@ class SessionStore:
                 children.append({**entry, "child_of": child_of})
         return children
 
+    @classmethod
+    def update_index_entry(
+        cls,
+        sessions_dir: Path,
+        session_id: str,
+        updater: Callable[[dict[str, Any]], None],
+        *,
+        create_if_missing: bool = False,
+    ) -> dict[str, Any] | None:
+        """以进程内+跨进程锁及原子替换方式更新 index.json 中的会话条目。"""
+        index_path = Path(sessions_dir) / INDEX_FILENAME
+        with _locked_index(index_path):
+            index: dict[str, Any] = {"sessions": []}
+            if index_path.is_file():
+                try:
+                    index = json.loads(index_path.read_text(encoding="utf-8"))
+                except (json.JSONDecodeError, OSError):
+                    index = {"sessions": []}
+            sessions = index.setdefault("sessions", [])
+            entry = next((item for item in sessions if item.get("id") == session_id), None)
+            if entry is None:
+                if not create_if_missing:
+                    return None
+                entry = {"id": session_id}
+                sessions.append(entry)
+            updater(entry)
+            _atomic_write_json(index_path, index)
+            return dict(entry)
+
+    @classmethod
+    def remove_index_entry(cls, sessions_dir: Path, session_id: str) -> bool:
+        """以原子锁方式从 index.json 删除指定会话条目。"""
+        index_path = Path(sessions_dir) / INDEX_FILENAME
+        with _locked_index(index_path):
+            if not index_path.is_file():
+                return False
+            index = json.loads(index_path.read_text(encoding="utf-8"))
+            before = len(index.get("sessions", []))
+            index["sessions"] = [item for item in index.get("sessions", []) if item.get("id") != session_id]
+            removed = len(index["sessions"]) != before
+            if removed:
+                _atomic_write_json(index_path, index)
+            return removed
+
     def _index_path(self) -> Path:
         return self.path.parent / INDEX_FILENAME
 
@@ -691,6 +811,7 @@ class SessionStore:
                     "playbook": self._playbook,
                     "last_active": _utc_now_iso(),
                     "event_count": event_count,
+                    "head_event_id": self._head,
                 }
             )
             sessions = [e for e in index.get("sessions", []) if e.get("id") != self.session_id]
@@ -699,4 +820,14 @@ class SessionStore:
             _atomic_write_json(index_path, index)
 
 
-__all__ = ["SessionStore", "SessionEvent", "SnapshotPayload"]
+locked_index = _locked_index
+atomic_write_json = _atomic_write_json
+
+__all__ = [
+    "INDEX_FILENAME",
+    "SessionStore",
+    "SessionEvent",
+    "SnapshotPayload",
+    "atomic_write_json",
+    "locked_index",
+]

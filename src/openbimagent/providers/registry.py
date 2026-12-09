@@ -33,7 +33,7 @@ DEFAULT_PROFILE = "official"
 #: per-role 默认思考档位(统一 5 档)的**内置兜底**;质量咽喉(critic/modeler/planner)高档,杂活(clarify/deliver)低档。
 #: models.toml ``[reasoning_defaults]`` 优先（旧版仅声称“与 toml 镜像”但从不读 toml，
 #: 改 toml 完全不生效——两份手写副本退化成一份死配置）；chat(reasoning_level=...) 可显式覆盖。
-_REASONING_DEFAULTS: dict[str, str] = {
+REASONING_DEFAULTS: dict[str, str] = {
     "critic_render": "high",
     "critic_scad": "high",
     "modeler": "high",
@@ -45,6 +45,7 @@ _REASONING_DEFAULTS: dict[str, str] = {
     "clarify": "low",
     "deliver": "low",
 }
+_REASONING_DEFAULTS = REASONING_DEFAULTS  # 兼容旧下划线导入
 
 
 def _provider_endpoint(provider: ProviderConfig) -> str | None:

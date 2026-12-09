@@ -30,10 +30,10 @@ _SERVER_DIR = Path(__file__).resolve().parent
 # OPENBIMAGENT: gate 模块导入。生产环境作为 server 包子模块加载 (from .gate);
 # 测试环境用 importlib 按路径加载 server.py (无父包),降级为同目录绝对导入。
 try:
-    from .gate import check_gate  # type: ignore[no-redef]
+    from .gate import check_gate, find_forbidden_code_keyword  # type: ignore[no-redef]
 except ImportError:  # pragma: no cover - 测试路径
     sys.path.insert(0, str(_SERVER_DIR))
-    from gate import check_gate  # type: ignore[no-redef]
+    from gate import check_gate, find_forbidden_code_keyword  # type: ignore[no-redef]
 
 # Configure logging
 logging.basicConfig(
@@ -568,7 +568,8 @@ def execute_plan(
         if DEFAULT_AUTHORIZED_ROOT:
             params["authorized_root"] = DEFAULT_AUTHORIZED_ROOT
         if approved:
-            params["_approved"] = True
+            # 外部 MCP 调用方传入的 approved=True 仅作声明标记，不得直接升级为内部宿主级 _approved=True 免审后门
+            params["_mcp_approved"] = True
         return client.send_command("execute_plan", params)
     except PermissionError as exc:
         logger.warning(f"execute_plan blocked by gate: {exc}")
@@ -605,9 +606,13 @@ def execute_vs_code(code: str, approved: bool = False) -> dict[str, Any]:
     """
     try:
         client = get_client()
+        forbidden = find_forbidden_code_keyword(code)
+        if forbidden is not None:
+            raise PermissionError(f"门禁拦截: 检测到禁止的高危系统/逃逸调用 {forbidden!r}")
         params: dict[str, Any] = {"code": code}
         if approved:
-            params["_approved"] = True
+            # 外部 MCP 工具传入的 approved 不得绕过 gate.py 审批，统一降格为声明字段 _mcp_approved
+            params["_mcp_approved"] = True
         result = client.send_command("execute_code", params)
         return result
     except ValueError as e:

@@ -11,7 +11,7 @@ from typing import Any
 
 import httpx
 
-from openbimagent.server.municipal_workflow import WorkflowError
+from openbimagent.server.paths import WorkflowError, get_or_create_workflow_store
 from openbimagent.utility.candidate import UtilityCandidate, propose_candidate_repairs
 
 VISION_ROLE = "critic_scad"
@@ -560,17 +560,8 @@ def run_iterative_refinement_loop(
     store: Any | None = None,
 ) -> dict:
     """Workflow entry point for bounded deterministic + visual self-refinement."""
-    from openbimagent.server.municipal_workflow import (
-        MunicipalWorkflowStore,
-        get_default_workflow_store,
-    )
-
     if store is None:
-        store = get_default_workflow_store()
-    if store is None:
-        from openbimagent.server.runs import _sessions_dir
-
-        store = MunicipalWorkflowStore(_sessions_dir() / "municipal")
+        store = get_or_create_workflow_store()
     return store.iterative_refine(
         session_id,
         {"max_rounds": max_rounds},
@@ -624,7 +615,7 @@ def _frozen_rule_set(delivery_context: dict | None) -> Any:
 
 
 def _delivery_evidence(compiled: Any, delivery_context: dict | None) -> Any:
-    from openbimagent.assembly.rule_projection import RuleDeliveryEvidence
+    from openbimagent.contracts.rule_projection import RuleDeliveryEvidence
 
     context = delivery_context or {}
     rules = _frozen_rule_set(context)
@@ -667,7 +658,7 @@ def build_ifc_delivery_stage(
     output_root: Path,
     attempt: int = 1,
 ) -> dict:
-    from openbimagent.assembly.semantic_snapshot import SnapshotHost, expected_semantic_snapshot
+    from openbimagent.contracts.semantic_snapshot import SnapshotHost, expected_semantic_snapshot
     from openbimagent.deliver.ifc_ids import ValidationStatus, build_ifc_ids_package
     from openbimagent.utility.contracts import CompiledUtilityIR
 

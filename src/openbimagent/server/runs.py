@@ -26,10 +26,14 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from openbimagent.server.paths import (
+    _DEFAULT_SESSIONS_DIR,  # noqa: F401
+    _sessions_dir,
+    get_default_workflow_store,
+)
 from openbimagent.server.sse_endpoint import M2_SSE_MAX_ACTIVE_STREAMS, M2SseStreamBudget, follow_session_jsonl
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-_DEFAULT_SESSIONS_DIR = _REPO_ROOT / "out" / "sessions"
 _PLAYBOOKS = {
     "municipal_utility": _REPO_ROOT / "domain_packs" / "municipal_utility" / "playbook.md",
     "single_asset_hero": _REPO_ROOT / "domain_packs" / "single_asset_hero" / "playbook.md",
@@ -38,7 +42,61 @@ _PLAYBOOKS = {
 _run_lock = threading.Lock()
 _runs: dict[str, dict[str, Any]] = {}
 _run_cancel_events: dict[str, threading.Event] = {}
+_run_threads: dict[str, threading.Thread] = {}
+_resumable_runs: dict[str, dict[str, Any]] = {}
 _session_sse_budget = M2SseStreamBudget()
+_MAX_TERMINATED_RUNS = 200
+_TERMINAL_RUN_STATUSES = frozenset({"done", "completed", "failed", "cancelled", "interrupted", "partial"})
+
+
+def _evict_terminated_runs_locked() -> None:
+    """在持有 _run_lock 时按结束时间淘汰超限的已终结 run，防内存泄漏。"""
+    terminated = [
+        (str(r.get("done_at") or r.get("started_at") or ""), sid)
+        for sid, r in _runs.items()
+        if not r.get("active") and r.get("status") in _TERMINAL_RUN_STATUSES
+    ]
+    if len(terminated) <= _MAX_TERMINATED_RUNS:
+        return
+    terminated.sort(key=lambda item: item[0])
+    for _, sid in terminated[: len(terminated) - _MAX_TERMINATED_RUNS]:
+        _runs.pop(sid, None)
+        _run_cancel_events.pop(sid, None)
+
+
+def _consume_steer_queue(session_id: str, store: Any | None = None, *, phase: str = "") -> tuple[str, ...]:
+    """取出当前 run 中待消费的 steer 指令；传入 store 时落盘收据与用户纠偏消息。"""
+    with _run_lock:
+        run = _runs.get(session_id)
+        if run is None:
+            return ()
+        queue = run.get("steer_queue")
+        if not queue:
+            return ()
+        drained = tuple(str(item).strip() for item in queue if str(item).strip())
+        queue.clear()
+        if drained:
+            run.setdefault("consumed_steers", []).extend(drained)
+    if store is not None and drained:
+        from openbimagent.session.schema import CustomType, EventType
+
+        for instruction in drained:
+            try:
+                store.append_new(
+                    EventType.MESSAGE,
+                    {"role": "user", "content": f"[steer] {instruction}", "steer": True},
+                )
+                store.append_new(
+                    EventType.CUSTOM,
+                    {
+                        "customType": CustomType.STEER_RECEIPT,
+                        "instruction": instruction,
+                        "phase": phase or "runtime",
+                    },
+                )
+            except Exception:  # noqa: BLE001 — 事件落盘失败不影响队列消费状态
+                pass
+    return drained
 
 
 def _update_run(session_id: str, **fields: Any) -> None:
@@ -46,6 +104,8 @@ def _update_run(session_id: str, **fields: Any) -> None:
         entry = _runs.get(session_id)
         if entry is not None:
             entry.update(fields)
+        if fields.get("active") is False:
+            _evict_terminated_runs_locked()
 
 
 def _get_run_snapshot(session_id: str) -> dict[str, Any] | None:
@@ -81,11 +141,6 @@ def _max_concurrent() -> int:
 def _run_timeout_s() -> int:
     """单 run 全局超时兜底(容错):超时自动标记 failed,不留僵尸 active 阻塞并发额度。"""
     return max(60, int(os.environ.get("OPENBIMAGENT_RUN_TIMEOUT_S", "900")))
-
-
-def _sessions_dir() -> Path:
-    override = os.environ.get("OPENBIMAGENT_SESSIONS_DIR")
-    return Path(override) if override else _DEFAULT_SESSIONS_DIR
 
 
 def _run_llm_enabled() -> bool:
@@ -213,9 +268,12 @@ def _execute_run(
     workspace_id: str | None = None,
     mode: str = "agent",
     cancel_event: threading.Event | None = None,
+    permission_mode: str = "default",
+    is_resume: bool = False,
 ) -> None:
     """后台线程：真跑 assembly pipeline（离线走确定性模板 + MockCritic）。"""
     from openbimagent.assembly.pipeline import run_pipeline
+    from openbimagent.core.permissions import LocalPermissionMode, normalize_permission_mode
 
     with _run_lock:
         effective_cancel = cancel_event or _run_cancel_events.get(session_id)
@@ -228,19 +286,24 @@ def _execute_run(
         # 预建会话并写入标题（index.json 侧边栏数据源），pipeline 复用同一 session 文件
         from openbimagent.session.store import SessionStore
 
-        store = SessionStore(sessions_dir / f"{session_id}.jsonl", title=brief[:60] or session_id, playbook=playbook.parent.name)
+        store = SessionStore(
+            sessions_dir / f"{session_id}.jsonl",
+            title=None if is_resume else (brief[:60] or session_id),
+            playbook=playbook.parent.name,
+        )
         # 工作区归属盖章：_sync_index 只更新已知键，workspace 字段在后续同步中保留
         from openbimagent.server.workspaces import current_workspace_id, stamp_session_workspace
 
         stamp_session_workspace(session_id, workspace_id if workspace_id is not None else current_workspace_id())
         # 缺陷一修复：检索范例作为会话首条用户消息注入（In-Context Retrieval 注入会话上下文；
         # 读取会话历史的角色（clarify 续跑/后续 researcher）可消费；确定性模板路径不消费——如实记录）
-        if enriched_context:
+        if enriched_context and not is_resume:
             from openbimagent.session.schema import EventType
 
             store.append_new(EventType.MESSAGE, {"role": "user", "content": enriched_context})
         # Web 审批门：触门即挂起，待前端 /api/v1/approvals 人工决策（撤掉 yes=True 自动放行；自主模式直接放行）
         from openbimagent.server.approvals import make_web_approval_fn
+        from openbimagent.server.questions import ask_interactive_question
 
         # 市政主线补 utility_solver_input（pack 内默认输入；否则 domain_gate 因证据缺失 UNKNOWN 阻断）
         solver_input: Path | None = None
@@ -262,6 +325,57 @@ def _execute_run(
         except Exception:  # noqa: BLE001 — 事件落盘失败不影响运行
             pass
 
+        raw_approval_fn = make_web_approval_fn(
+            session_id,
+            sessions_dir,
+            auto_approve=(mode == "yolo"),
+            cancel_event=effective_cancel,
+        )
+        auto_approve_gate = make_web_approval_fn(
+            session_id,
+            sessions_dir,
+            auto_approve=True,
+            cancel_event=effective_cancel,
+        )
+
+        def _steered_approval_fn(op: str, params: dict[str, Any]) -> bool:
+            try:
+                cur_snap = _get_run_snapshot(session_id) or {}
+                cur_pm = normalize_permission_mode(cur_snap.get("permission_mode") or permission_mode)
+                if mode == "yolo" or cur_pm is LocalPermissionMode.TURBO:
+                    return auto_approve_gate(op, params)
+                if cur_pm is LocalPermissionMode.AUTO and op in {
+                    "read",
+                    "write",
+                    "edit",
+                    "vision_check",
+                    "deliver",
+                    "execute_plan",
+                    "execute_blender_plan",
+                    "execute_vectorworks_plan",
+                }:
+                    return auto_approve_gate(op, params)
+                if cur_pm is LocalPermissionMode.DEFAULT and op == "read":
+                    return auto_approve_gate(op, params)
+                return raw_approval_fn(op, params)
+            finally:
+                _consume_steer_queue(session_id, store, phase="approval_gate")
+
+        def _run_question_callback(q_payload: dict[str, Any]) -> Any:
+            return ask_interactive_question(
+                session_id,
+                q_payload,
+                sessions_dir=sessions_dir,
+                cancel_event=effective_cancel,
+            )
+
+        from openbimagent.utility.constraint_overlay import (
+            constraints_file_path,
+            load_project_constraints,
+        )
+
+        active_overlay = load_project_constraints() if constraints_file_path().is_file() else None
+
         pipeline_result = _call_run_pipeline(
             run_pipeline,
             playbook_path=playbook,
@@ -271,25 +385,42 @@ def _execute_run(
             registry=registry,
             brief=brief,
             input_func=lambda _prompt="": "",
-            approval_fn=make_web_approval_fn(
-                session_id,
-                sessions_dir,
-                auto_approve=(mode == "yolo"),
-                cancel_event=effective_cancel,
-            ),
+            approval_fn=_steered_approval_fn,
             utility_solver_input=solver_input,
             cancel_event=effective_cancel,
+            steer_callback=lambda: _consume_steer_queue(session_id),
+            constraint_overlay=active_overlay,
+            question_callback=_run_question_callback,
         )
+        _consume_steer_queue(session_id, store, phase="post_pipeline")
         now_iso = datetime.now(timezone.utc).isoformat()
         if pipeline_result is None:
             if effective_cancel.is_set():
+                snap = _get_run_snapshot(session_id) or {}
+                is_interrupt = bool(snap.get("interrupt_requested"))
+                terminal_status = "interrupted" if is_interrupt else "cancelled"
+                if is_interrupt:
+                    try:
+                        from openbimagent.session.schema import CustomType, EventType
+
+                        store.append_new(
+                            EventType.CUSTOM,
+                            {
+                                "customType": CustomType.RUN_INTERRUPTED,
+                                "head_event_id": store.head,
+                                "reason": "user_interrupt",
+                            },
+                        )
+                    except Exception:
+                        pass
                 _update_run(
                     session_id,
                     active=False,
-                    status="cancelled",
+                    status=terminal_status,
                     done_at=now_iso,
-                    error="cancelled",
+                    error=terminal_status,
                     pipeline_ok=False,
+                    interrupted_head_event_id=store.head,
                 )
             else:
                 ifc_info = _deliver_offline_ifc(out_dir, store)
@@ -304,13 +435,31 @@ def _execute_run(
             plan_run = getattr(pipeline_result, "plan_run", None)
             pipe_err = getattr(pipeline_result, "error", None)
             if interrupted:
+                snap = _get_run_snapshot(session_id) or {}
+                is_interrupt = bool(snap.get("interrupt_requested"))
+                terminal_status = "interrupted" if is_interrupt else "cancelled"
+                if is_interrupt:
+                    try:
+                        from openbimagent.session.schema import CustomType, EventType
+
+                        store.append_new(
+                            EventType.CUSTOM,
+                            {
+                                "customType": CustomType.RUN_INTERRUPTED,
+                                "head_event_id": store.head,
+                                "reason": "user_interrupt",
+                            },
+                        )
+                    except Exception:
+                        pass
                 _update_run(
                     session_id,
                     active=False,
-                    status="cancelled",
+                    status=terminal_status,
                     done_at=now_iso,
-                    error=str(pipe_err or "cancelled"),
+                    error=str(pipe_err or terminal_status),
                     pipeline_ok=False,
+                    interrupted_head_event_id=store.head,
                 )
             elif (
                 pipe_err
@@ -361,7 +510,7 @@ def _execute_run(
     finally:
         run_snapshot = _get_run_snapshot(session_id) or {}
         try:
-            should_archive = run_snapshot.get("status") not in {"cancelled", "failed"} and not run_snapshot.get("error")
+            should_archive = run_snapshot.get("status") not in {"cancelled", "interrupted", "failed"} and not run_snapshot.get("error")
             entry = _archive_run_artifacts(playbook, session_id, brief, out_dir) if should_archive else None
             try:
                 used_ids = [str(item) for item in (run_snapshot.get("exemplar_session_ids") or []) if item]
@@ -378,7 +527,7 @@ def _execute_run(
             # P0-1 自蒸馏钩子：仅成功交付（有归档工件且无错误）才蒸馏 SKILL.md 候选；
             # 候选落 skills/_candidates/，永不自动生效，须人工批准转正（fail-closed 人工门）
             latest_snapshot = _get_run_snapshot(session_id) or {}
-            if entry and not latest_snapshot.get("error") and latest_snapshot.get("status") not in {"cancelled", "failed"}:
+            if entry and not latest_snapshot.get("error") and latest_snapshot.get("status") not in {"cancelled", "interrupted", "failed"}:
                 from openbimagent.skills.registry import builtin_skills_root, distill_candidate
 
                 candidate = distill_candidate(
@@ -409,6 +558,7 @@ def _execute_run(
             pass
         with _run_lock:
             _run_cancel_events.pop(session_id, None)
+            _run_threads.pop(session_id, None)
 
 
 #: 离线 IFC 交付产物（build_ifc_ids_package 固定文件名；进归档与工件白名单，前端可下载）
@@ -497,11 +647,11 @@ def _load_municipal_state(session_id: str) -> dict[str, Any] | None:
         return None
     candidates = [_sessions_dir() / "municipal" / session_id / "state.json"]
     try:
-        from openbimagent.server.municipal_workflow import get_default_workflow_store
-
-        store_path = get_default_workflow_store()._path(session_id)
-        if store_path not in candidates:
-            candidates.append(store_path)
+        wf_store = get_default_workflow_store()
+        if wf_store is not None:
+            store_path = wf_store._path(session_id)
+            if store_path not in candidates:
+                candidates.append(store_path)
     except Exception:  # noqa: BLE001 — workflow store 不可用时仅检查默认路径
         pass
     for path in candidates:
@@ -1019,8 +1169,15 @@ def add_runs(app: FastAPI) -> None:
                 "status": "error", "code": "approval_required",
                 "error": "HTTP runs require agent mode with server-side approval gates",
             })
+        from openbimagent.core.permissions import get_process_permission_mode, normalize_permission_mode
+
+        raw_perm = request.get("permission_mode")
+        try:
+            perm_mode = normalize_permission_mode(raw_perm) if raw_perm else get_process_permission_mode()
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"status": "error", "error": f"非法 permission_mode: {exc}"})
+        idem = str(request.get("idempotency_key") or "").strip()
         with _run_lock:
-            idem = str(request.get("idempotency_key") or "").strip()
             if idem:
                 for sid, r in _runs.items():
                     if r.get("idempotency_key") == idem:
@@ -1033,50 +1190,66 @@ def add_runs(app: FastAPI) -> None:
                     status_code=409,
                     content={"status": "error", "error": f"并发上限 {_max_concurrent()} 已满", "active": active_ids},
                 )
-            from openbimagent.session.schema import uuid7
 
-            session_id = str(uuid7())
-            # 缺陷一修复：检索本包归档 Top-3 相似交付，作为 in-context 范例注入本轮 brief
-            exemplars = _retrieve_exemplars(brief, playbook.parent)
-            enriched_context = brief
-            if exemplars:
-                lines = "\n".join(
-                    f"{i + 1}. {e.get('brief', '')}（交付于 {str(e.get('archived_at', ''))[:10]}，工件："
-                    f"{'、'.join(f['name'] for f in e.get('files', []))}）"
-                    for i, e in enumerate(exemplars)
-                )
+        # 缺陷一修复：检索与磁盘扫描移出全局 _run_lock，避免长时间持有锁阻塞其他会话读写
+        exemplars = _retrieve_exemplars(brief, playbook.parent)
+        enriched_context = brief
+        if exemplars:
+            lines = "\n".join(
+                f"{i + 1}. {e.get('brief', '')}（交付于 {str(e.get('archived_at', ''))[:10]}，工件："
+                f"{'、'.join(f['name'] for f in e.get('files', []))}）"
+                for i, e in enumerate(exemplars)
+            )
+            enriched_context = (
+                f"{brief}\n\n[相似历史交付参考（系统自素材归档检索注入，仅供对齐口径，不得照抄坐标）]\n{lines}"
+            )
+            experience_lines: list[str] = []
+            for i, exemplar in enumerate(exemplars):
+                record = exemplar.get("experience_record")
+                if not isinstance(record, dict):
+                    continue
+                modes = "、".join(str(m) for m in record.get("failure_modes") or []) or "无"
+                strategies = "；".join(
+                    f"{item.get('entity_type')}.{item.get('field')} {item.get('direction')}"
+                    + (f" Δ={item.get('delta')}" if item.get("delta") is not None else "")
+                    for item in (record.get("repair_strategy") or []) if isinstance(item, dict)
+                ) or "无"
+                experience_lines.append(f"- 范例{i + 1} 缺陷类：{modes}；修正策略：{strategies}")
+            if experience_lines:
                 enriched_context = (
-                    f"{brief}\n\n[相似历史交付参考（系统自素材归档检索注入，仅供对齐口径，不得照抄坐标）]\n{lines}"
+                    f"{enriched_context}\n\n[历史缺陷与修正策略（系统自归档经验检索注入，仅供规避同类缺陷；"
+                    "严禁照抄坐标或直接复制数值）]\n" + "\n".join(experience_lines)
                 )
-                experience_lines: list[str] = []
-                for i, exemplar in enumerate(exemplars):
-                    record = exemplar.get("experience_record")
-                    if not isinstance(record, dict):
-                        continue
-                    modes = "、".join(str(m) for m in record.get("failure_modes") or []) or "无"
-                    strategies = "；".join(
-                        f"{item.get('entity_type')}.{item.get('field')} {item.get('direction')}"
-                        + (f" Δ={item.get('delta')}" if item.get("delta") is not None else "")
-                        for item in (record.get("repair_strategy") or []) if isinstance(item, dict)
-                    ) or "无"
-                    experience_lines.append(f"- 范例{i + 1} 缺陷类：{modes}；修正策略：{strategies}")
-                if experience_lines:
-                    enriched_context = (
-                        f"{enriched_context}\n\n[历史缺陷与修正策略（系统自归档经验检索注入，仅供规避同类缺陷；"
-                        "严禁照抄坐标或直接复制数值）]\n" + "\n".join(experience_lines)
-                    )
-            # P0-1 渐进披露：技能目录（仅 name/description，不含正文）注入上下文，供规划阶段按需调用
-            from openbimagent.skills.registry import default_skill_registry
+        # P0-1 渐进披露：技能目录（仅 name/description，不含正文）注入上下文，供规划阶段按需调用
+        from openbimagent.skills.registry import default_skill_registry
 
-            skill_fragment = default_skill_registry().catalog_fragment()
-            if skill_fragment:
-                enriched_context = f"{enriched_context}\n\n{skill_fragment}"
-            # P0-4 记忆层：末 N 条长期记忆/用户画像注入（人工审批写入的偏好，非工程证据）
-            from openbimagent.core.memory import default_memory_store
+        skill_fragment = default_skill_registry().catalog_fragment()
+        if skill_fragment:
+            enriched_context = f"{enriched_context}\n\n{skill_fragment}"
+        # P0-4 记忆层：末 N 条长期记忆/用户画像注入（人工审批写入的偏好，非工程证据）
+        from openbimagent.core.memory import default_memory_store
 
-            memory_fragment = default_memory_store().prompt_fragment()
-            if memory_fragment:
-                enriched_context = f"{enriched_context}\n\n{memory_fragment}"
+        memory_fragment = default_memory_store().prompt_fragment()
+        if memory_fragment:
+            enriched_context = f"{enriched_context}\n\n{memory_fragment}"
+
+        from openbimagent.session.schema import uuid7
+
+        with _run_lock:
+            if idem:
+                for sid, r in _runs.items():
+                    if r.get("idempotency_key") == idem:
+                        return JSONResponse(
+                            content={"status": "success", "session_id": sid, "idempotent_replay": True}
+                        )
+            active_ids = [sid for sid, r in _runs.items() if r["active"]]
+            if len(active_ids) >= _max_concurrent():
+                return JSONResponse(
+                    status_code=409,
+                    content={"status": "error", "error": f"并发上限 {_max_concurrent()} 已满", "active": active_ids},
+                )
+            _evict_terminated_runs_locked()
+            session_id = str(uuid7())
             cancel_event = threading.Event()
             _run_cancel_events[session_id] = cancel_event
             _runs[session_id] = {
@@ -1086,27 +1259,54 @@ def add_runs(app: FastAPI) -> None:
                 "session_id": session_id,
                 "brief": brief,
                 "playbook": playbook_key,
+                "mode": effective_mode,
+                "workspace_id": effective_ws,
+                "permission_mode": perm_mode.value,
+                "interrupt_requested": False,
+                "resume_count": 0,
                 "exemplars": [e.get("brief", "") for e in exemplars],
                 "exemplar_session_ids": [e.get("session_id") for e in exemplars if e.get("session_id")],
                 "started_at": datetime.now(timezone.utc).isoformat(),
                 "done_at": None,
                 "error": None,
             }
+            _resumable_runs[session_id] = {
+                "brief": brief,
+                "playbook": playbook_key,
+                "workspace_id": effective_ws,
+                "mode": effective_mode,
+                "permission_mode": perm_mode.value,
+            }
             thread = threading.Thread(
                 target=_execute_run,
                 args=(brief, playbook, session_id, enriched_context, effective_ws, effective_mode),
-                kwargs={"cancel_event": cancel_event},
+                kwargs={"cancel_event": cancel_event, "permission_mode": perm_mode.value},
                 daemon=True,
             )
+            _run_threads[session_id] = thread
             thread.start()
         from openbimagent.audit import log_audit
 
         log_audit(
             "run_start",
-            {"session": session_id, "playbook": playbook_key, "mode": effective_mode, "workspace": effective_ws},
+            {
+                "session": session_id,
+                "playbook": playbook_key,
+                "mode": effective_mode,
+                "permission_mode": perm_mode.value,
+                "workspace": effective_ws,
+            },
         )
         return JSONResponse(
-            content={"status": "success", "session_id": session_id, "playbook": playbook_key, "mode": effective_mode, "workspace": effective_ws, "exemplars_used": len(exemplars)}
+            content={
+                "status": "success",
+                "session_id": session_id,
+                "playbook": playbook_key,
+                "mode": effective_mode,
+                "permission_mode": perm_mode.value,
+                "workspace": effective_ws,
+                "exemplars_used": len(exemplars),
+            }
         )
 
     @app.get("/api/v1/runs/active", summary="运行状态（轮询用；runs 全量 + run 兼容字段）", tags=["Workbench"])
@@ -1153,15 +1353,213 @@ def add_runs(app: FastAPI) -> None:
             if cancel_event is not None:
                 cancel_event.set()
         from openbimagent.server.approvals import reject_pending_for_session
+        from openbimagent.server.questions import cancel_questions_for_session
 
         woken = reject_pending_for_session(safe)
+        woken_questions = cancel_questions_for_session(safe)
         return JSONResponse(
             content={
                 "status": "success",
                 "session_id": safe,
                 "woken_approvals": woken,
+                "woken_questions": woken_questions,
                 "cancel_signaled": cancel_event is not None,
                 "note": "已触发 cancel_event 并拒绝该运行全部待决票据；线程将在当前检查点或审批门安全退出",
+            }
+        )
+
+    @app.put("/api/v1/runs/{session_id}/permission_mode", summary="运行时动态切换单次任务权限档位", tags=["Workbench"])
+    async def set_run_permission_mode(session_id: str, request: dict[str, Any] | None = None) -> JSONResponse:
+        from openbimagent.core.permissions import normalize_permission_mode
+
+        safe = "".join(c for c in session_id if c.isalnum() or c in "-_")
+        body = request or {}
+        raw_mode = body.get("permission_mode") or body.get("mode")
+        try:
+            normalized = normalize_permission_mode(raw_mode)
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"status": "error", "error": f"非法权限档位: {exc}"})
+        with _run_lock:
+            run = _runs.get(safe)
+            if run is None:
+                return JSONResponse(status_code=404, content={"status": "error", "error": f"运行不存在: {safe}"})
+            run["permission_mode"] = normalized.value
+            if safe in _resumable_runs:
+                _resumable_runs[safe]["permission_mode"] = normalized.value
+        from openbimagent.audit import log_audit
+
+        log_audit("run_permission_mode", {"session": safe, "permission_mode": normalized.value})
+        return JSONResponse(
+            content={"status": "success", "session_id": safe, "permission_mode": normalized.value}
+        )
+
+    @app.post("/api/v1/runs/{session_id}/interrupt", summary="优雅打断运行并保留可续跑检查点", tags=["Workbench"])
+    async def interrupt_run(session_id: str) -> JSONResponse:
+        safe = "".join(c for c in session_id if c.isalnum() or c in "-_")
+        with _run_lock:
+            run = _runs.get(safe)
+            if run is None:
+                return JSONResponse(status_code=404, content={"status": "error", "error": f"运行不存在: {safe}"})
+            if not run.get("active"):
+                return JSONResponse(status_code=409, content={"status": "error", "error": "运行已结束，无需打断"})
+            run["interrupt_requested"] = True
+            run["stop_requested"] = True
+            cancel_event = _run_cancel_events.get(safe)
+            if cancel_event is not None:
+                cancel_event.set()
+        from openbimagent.server.approvals import reject_pending_for_session
+        from openbimagent.server.questions import cancel_questions_for_session
+
+        woken_approvals = reject_pending_for_session(safe)
+        woken_questions = cancel_questions_for_session(safe)
+        return JSONResponse(
+            content={
+                "status": "success",
+                "session_id": safe,
+                "interrupted": True,
+                "resumable": True,
+                "woken_approvals": woken_approvals,
+                "woken_questions": woken_questions,
+                "cancel_signaled": cancel_event is not None,
+            }
+        )
+
+    @app.post("/api/v1/runs/{session_id}/resume", summary="基于同会话历史与中断检查点续跑（可附带新指示）", tags=["Workbench"])
+    async def resume_run(session_id: str, request: dict[str, Any] | None = None) -> JSONResponse:
+        from openbimagent.core.permissions import get_process_permission_mode, normalize_permission_mode
+        from openbimagent.server.workspaces import current_workspace_id
+        from openbimagent.session.schema import CustomType, EventType
+        from openbimagent.session.store import SessionStore
+
+        safe = "".join(c for c in session_id if c.isalnum() or c in "-_")
+        body = request or {}
+        raw_perm = body.get("permission_mode")
+        try:
+            explicit_perm = normalize_permission_mode(raw_perm) if raw_perm else None
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"status": "error", "error": f"非法 permission_mode: {exc}"})
+
+        with _run_lock:
+            run = _runs.get(safe)
+            thread_ref = _run_threads.get(safe)
+            is_cancelling = bool(run and (run.get("interrupt_requested") or run.get("stop_requested")))
+        if run and run.get("active") and is_cancelling and thread_ref is not None and thread_ref.is_alive():
+            thread_ref.join(timeout=3.0)
+
+        sessions_dir = _sessions_dir()
+        session_path = sessions_dir / f"{safe}.jsonl"
+        with _run_lock:
+            run = _runs.get(safe)
+            saved_meta = dict(_resumable_runs.get(safe) or {})
+            if run is None and not saved_meta and not session_path.is_file():
+                return JSONResponse(status_code=404, content={"status": "error", "error": f"可续跑会话不存在: {safe}"})
+            if run and run.get("active"):
+                return JSONResponse(
+                    status_code=409,
+                    content={"status": "error", "error": "运行仍在进行中，请先调用 /interrupt 打断后再继续"},
+                )
+            active_ids = [sid for sid, r in _runs.items() if r["active"]]
+            if len(active_ids) >= _max_concurrent():
+                return JSONResponse(
+                    status_code=409,
+                    content={"status": "error", "error": f"并发上限 {_max_concurrent()} 已满", "active": active_ids},
+                )
+
+            base_brief = str((run or {}).get("brief") or saved_meta.get("brief") or "").strip()
+            playbook_key = str((run or {}).get("playbook") or saved_meta.get("playbook") or "municipal_utility")
+            playbook = _PLAYBOOKS.get(playbook_key, _PLAYBOOKS["municipal_utility"])
+            effective_ws = (run or {}).get("workspace_id") or saved_meta.get("workspace_id") or current_workspace_id()
+            effective_mode = str((run or {}).get("mode") or saved_meta.get("mode") or "agent")
+            perm_mode = explicit_perm or normalize_permission_mode(
+                (run or {}).get("permission_mode")
+                or saved_meta.get("permission_mode")
+                or get_process_permission_mode().value
+            )
+
+            prompt = str(body.get("prompt") or body.get("instruction") or body.get("brief") or "").strip()
+            if prompt and base_brief:
+                resumed_brief = f"{base_brief}\n[继续指令] {prompt}"
+            else:
+                resumed_brief = prompt or base_brief or "继续执行工程建模与核验"
+
+            sessions_dir.mkdir(parents=True, exist_ok=True)
+            store = SessionStore(session_path, playbook=playbook.parent.name)
+            parent_head = store.head
+            if prompt:
+                store.append_new(
+                    EventType.MESSAGE,
+                    {"role": "user", "content": prompt, "resumed": True},
+                )
+            store.append_new(
+                EventType.CUSTOM,
+                {
+                    "customType": CustomType.RUN_RESUMED,
+                    "parent_head_event_id": parent_head,
+                    "prompt": prompt,
+                    "permission_mode": perm_mode.value,
+                },
+            )
+            new_head = store.head
+
+            cancel_event = threading.Event()
+            _run_cancel_events[safe] = cancel_event
+            prev_resume_count = int((run or {}).get("resume_count") or 0)
+            _runs[safe] = {
+                "active": True,
+                "status": "active",
+                "idempotency_key": "",
+                "session_id": safe,
+                "brief": resumed_brief,
+                "playbook": playbook_key,
+                "mode": effective_mode,
+                "workspace_id": effective_ws,
+                "permission_mode": perm_mode.value,
+                "interrupt_requested": False,
+                "stop_requested": False,
+                "resumed_from_head_event_id": parent_head,
+                "resume_count": prev_resume_count + 1,
+                "exemplars": list((run or {}).get("exemplars") or []),
+                "exemplar_session_ids": list((run or {}).get("exemplar_session_ids") or []),
+                "started_at": datetime.now(timezone.utc).isoformat(),
+                "done_at": None,
+                "error": None,
+            }
+            _resumable_runs[safe] = {
+                "brief": resumed_brief,
+                "playbook": playbook_key,
+                "workspace_id": effective_ws,
+                "mode": effective_mode,
+                "permission_mode": perm_mode.value,
+            }
+            thread = threading.Thread(
+                target=_execute_run,
+                args=(resumed_brief, playbook, safe, None, effective_ws, effective_mode),
+                kwargs={"cancel_event": cancel_event, "permission_mode": perm_mode.value, "is_resume": True},
+                daemon=True,
+            )
+            _run_threads[safe] = thread
+            thread.start()
+
+        from openbimagent.audit import log_audit
+
+        log_audit(
+            "run_resume",
+            {
+                "session": safe,
+                "parent_head_event_id": parent_head,
+                "prompt": prompt,
+                "permission_mode": perm_mode.value,
+            },
+        )
+        return JSONResponse(
+            content={
+                "status": "success",
+                "session_id": safe,
+                "resumed": True,
+                "parent_head_event_id": parent_head,
+                "head_event_id": new_head,
+                "permission_mode": perm_mode.value,
+                "resume_count": prev_resume_count + 1,
             }
         )
 
@@ -1205,22 +1603,17 @@ def add_runs(app: FastAPI) -> None:
             )
         return JSONResponse(status_code=400, content={"status": "error", "error": "fmt 仅支持 jsonl / md"})
 
-    @app.get("/api/v1/sessions/{session_id}/events", summary="读取会话事件（Session JSONL，倒序截尾）", tags=["Workbench"])
+    @app.get("/api/v1/sessions/{session_id}/events", summary="读取会话事件（当前有效分支倒序截尾）", tags=["Workbench"])
     async def session_events(session_id: str, tail: int = 200) -> JSONResponse:
         safe = "".join(c for c in session_id if c.isalnum() or c in "-_")
         path = _sessions_dir() / f"{safe}.jsonl"
         if not path.is_file():
             return JSONResponse(status_code=404, content={"status": "error", "error": f"会话不存在: {safe}"})
-        events: list[dict[str, Any]] = []
         try:
-            for line in path.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    events.append(json.loads(line))
-                except json.JSONDecodeError:
-                    continue  # 损坏行容错：跳过（与 SessionStore 语义一致）
+            from openbimagent.session.store import SessionStore
+
+            chain = SessionStore(path).get_event_chain()
+            events = [ev.model_dump(mode="json") for ev in chain]
         except OSError as exc:
             return JSONResponse(status_code=500, content={"status": "error", "error": f"读取失败: {exc}"})
         return JSONResponse(content={"status": "success", "session_id": safe, "events": events[-max(1, min(tail, 1000)):]})
@@ -1237,15 +1630,10 @@ def add_runs(app: FastAPI) -> None:
             return JSONResponse(status_code=404, content={"status": "error", "error": f"会话不存在: {safe}"})
         try:
             path.unlink()
-            # index.json 条目移除（与 SessionStore 同一把索引锁 + 原子写）
-            from openbimagent.session.store import INDEX_FILENAME, _atomic_write_json, _locked_index
+            # index.json 条目移除（经 SessionStore 正式索引接口清理）
+            from openbimagent.session.store import SessionStore
 
-            index_path = _sessions_dir() / INDEX_FILENAME
-            with _locked_index(index_path):
-                if index_path.is_file():
-                    index = json.loads(index_path.read_text(encoding="utf-8"))
-                    index["sessions"] = [e for e in index.get("sessions", []) if e.get("id") != safe]
-                    _atomic_write_json(index_path, index)
+            SessionStore.remove_index_entry(_sessions_dir(), safe)
             # FTS 索引行清理（删过的会话不再被 /recall 命中）
             from openbimagent.session.search import default_search_index
 
@@ -1353,23 +1741,35 @@ def add_runs(app: FastAPI) -> None:
         restored = 0
         try:
             store = SessionStore(path)
-            removed = store.truncate_after(after_event_id)
+            before_len = len(store.get_event_chain())
+            store.rewind(after_event_id)
+            after_len = len(store.get_event_chain())
+            removed = max(0, before_len - after_len)
             from openbimagent.audit import log_audit
-            from openbimagent.core.loop import restore_file_checkpoints
 
-            if restore_files:
-                restored = restore_file_checkpoints(safe)  # 文件级物理回滚(Claude 范式)
             log_audit(
                 "rewind",
-                {"session": safe, "after": after_event_id, "removed": removed, "restored_files": restored},
+                {
+                    "session": safe,
+                    "after": after_event_id,
+                    "removed": removed,
+                    "restored_files": restored,
+                    "restore_files_requested": restore_files,
+                },
             )
-        except KeyError as exc:
+        except (KeyError, ValueError) as exc:
             return JSONResponse(status_code=404, content={"status": "error", "error": str(exc)})
         except OSError as exc:
             return JSONResponse(status_code=500, content={"status": "error", "error": f"回滚失败: {exc}"})
-        return JSONResponse(
-            content={"status": "success", "session_id": safe, "removed": removed, "restored_files": restored}
-        )
+        payload: dict[str, Any] = {
+            "status": "success",
+            "session_id": safe,
+            "removed": removed,
+            "restored_files": restored,
+        }
+        if restore_files:
+            payload["restore_files_degraded"] = True
+        return JSONResponse(content=payload)
 
     @app.get("/api/v1/audit", summary="审计日志(最近 tail 条,倒序;安全操作留痕)", tags=["Workbench"])
     async def get_audit(tail: int = 100) -> JSONResponse:
@@ -1439,10 +1839,12 @@ def add_runs(app: FastAPI) -> None:
     @app.patch("/api/v1/sessions/{session_id}", summary="更新会话（重命名/归档/解归档）", tags=["Workbench"])
     async def rename_session(session_id: str, request: dict[str, Any]) -> JSONResponse:
         safe = "".join(c for c in session_id if c.isalnum() or c in "-_")
-        index_path = _sessions_dir() / "index.json"
+        sessions_dir = _sessions_dir()
+        from openbimagent.session.store import INDEX_FILENAME, SessionStore
+
+        index_path = sessions_dir / INDEX_FILENAME
         if not index_path.is_file():
             return JSONResponse(status_code=404, content={"status": "error", "error": "会话索引不存在"})
-        from openbimagent.session.store import _atomic_write_json, _locked_index
 
         new_title = request.get("title")
         archived = request.get("archived")
@@ -1452,50 +1854,35 @@ def add_runs(app: FastAPI) -> None:
         if new_title is None and archived is None and new_playbook is None and new_mode is None:
             return JSONResponse(status_code=400, content={"status": "error", "error": "缺少更新参数(title, archived, playbook 或 mode)"})
 
-        with _locked_index(index_path):
-            try:
-                data = json.loads(index_path.read_text(encoding="utf-8"))
-                target = None
-                for s in data.get("sessions", []):
-                    if s.get("id") == safe:
-                        target = s
-                        break
-                if not target:
-                    return JSONResponse(status_code=404, content={"status": "error", "error": f"会话不存在: {safe}"})
+        title_str: str | None = None
+        if new_title is not None:
+            title_str = str(new_title).strip()
+            if not title_str:
+                return JSONResponse(status_code=400, content={"status": "error", "error": "标题不能为空"})
 
-                if new_title is not None:
-                    title_str = str(new_title).strip()
-                    if not title_str:
-                        return JSONResponse(status_code=400, content={"status": "error", "error": "标题不能为空"})
-                    target["title"] = title_str
+        def _apply_update(target: dict[str, Any]) -> None:
+            if title_str is not None:
+                target["title"] = title_str
+            if new_playbook is not None:
+                target["playbook"] = str(new_playbook).strip()
+            if new_mode is not None:
+                target["mode"] = str(new_mode).strip()
+            if archived is not None:
+                is_archived = bool(archived)
+                target["archived"] = is_archived
+                if is_archived:
+                    target["archived_at"] = datetime.now(timezone.utc).isoformat()
+                else:
+                    target["archived"] = False
+                    target.pop("archived_at", None)
 
-                if new_playbook is not None:
-                    target["playbook"] = str(new_playbook).strip()
-
-                if new_mode is not None:
-                    target["mode"] = str(new_mode).strip()
-
-                if archived is not None:
-                    is_archived = bool(archived)
-                    target["archived"] = is_archived
-                    if is_archived:
-                        target["archived_at"] = datetime.now(timezone.utc).isoformat()
-                    else:
-                        target["archived"] = False
-                        target.pop("archived_at", None)
-
-                _atomic_write_json(index_path, data)
-                return JSONResponse(content={"status": "success", "session": target})
-            except Exception as exc:
-                return JSONResponse(status_code=500, content={"status": "error", "error": f"更新会话失败: {exc}"})
-        return JSONResponse(
-            content={
-                "status": "success",
-                "session_id": safe,
-                "title": target.get("title", ""),
-                "archived": target.get("archived", False),
-            }
-        )
+        try:
+            updated = SessionStore.update_index_entry(sessions_dir, safe, _apply_update)
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"status": "error", "error": f"更新会话失败: {exc}"})
+        if updated is None:
+            return JSONResponse(status_code=404, content={"status": "error", "error": f"会话不存在: {safe}"})
+        return JSONResponse(content={"status": "success", "session": updated})
 
     @app.get("/api/v1/archive", summary="Domain Pack 素材归档索引（P2：只增不改）", tags=["Workbench"])
     async def list_archive() -> dict:

@@ -205,10 +205,15 @@ def _build_parser() -> argparse.ArgumentParser:
     console_p.add_argument("--display-name", default=None, help="可选显示名称，不参与授权身份")
     console_p.add_argument("--ipc-timeout", type=float, default=5.0)
 
-    server_p = sub.add_parser("server", help="启动 M2 只读 FastAPI 服务")
+    server_p = sub.add_parser("server", help="启动工作台或 M2 只读 FastAPI 服务")
     server_p.add_argument("--host", default="127.0.0.1", help="监听地址(默认 127.0.0.1)")
     server_p.add_argument("--port", type=int, default=8765, help="监听端口(默认 8765)")
     server_p.add_argument("--sessions-dir", default=DEFAULT_SESSIONS_DIR, type=Path, help="sessions 目录")
+    server_p.add_argument(
+        "--readonly",
+        action="store_true",
+        help="仅启动 M2 只读 API 模式（不挂载完整工作台写路由）",
+    )
 
     sub.add_parser("mcp-serve", help="A5:把只读能力面暴露为 MCP server(stdio,供 IDE/编码 agent 直连)")
 
@@ -772,15 +777,18 @@ def _cmd_operator_console(args: argparse.Namespace) -> int:
 
 
 def _cmd_server(args: argparse.Namespace) -> int:
-    """启动 M2 只读 FastAPI 服务(不持有 Runtime lease)。"""
+    """启动完整工作台或 M2 只读 FastAPI 服务(不持有 Runtime lease)。"""
     import uvicorn
 
     from openbimagent.orchestrator.control_plane import ReadOnlyControlPlane
-    from openbimagent.server.fastapi_app import build_m2_readonly_app
+    from openbimagent.server.fastapi_app import AppSettings, build_m2_readonly_app
     from openbimagent.server.readonly_http import M2ReadonlyHttpAdapter
     from openbimagent.server.service import M2ReadOnlyService
 
     sessions_dir = Path(args.sessions_dir)
+    readonly = bool(getattr(args, "readonly", False))
+    if not readonly and "OPENBIMAGENT_SESSIONS_DIR" not in os.environ:
+        os.environ["OPENBIMAGENT_SESSIONS_DIR"] = str(sessions_dir.resolve())
 
     def _session_index() -> list[dict]:
         try:
@@ -798,12 +806,17 @@ def _cmd_server(args: argparse.Namespace) -> int:
         artifact_lookup=_artifact_lookup,
     )
     adapter = M2ReadonlyHttpAdapter(service)
-    app = build_m2_readonly_app(adapter, sessions_dir=sessions_dir)
+    settings = None if readonly else AppSettings(mode="local-production")
+    app = build_m2_readonly_app(adapter, sessions_dir=sessions_dir, settings=settings)
+    if settings is None:
+        app.state.control_plane_unavailable = False
+    mode_label = "M2 read-only API" if readonly else "Workbench (local-production)"
     print(
-        f"[server] M2 read-only API http://{args.host}:{args.port} "
+        f"[server] {mode_label} http://{args.host}:{args.port} "
         f"sessions={sessions_dir.resolve()}"
     )
     uvicorn.run(app, host=args.host, port=args.port)
+    return 0
 
 
 def _cmd_mcp_serve(args: argparse.Namespace) -> int:
@@ -823,9 +836,9 @@ def _cmd_trust(args: argparse.Namespace) -> int:
     if args.trust_file:
         os.environ["OPENBIMAGENT_TRUST_FILE"] = args.trust_file
     if args.action == "list":
-        from openbimagent.core.project_trust import _read_roots
+        from openbimagent.core.project_trust import read_roots
 
-        roots = sorted(_read_roots())
+        roots = sorted(read_roots())
         if not roots:
             print("(无已信任目录)")
         for root in roots:

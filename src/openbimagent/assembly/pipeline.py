@@ -18,7 +18,7 @@ import inspect
 import json
 import mimetypes
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -29,6 +29,9 @@ from openbimagent.assembly.batch_executor import (
     make_batch_executor,
 )
 from openbimagent.assembly.builder import make_builder_fn
+from openbimagent.assembly.correction_layers import build_default_pipeline_chain
+from openbimagent.core.correction import BaseCorrectionLayer, CorrectionContext
+from openbimagent.domain_gate import GateStatus
 from openbimagent.assembly.target_executor import (
     BlenderBuilder,
     VectorworksBuilder,
@@ -38,23 +41,20 @@ from openbimagent.assembly.target_executor import (
     missing_target_executor,
 )
 from openbimagent.clarify import slots as clarify
+from openbimagent.ports.solver_ports import PhysicsSolveRequest, UtilityPhysicsSolverPort
 from openbimagent.deliver.gate import DeliveryReport, check_deliverables, make_acceptance_fn
 from openbimagent.deliver.manifest import commit_delivery_manifest
 from openbimagent.domain_gate import DomainGateReport, evaluate_domain_gate
 from openbimagent.orchestrator.dispatch import PlanRunResult, run_plan
 from openbimagent.planner.instantiate import PlanArtifacts, instantiate, load_playbook
-from openbimagent.session.schema import EventType
+from openbimagent.session.schema import CustomType, EventType
 from openbimagent.session.store import SessionStore
 from openbimagent.utility import (
-    MUNICIPAL_RULE_SET_VERSION,
-    UTILITY_SOLVER_INPUT_VERSION,
-    UTILITY_SOLVER_NAME,
-    UTILITY_SOLVER_VERSION,
     MunicipalRuleError,
     UtilitySolverError,
     UtilitySolverResult,
     compile_municipal_rule_set,
-    solve_straight_gravity_utility,
+    get_physics_solver,
 )
 
 OnPhase = Callable[[str, dict[str, Any]], None]
@@ -115,6 +115,12 @@ def run_pipeline(
     doom_max_fix: int = 3,
     session_id: str | None = None,
     cancel_event: threading.Event | None = None,
+    steer_callback: Callable[[], tuple[str, ...]] | None = None,
+    solver_strategy: str | UtilityPhysicsSolverPort | None = None,
+    constraint_overlay: Any = None,
+    question_callback: Callable[..., Any] | None = None,
+    extra_correction_layers: Sequence[BaseCorrectionLayer] = (),
+    disabled_layer_ids: Sequence[str] = (),
 ) -> PipelineResult:
     """跑全流程:load playbook → clarify → plan → orchestrate → deliver。
 
@@ -142,6 +148,25 @@ def run_pipeline(
             on_phase(name, {"note": note, **kwargs})
 
     store = _open_or_create_session(sessions_root, session_id, playbook_path)
+    active_steers: list[str] = []
+
+    def _poll_steer(stage: str) -> None:
+        if steer_callback is None:
+            return
+        for raw_instruction in steer_callback() or ():
+            instruction = str(raw_instruction).strip()
+            if not instruction:
+                continue
+            active_steers.append(instruction)
+            store.append_new(
+                EventType.MESSAGE,
+                {"role": "user", "content": f"[steer] {instruction}", "steer": True},
+            )
+            store.append_new(
+                EventType.CUSTOM,
+                {"customType": CustomType.STEER_RECEIPT, "instruction": instruction, "phase": stage},
+            )
+            _phase(stage, f"steer_consumed={instruction[:120]}")
 
     def _cancelled_result(stage: str, **extra: Any) -> PipelineResult | None:
         if cancel_event is None or not cancel_event.is_set():
@@ -194,6 +219,7 @@ def run_pipeline(
         return cancelled
 
     # ---------- 2. clarify(CLI 一问一答) ----------
+    _poll_steer("clarify")
     # 问答对全程捕获并落 message 事件(验收 e):assistant 问 / user 答成对写入,
     # 支持 /tree 回退到任一追问前改答(M0 冒烟缺口:clarify 曾只走 stdout 不落 session)。
     qa_pairs: list[tuple[str, str]] = []
@@ -242,6 +268,9 @@ def run_pipeline(
     # ---------- 3. planner.instantiate(registry 真实 / 模板回退) ----------
     if (cancelled := _cancelled_result("clarify")) is not None:
         return cancelled
+    _poll_steer("planner_instantiate")
+    if active_steers:
+        slots_filled = {**slots_filled, "steer_instructions": list(active_steers)}
     try:
         plan_artifacts = instantiate(playbook, slots_filled, out, registry=registry)
     except Exception as exc:
@@ -272,9 +301,10 @@ def run_pipeline(
         )
     effective_evidence = dict(domain_evidence or {}) if solver_phase is None else {}
     if solver_phase is not None:
-        solver_name = str(solver_phase.get("solver") or "")
+        solver_port = _resolve_physics_solver(solver_strategy, registry)
+        solver_name = solver_port.descriptor().solver_name
         try:
-            _validate_solver_declaration(solver_phase)
+            _validate_solver_declaration(solver_phase, solver_port=solver_port)
         except ValueError as exc:
             _phase("domain_solver", f"失败: {exc}")
             return PipelineResult(
@@ -298,10 +328,33 @@ def run_pipeline(
                     rule_source,
                     logical_source_path=str(solver_phase["rule_source"]),
                 )
-                utility_solver = solve_straight_gravity_utility(
-                    solver_payload,
-                    domain_requirements=domain_requirements,
-                    municipal_rule_set=municipal_rule_set,
+                resolved_overlay = None
+                if constraint_overlay is not None:
+                    from openbimagent.utility.constraint_overlay import ProjectConstraintOverlay
+
+                    overlay_obj = (
+                        constraint_overlay
+                        if isinstance(constraint_overlay, ProjectConstraintOverlay)
+                        else ProjectConstraintOverlay.model_validate(constraint_overlay)
+                    )
+                    resolved_overlay = overlay_obj.resolve_interactive(question_callback)
+                    audit_records = resolved_overlay.build_audit_records()
+                    if audit_records:
+                        store.append_new(
+                            EventType.CUSTOM,
+                            {
+                                "customType": "constraint_override_audit",
+                                "overrides": audit_records,
+                                "effective_limits": resolved_overlay.effective_limits(),
+                            },
+                        )
+                utility_solver = solver_port.solve(
+                    PhysicsSolveRequest(
+                        solver_input=solver_payload,
+                        domain_requirements=domain_requirements,
+                        municipal_rule_set=municipal_rule_set,
+                        constraint_overlay=resolved_overlay,
+                    )
                 )
                 municipal_rule_set_path = out / MUNICIPAL_RULE_SET_FILENAME
                 _write_json_artifact(
@@ -326,47 +379,104 @@ def run_pipeline(
                     plan_artifacts=plan_artifacts,
                     phases_log=tuple(phases_log),
                 )
-            try:
-                compiled_utility_ir_path = _resolve_output_artifact(
-                    out,
-                    str(solver_phase.get("output") or COMPILED_UTILITY_IR_FILENAME),
+            if utility_solver.compiled_ir is not None:
+                try:
+                    compiled_utility_ir_path = _resolve_output_artifact(
+                        out,
+                        str(solver_phase.get("output") or COMPILED_UTILITY_IR_FILENAME),
+                    )
+                except ValueError as exc:
+                    _phase("domain_solver", f"失败: {exc}")
+                    return PipelineResult(
+                        ok=False,
+                        artifacts_dir=out,
+                        session=store,
+                        error=str(exc),
+                        plan_artifacts=plan_artifacts,
+                        utility_solver=utility_solver,
+                        phases_log=tuple(phases_log),
+                    )
+                _write_json_artifact(
+                    compiled_utility_ir_path,
+                    utility_solver.compiled_ir.model_dump(mode="json"),
                 )
-            except ValueError as exc:
-                _phase("domain_solver", f"失败: {exc}")
-                return PipelineResult(
-                    ok=False,
-                    artifacts_dir=out,
-                    session=store,
-                    error=str(exc),
-                    plan_artifacts=plan_artifacts,
-                    utility_solver=utility_solver,
-                    phases_log=tuple(phases_log),
+                solver_evidence = utility_solver.compiled_ir.domain_evidence()
+                effective_evidence = _merge_domain_evidence(solver_evidence, effective_evidence)
+                _phase(
+                    "domain_solver",
+                    f"solver={solver_name} ir={compiled_utility_ir_path.name} "
+                    f"sha256={utility_solver.compiled_ir.canonical_sha256()}",
                 )
-            _write_json_artifact(
-                compiled_utility_ir_path,
-                utility_solver.compiled_ir.model_dump(mode="json"),
-            )
-            solver_evidence = utility_solver.compiled_ir.domain_evidence()
-            effective_evidence = _merge_domain_evidence(solver_evidence, effective_evidence)
-            _phase(
-                "domain_solver",
-                f"solver={solver_name} ir={compiled_utility_ir_path.name} "
-                f"sha256={utility_solver.compiled_ir.canonical_sha256()}",
-            )
+            else:
+                _phase(
+                    "domain_solver",
+                    f"solver={solver_name} strategy={solver_port.descriptor().strategy_id} compiled_ir=None",
+                )
 
-    domain_report = evaluate_domain_gate(domain_requirements, effective_evidence)
+    pre_chain_compiled_ir = utility_solver.compiled_ir if utility_solver is not None else None
+    pipeline_ctx = CorrectionContext(
+        scope="pipeline",
+        session_id=store.session_id,
+        brief=str(slots_filled.get("brief") or ""),
+        playbook=playbook,
+        raw_ir=ir,
+        compiled_ir=pre_chain_compiled_ir,
+        evidences=effective_evidence,
+        session=store,
+        question_callback=question_callback,
+    )
+    pipeline_chain = build_default_pipeline_chain(
+        domain_requirements=domain_requirements,
+        extra_layers=extra_correction_layers,
+        disabled_layer_ids=disabled_layer_ids,
+    )
+    chain_res = pipeline_chain.run(pipeline_ctx)
+    if isinstance(pipeline_ctx.raw_ir, dict):
+        ir = pipeline_ctx.raw_ir
+    if pipeline_ctx.compiled_ir is not None and pipeline_ctx.compiled_ir is not pre_chain_compiled_ir:
+        if utility_solver is not None:
+            utility_solver = utility_solver.model_copy(update={"compiled_ir": pipeline_ctx.compiled_ir})
+        if compiled_utility_ir_path is None:
+            out_name = (
+                str(solver_phase.get("output") or COMPILED_UTILITY_IR_FILENAME)
+                if solver_phase is not None
+                else COMPILED_UTILITY_IR_FILENAME
+            )
+            compiled_utility_ir_path = _resolve_output_artifact(out, out_name)
+        _write_json_artifact(
+            compiled_utility_ir_path,
+            pipeline_ctx.compiled_ir.model_dump(mode="json"),
+        )
+        effective_evidence = _merge_domain_evidence(
+            pipeline_ctx.compiled_ir.domain_evidence(),
+            pipeline_ctx.evidences,
+        )
+    domain_layer_res = next(
+        (r for r in chain_res.results if r.layer_id == "physics_domain_gate"),
+        None,
+    )
+    if domain_layer_res is not None and isinstance(domain_layer_res.extra.get("domain_gate"), DomainGateReport):
+        domain_report = domain_layer_res.extra["domain_gate"]
+    elif "physics_domain_gate" in disabled_layer_ids:
+        domain_report = DomainGateReport(status=GateStatus.SKIPPED)
+    else:
+        domain_report = evaluate_domain_gate(domain_requirements, effective_evidence)
     domain_gate_report_path = out / DOMAIN_GATE_REPORT_FILENAME
-    _write_json_artifact(domain_gate_report_path, _domain_gate_payload(domain_report))
+    overrides_audit: list[dict[str, Any]] = []
+    if utility_solver is not None:
+        overrides_audit = list((utility_solver.diagnostics or {}).get("human_experience_overrides") or [])
+    _write_json_artifact(domain_gate_report_path, _domain_gate_payload(domain_report, overrides=overrides_audit))
     _phase(
         "domain_gate",
         f"status={domain_report.status.value} failed={list(domain_report.failed)} unknown={list(domain_report.unknown)}",
     )
-    if not domain_report.ok:
+    if not chain_res.ok or not domain_report.ok:
+        err_msg = chain_res.feedback or domain_report.rework_instruction or "domain_gate 未通过"
         return PipelineResult(
             ok=False,
             artifacts_dir=out,
             session=store,
-            error=domain_report.rework_instruction or "domain_gate 未通过",
+            error=err_msg,
             plan_artifacts=plan_artifacts,
             domain_gate=domain_report,
             utility_solver=utility_solver,
@@ -389,6 +499,7 @@ def run_pipeline(
         )
     ) is not None:
         return cancelled
+    _poll_steer("orchestrate")
     batch_names = list(playbook["batches"]) or ["默认批次"]
     builder_fn = make_builder_fn(registry=registry)
     effective_approval = approval_fn if not yes else None
@@ -398,20 +509,20 @@ def run_pipeline(
     typed_blender_missing_dependency = (
         "blender" in targets
         and typed_blender_requested
-        and (utility_solver is None or blender_output_path is None)
+        and (utility_solver is None or utility_solver.compiled_ir is None or blender_output_path is None)
     )
     typed_vectorworks_requires_compiled_ir = (
         "vectorworks" in targets
         and vectorworks_builder is not None
         and hasattr(vectorworks_builder, "build")
-        and utility_solver is None
+        and (utility_solver is None or utility_solver.compiled_ir is None)
     )
     executors: dict[str, Any] = {}
     if "blender" in targets:
         if blender_client is None:
             executors["blender"] = missing_target_executor("blender", "缺少 blender_client")
         elif typed_blender_requested:
-            if utility_solver is None:
+            if utility_solver is None or utility_solver.compiled_ir is None:
                 executors["blender"] = missing_target_executor(
                     "blender",
                     "typed BlenderBuilder 要求受 Solver 验证的 CompiledUtilityIR；禁止回退 Scene Graph IR",
@@ -450,6 +561,9 @@ def run_pipeline(
                 image_size=image_size,
                 approval_fn=effective_approval,
                 on_html_report=on_html_report,
+                question_callback=question_callback,
+                extra_correction_layers=extra_correction_layers,
+                disabled_layer_ids=disabled_layer_ids,
             )
     if "vectorworks" in targets:
         if vectorworks_client is None:
@@ -462,7 +576,7 @@ def run_pipeline(
             )
         else:
             is_typed_vectorworks_builder = hasattr(vectorworks_builder, "build")
-            if is_typed_vectorworks_builder and utility_solver is None:
+            if is_typed_vectorworks_builder and (utility_solver is None or utility_solver.compiled_ir is None):
                 executors["vectorworks"] = missing_target_executor(
                     "vectorworks",
                     "typed VectorworksBuilder 要求受 Solver 验证的 CompiledUtilityIR；禁止回退 Scene Graph IR",
@@ -470,7 +584,7 @@ def run_pipeline(
             else:
                 vectorworks_ir = (
                     utility_solver.compiled_ir.model_dump(mode="json")
-                    if is_typed_vectorworks_builder and utility_solver is not None
+                    if is_typed_vectorworks_builder and utility_solver is not None and utility_solver.compiled_ir is not None
                     else ir
                 )
                 executors["vectorworks"] = make_vectorworks_batch_executor(
@@ -555,6 +669,7 @@ def run_pipeline(
         return cancelled
 
     # ---------- 6. deliver 门禁 ----------
+    _poll_steer("deliver")
     deliver_approval = approval_fn if not yes else None
     if deliver_approval is not None:
         approved = deliver_approval("deliver", {
@@ -649,38 +764,37 @@ def _find_solver_phase(playbook: dict[str, Any]) -> dict[str, Any] | None:
     return matches[0] if matches else None
 
 
-def _validate_solver_declaration(phase: dict[str, Any]) -> None:
-    """声明必须与内置 Solver 契约逐项匹配，禁止名称相同但版本/Schema 漂移。"""
-    solver_name = str(phase.get("solver") or "")
-    if solver_name != UTILITY_SOLVER_NAME:
-        raise ValueError(f"不支持的领域 Solver: {solver_name!r}")
-    declared_version = str(phase.get("solver_version") or "")
-    if declared_version != UTILITY_SOLVER_VERSION:
-        raise ValueError(
-            f"Solver 版本不匹配: playbook={declared_version!r}, runtime={UTILITY_SOLVER_VERSION!r}"
-        )
-    expected_schema = "utility_solver_input.schema.json"
-    declared_schema = str(phase.get("input_schema") or "")
-    if declared_schema != expected_schema:
-        raise ValueError(
-            f"Solver 输入 Schema 不匹配: playbook={declared_schema!r}, expected={expected_schema!r}"
-        )
-    declared_rule_source = str(phase.get("rule_source") or "")
-    if not declared_rule_source:
-        raise ValueError("Solver 必须声明受信任 rule_source")
-    declared_rule_set_schema = str(phase.get("rule_set_schema") or "")
-    expected_rule_set_schema = "municipal_rule_set.schema.json"
-    if declared_rule_set_schema != expected_rule_set_schema:
-        raise ValueError(
-            "Solver Rule Set Schema 不匹配: "
-            f"playbook={declared_rule_set_schema!r}, expected={expected_rule_set_schema!r}"
-        )
-    # 规则集 1.2 = 1.1 + self_tests 自检样例扩展；净距数值与选择语义不变
-    if UTILITY_SOLVER_INPUT_VERSION != "0.4" or MUNICIPAL_RULE_SET_VERSION != "1.2":
-        raise ValueError(
-            "Runtime Solver/Rule Set 协议版本未受支持: "
-            f"input={UTILITY_SOLVER_INPUT_VERSION!r}, rules={MUNICIPAL_RULE_SET_VERSION!r}"
-        )
+def _resolve_physics_solver(
+    solver_strategy: str | UtilityPhysicsSolverPort | None,
+    registry: Any,
+) -> UtilityPhysicsSolverPort:
+    if solver_strategy is not None:
+        if isinstance(solver_strategy, str):
+            return get_physics_solver(solver_strategy)
+        return solver_strategy
+    if (
+        registry is not None
+        and hasattr(registry, "has_capability")
+        and registry.has_capability("solver:utility_physics")
+    ):
+        resolved = registry.invoke("solver:utility_physics")
+        if (
+            callable(getattr(resolved, "solve", None))
+            and callable(getattr(resolved, "descriptor", None))
+            and isinstance(getattr(resolved, "strategy_id", None), str)
+        ):
+            return resolved
+    return get_physics_solver("straight_gravity")
+
+
+def _validate_solver_declaration(
+    phase: dict[str, Any],
+    *,
+    solver_port: UtilityPhysicsSolverPort | None = None,
+) -> None:
+    """委托当前物理求解器端口校验声明，保持对默认契约的严格门禁并支持热插拔。"""
+    port = solver_port or get_physics_solver("straight_gravity")
+    port.validate_declaration(phase)
 
 
 def _resolve_domain_pack_resource(pack_dir: Path, declared_path: str) -> Path:
@@ -766,8 +880,12 @@ def _evidence_ok(value: Any) -> bool | None:
     return None
 
 
-def _domain_gate_payload(report: DomainGateReport) -> dict[str, Any]:
-    return {
+def _domain_gate_payload(
+    report: DomainGateReport,
+    *,
+    overrides: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
         "status": report.status.value,
         "ok": report.ok,
         "required": list(report.required),
@@ -777,6 +895,9 @@ def _domain_gate_payload(report: DomainGateReport) -> dict[str, Any]:
         "details": list(report.details),
         "rework_instruction": report.rework_instruction,
     }
+    if overrides:
+        payload["human_experience_overrides"] = list(overrides)
+    return payload
 
 
 def _open_or_create_session(sessions_root: Path, session_id: str | None, playbook_path: Path) -> SessionStore:

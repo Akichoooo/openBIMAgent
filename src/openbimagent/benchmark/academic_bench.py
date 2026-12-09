@@ -25,6 +25,11 @@ from openbimagent.benchmark.m1_5_t7 import (
     build_benchmark_scenarios,
     run_m1_5_t7_benchmark,
 )
+from openbimagent.benchmark.metrics import (
+    MethodBenchmarkMetrics,
+    _fmt_rate_md,
+    _fmt_rate_tex,
+)
 from openbimagent.benchmark.self_healing_ablation import (
     AblationMethodStats,
     run_self_healing_ablation,
@@ -36,46 +41,6 @@ _LLM_PLACEHOLDER_PROVENANCE = (
     "PLACEHOLDER/占位：未实测。以下数值仅为表格结构演示的文献经验估计，"
     "必须替换为真实 LLM 基线运行数据 (需接入 providers 真实调用并留存 trace) 后方可用于论文。"
 )
-
-
-@dataclass(frozen=True)
-class MethodBenchmarkMetrics:
-    """单个方法的量化评测指标与非混用口径声明。"""
-
-    method_name: str
-    total_cases: int
-    topology_valid_rate: float | None  # 仅当真正评测图/节点拓扑完整性时赋值 (%)
-    rule_compliance_rate: float | None  # 规范合规率（与 rule_metric_kind 严格绑定）(%)
-    hydraulic_valid_rate: float | None  # Manning 水力流速达标率（未测置 None）(%)
-    avg_latency_ms: float  # 平均耗时 (ms)
-    avg_tool_calls: float  # 平均工具调用/求解器运行轮次
-    avg_token_count: int  # 平均消耗 Token 数 (离线确定性方法为 0)
-    measured: bool = True  # 指标是否来自真实运行测量
-    provenance: str = ""  # 数据来源与计算口径说明
-    # 几何数值误差（vs 确定性求解器参考解;非几何方法/未测为 None）
-    invert_error_mean_m: float | None = None
-    invert_error_max_m: float | None = None
-    slope_error_mean: float | None = None
-    # 分离口径字段（禁止混用预期判定、Domain Gate、IFC/IDS 与路线收敛）
-    benchmark_suite: str = ""
-    verdict_accuracy_rate: float | None = None
-    ifc_ids_compliance_rate: float | None = None
-    domain_gate_pass_rate: float | None = None
-    route_feasible_rate: float | None = None
-    route_convergence_rate: float | None = None
-    topology_metric_kind: str = "unspecified"
-    rule_metric_kind: str = "unspecified"
-    hydraulic_metric_kind: str = "unspecified"
-
-
-def _fmt_rate_md(value: float | None, tag: str = "") -> str:
-    if value is None:
-        return "N/A"
-    return f"{value:.1f}% ({tag})" if tag else f"{value:.1f}%"
-
-
-def _fmt_rate_tex(value: float | None) -> str:
-    return "--" if value is None else f"{value:.1f}"
 
 
 @dataclass(frozen=True)
@@ -279,7 +244,7 @@ def _run_heuristic_method_row(scenarios: Sequence[str]) -> MethodBenchmarkMetric
                     }
                 )
                 run_count += 1
-                if result.domain_gate.status.value != "pass":
+                if not result.domain_gate.ok:
                     scenario_gate_ok = False
                 if idx == 0 and result.compiled_ir is not None:
                     try:

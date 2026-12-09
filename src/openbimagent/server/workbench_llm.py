@@ -18,7 +18,7 @@ from openbimagent.providers.adapter import call_with_resilience, is_retryable_er
 from openbimagent.providers.dialects import Dialect, aborted_completion
 from openbimagent.providers.dialects import chat as dialect_chat
 from openbimagent.providers.dialects import reasoning_payload
-from openbimagent.providers.registry import _REASONING_DEFAULTS, get_delta_sink
+from openbimagent.providers.registry import REASONING_DEFAULTS, get_delta_sink
 
 #: planner 单次生成整图 Scene Graph IR,比对话轮次长;对齐 registry 韧性超时量级
 _TIMEOUT_S = 180
@@ -51,7 +51,7 @@ class WorkbenchChatRegistry:
         if resolved is None:
             raise RuntimeError("工作台未配置可用模型(基线缺 key 且无已启用供应商);planner 降级模板")
         model, base_url, api_key = resolved
-        level = reasoning_level if reasoning_level is not None else _REASONING_DEFAULTS.get(role)
+        level = reasoning_level if reasoning_level is not None else REASONING_DEFAULTS.get(role)
         extra_params = reasoning_payload(model, level) or None
         delta_sink = get_delta_sink()
         if diagnostics is not None:

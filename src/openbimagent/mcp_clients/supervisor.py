@@ -57,10 +57,6 @@ class HostSupervisor:
             blender_host or os.environ.get("OPENBIMAGENT_BLENDER_HOST", "127.0.0.1"),
             blender_port or int(os.environ.get("OPENBIMAGENT_BLENDER_PORT", "9876")),
         )
-        self._addr = (
-            blender_host or os.environ.get("OPENBIMAGENT_BLENDER_HOST", "127.0.0.1"),
-            blender_port or int(os.environ.get("OPENBIMAGENT_BLENDER_PORT", "9876")),
-        )
         self._exe = blender_exe if blender_exe is not None else os.environ.get("OPENBIMAGENT_BLENDER_EXE", "")
         # 完整启动命令覆盖（测试/自定义拉起脚本）；缺省 [exe, --background, --factory-startup]
         self._cmd = blender_cmd if blender_cmd is not None else os.environ.get("OPENBIMAGENT_BLENDER_CMD", "")
@@ -136,7 +132,7 @@ class HostSupervisor:
         else:
             argv = [self._exe, "--background", "--factory-startup"]
         try:
-            subprocess.Popen(  # noqa: S603 — 命令来自本地 env 配置，非用户输入
+            proc = subprocess.Popen(  # noqa: S603 — 命令来自本地 env 配置，非用户输入
                 argv,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -149,7 +145,11 @@ class HostSupervisor:
             return
         with self._lock:
             self._blender.detail = detail
-        self.probe("blender")
+        state = self.probe("blender")
+        if state.state != STATE_UP and proc.poll() is not None:
+            with self._lock:
+                self._blender.state = STATE_DOWN
+                self._blender.detail = f"重启进程已退出（returncode={proc.returncode}），TCP 探活失败"
 
     # ---------- 汇总 ----------
     def status(self) -> list[dict[str, Any]]:
