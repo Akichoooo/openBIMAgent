@@ -317,6 +317,10 @@ export const RulesTab: React.FC = () => {
 
   // 新增规程弹窗状态
   const [isAddModalOpen, setIsAddModalOpen] = useState(false)
+  const [constraintChoiceBanner, setConstraintChoiceBanner] = useState<{
+    relaxations: Array<Record<string, any>>
+    choice_questions: Array<Record<string, any>>
+  } | null>(null)
   const [newRuleForm, setNewRuleForm] = useState({
     id: "",
     title: "",
@@ -327,7 +331,7 @@ export const RulesTab: React.FC = () => {
     spec: "",
   })
 
-  // 读取已持久化的工程约束配置
+  // 读取已持久化的工程约束配置（优先从后端 /api/v1/settings/constraints 回读并合并）
   useEffect(() => {
     try {
       const saved = localStorage.getItem("openbim_engineering_constraints")
@@ -337,32 +341,94 @@ export const RulesTab: React.FC = () => {
       const savedSteel = localStorage.getItem("openbim_steel_constraints")
       if (savedSteel) setSteelConfig(JSON.parse(savedSteel))
     } catch {}
+    api
+      .getConstraints()
+      .then((res) => {
+        if (res?.constraints) {
+          const { packs, active_spec_pack, ...municipalFields } = res.constraints
+          setConfig((prev) => ({ ...prev, ...municipalFields }))
+          if (packs?.residential_building) {
+            setResConfig((prev) => ({ ...prev, ...packs.residential_building }))
+          }
+          if (packs?.steel_structure) {
+            setSteelConfig((prev) => ({ ...prev, ...packs.steel_structure }))
+          }
+          if (active_spec_pack && ["municipal_utility", "residential_building", "steel_structure", "custom_spec"].includes(active_spec_pack)) {
+            setSpecPack(active_spec_pack)
+          }
+          if (res.requires_confirmation && res.choice_questions?.length) {
+            setConstraintChoiceBanner({
+              relaxations: res.relaxations || [],
+              choice_questions: res.choice_questions || [],
+            })
+          }
+        }
+      })
+      .catch(() => {})
   }, [])
 
-  const handleSaveConfig = () => {
+  const handleSaveConfig = async () => {
     try {
       if (specPack === "residential_building") {
         localStorage.setItem("openbim_residential_constraints", JSON.stringify(resConfig))
-        toast.success("已保存洋房住宅工程约束参数！", {
-          description: "智能体在建筑形体放样、日照排布与防火疏散中将严格执行此参数集。",
+        await api.saveConstraints({
+          active_spec_pack: "residential_building",
+          packs: { residential_building: resConfig },
+        })
+        toast.info("已持久化保存洋房住宅约束参数", {
+          description: "已写入后端项目约束库；当前仅市政管网规范包已接入确定性物理求解器（stored_no_active_solver）。",
         })
       } else if (specPack === "steel_structure") {
         localStorage.setItem("openbim_steel_constraints", JSON.stringify(steelConfig))
-        toast.success("已保存钢结构工程约束参数！", {
-          description: "智能体在主梁挠度、构件长细比与吊车走道净空中将严格执行此参数集。",
+        await api.saveConstraints({
+          active_spec_pack: "steel_structure",
+          packs: { steel_structure: steelConfig },
+        })
+        toast.info("已持久化保存钢结构约束参数", {
+          description: "已写入后端项目约束库；当前仅市政管网规范包已接入确定性物理求解器（stored_no_active_solver）。",
         })
       } else {
-        localStorage.setItem("openbim_engineering_constraints", JSON.stringify(config))
-        toast.success("已保存市政管网工程约束参数！", {
-          description: "智能体在后续管网放样、碰撞复核与 IFC 导出中将严格执行此参数集。",
+        const res = await api.saveConstraints({
+          ...config,
+          active_spec_pack: specPack,
         })
+        localStorage.setItem("openbim_engineering_constraints", JSON.stringify(config))
+        if (res?.requires_confirmation && res.choice_questions?.length) {
+          setConstraintChoiceBanner({
+            relaxations: res.relaxations || [],
+            choice_questions: res.choice_questions || [],
+          })
+          toast.warning("检测到覆层参数比国家规范放宽", {
+            description: "请在上方确认条中选择「按人工经验执行」或「恢复国标底线」。",
+          })
+        } else {
+          setConstraintChoiceBanner(null)
+          toast.success("已保存并同步市政管网工程约束参数！", {
+            description: "智能体在后续物理求解、CEGIS 修复与 IFC 导出中将严格执行此参数集。",
+          })
+        }
       }
     } catch (e: any) {
-      toast.error("保存失败: " + e.message)
+      toast.error("约束参数被安全门拦截: " + (e?.message || String(e)))
     }
   }
 
-  const handleResetConfig = () => {
+  const handleConfirmHumanOverride = async () => {
+    try {
+      const payload = { ...config, confirm_human_override: true }
+      const res = await api.saveConstraints(payload)
+      setConfig((prev) => ({ ...prev, ...(res.constraints || {}), confirm_human_override: true }))
+      setConstraintChoiceBanner(null)
+      localStorage.setItem("openbim_engineering_constraints", JSON.stringify(payload))
+      toast.success("已确认按人工工程经验覆写执行", {
+        description: "偏离项已记入审计清单 human_experience_overrides，后续求解立即生效。",
+      })
+    } catch (e: any) {
+      toast.error("确认失败: " + (e?.message || String(e)))
+    }
+  }
+
+  const handleResetConfig = async () => {
     if (specPack === "residential_building") {
       setResConfig(DEFAULT_RESIDENTIAL_CONFIG)
       try {
@@ -377,10 +443,14 @@ export const RulesTab: React.FC = () => {
       } catch {}
     } else {
       setConfig(DEFAULT_CONSTRAINTS)
+      setConstraintChoiceBanner(null)
       try {
         localStorage.setItem("openbim_engineering_constraints", JSON.stringify(DEFAULT_CONSTRAINTS))
+        await api.resetConstraints()
         toast.info("已恢复《GB 50289 / GB 50014》市政给排水标准默认参数")
-      } catch {}
+      } catch (e: any) {
+        toast.info("已恢复本地《GB 50289 / GB 50014》标准默认参数")
+      }
     }
   }
 
@@ -530,6 +600,37 @@ export const RulesTab: React.FC = () => {
           </Button>
         </div>
       </div>
+
+      {/* 放宽国标时的人类经验冲突二次确认条 */}
+      {constraintChoiceBanner && constraintChoiceBanner.choice_questions.length > 0 && (
+        <div className="p-3.5 rounded-xl border border-amber-500/40 bg-amber-500/10 text-xs space-y-2">
+          <div className="font-semibold text-amber-700 dark:text-amber-300">
+            检测到项目覆层参数放宽于国家标准，需确认执行策略（未确认前仍受国标保护）
+          </div>
+          <div className="space-y-1 text-muted-foreground">
+            {constraintChoiceBanner.choice_questions.map((q, idx) => (
+              <div key={idx}>{q.prompt}</div>
+            ))}
+          </div>
+          <div className="flex items-center gap-2 pt-1">
+            <Button
+              size="sm"
+              onClick={handleConfirmHumanOverride}
+              className="h-7 text-xs bg-amber-600 hover:bg-amber-700 text-white cursor-pointer"
+            >
+              确认按人工工程经验执行（写入审计）
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={handleResetConfig}
+              className="h-7 text-xs cursor-pointer"
+            >
+              恢复国标底线
+            </Button>
+          </div>
+        </div>
+      )}
 
       {/* 核心第一部分：6 大刚性工程约束可视化控制台 */}
       <div className="space-y-3">

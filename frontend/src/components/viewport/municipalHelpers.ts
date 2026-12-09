@@ -1,0 +1,369 @@
+import type { MunicipalState, MunicipalVisualIssue } from "@/services/api"
+import type { Point3 } from "./sceneGeometry"
+
+export interface MunicipalProblemItem {
+  id: string
+  kind: "blocking" | "unresolved" | "visual"
+  ruleId: string
+  title: string
+  detail: string
+  measured?: unknown
+  required?: unknown
+  unit?: string
+  objectIds: string[]
+  parameterPaths: string[]
+  canQuickResolveBurial?: boolean
+  obstacleId?: string
+}
+
+export function extractMunicipalProblems(state: MunicipalState | null): {
+  items: MunicipalProblemItem[]
+  blockingCount: number
+  unresolvedCount: number
+  visualCount: number
+  issueObjectIds: Set<string>
+  warningObjectIds: Set<string>
+  lockedObjectIds: Set<string>
+} {
+  const items: MunicipalProblemItem[] = []
+  const issueObjectIds = new Set<string>()
+  const warningObjectIds = new Set<string>()
+  const lockedObjectIds = new Set<string>()
+
+  if (state) {
+    for (const lock of state.locks || []) {
+      const m = /^\/(nodes|segments)\/(\d+)/.exec(lock.path || "")
+      if (m) {
+        const list = state.candidate?.[m[1]]
+        const entry = Array.isArray(list) ? list[Number(m[2])] : null
+        const objId = entry?.node_id || entry?.segment_id
+        if (objId) lockedObjectIds.add(String(objId))
+      }
+    }
+
+    const rawIssues = state.validation?.issues || []
+    rawIssues.forEach((raw: any, idx: number) => {
+      if (!raw || raw.status === "pass" || raw.severity === "info" || raw.exception_applied) return
+      const objs: string[] = Array.isArray(raw.object_ids) ? raw.object_ids.map(String) : []
+      const isUnresolved = raw.status === "unknown" || raw.rule_id === "MU-CLEAR-UNRESOLVED"
+      const ruleId = String(raw.rule_id || raw.check_name || "RULE")
+      const detail = String(raw.detail || "")
+      const missingBurial = detail.includes("burial_method")
+      const obstacleId = objs.find((id) => id.startsWith("OB-")) || (/障碍物\s*['"]([A-Za-z0-9_-]+)['"]/.exec(detail)?.[1])
+
+      if (isUnresolved) {
+        objs.forEach((id) => warningObjectIds.add(id))
+      } else {
+        objs.forEach((id) => issueObjectIds.add(id))
+      }
+
+      items.push({
+        id: String(raw.issue_id || `${ruleId}-${idx}`),
+        kind: isUnresolved ? "unresolved" : "blocking",
+        ruleId,
+        title: `${objs.join("、") || "管网"} · ${isUnresolved ? "待补充工程条件" : ruleId}`,
+        detail,
+        measured: raw.measured_value,
+        required: raw.required_value,
+        unit: raw.unit,
+        objectIds: objs,
+        parameterPaths: raw.field_path ? [String(raw.field_path)] : [],
+        canQuickResolveBurial: isUnresolved && missingBurial && !!obstacleId,
+        obstacleId,
+      })
+    })
+
+    const visualIssues: MunicipalVisualIssue[] = state.visual?.issues || []
+    visualIssues.forEach((vi, idx) => {
+      const objs = Array.isArray(vi.object_ids) ? vi.object_ids.map(String) : []
+      if (vi.severity === "error") objs.forEach((id) => issueObjectIds.add(id))
+      items.push({
+        id: `visual-${idx}`,
+        kind: "visual",
+        ruleId: vi.view_id ? `VLM(${vi.view_id})` : "VLM",
+        title: `${objs.join("、") || "视觉疑点"} · ${vi.view_id || "三视图"}`,
+        detail: String(vi.description || vi.evidence || ""),
+        objectIds: objs,
+        parameterPaths: Array.isArray(vi.parameter_paths) ? vi.parameter_paths.map(String) : [],
+      })
+    })
+  }
+
+  return {
+    items,
+    blockingCount: items.filter((i) => i.kind === "blocking").length,
+    unresolvedCount: items.filter((i) => i.kind === "unresolved").length,
+    visualCount: items.filter((i) => i.kind === "visual").length,
+    issueObjectIds,
+    warningObjectIds,
+    lockedObjectIds,
+  }
+}
+
+export function findFocusPointForIds(irData: any, candidate: any, objectIds: string[]): Point3 | null {
+  if (!objectIds.length) return null
+  const targets = new Set(objectIds)
+
+  // Prefer obstacle center if one of the objectIds is an obstacle
+  const obstacles = irData?.preview_collision_context?.obstacles ?? candidate?.collision_context?.obstacles ?? []
+  for (const o of Array.isArray(obstacles) ? obstacles : []) {
+    if (!targets.has(String(o.obstacle_id))) continue
+    if (o.kind === "aabb" && o.min_corner && o.max_corner) {
+      return [
+        (Number(o.min_corner.x_m) + Number(o.max_corner.x_m)) / 2,
+        (Number(o.min_corner.y_m) + Number(o.max_corner.y_m)) / 2,
+        (Number(o.min_corner.z_m) + Number(o.max_corner.z_m)) / 2,
+      ]
+    }
+    if (o.start_center && o.end_center) {
+      return [
+        (Number(o.start_center.x_m) + Number(o.end_center.x_m)) / 2,
+        (Number(o.start_center.y_m) + Number(o.end_center.y_m)) / 2,
+        (Number(o.start_center.z_m) + Number(o.end_center.z_m)) / 2,
+      ]
+    }
+  }
+
+  // Segment midpoint in IR
+  for (const s of Array.isArray(irData?.segments) ? irData.segments : []) {
+    if (!targets.has(String(s.segment_id ?? s.id))) continue
+    const cl = Array.isArray(s.centerline) ? s.centerline : []
+    if (cl.length >= 2) {
+      const a = cl[0], b = cl[cl.length - 1]
+      const ax = Number(a.x_m ?? a[0]), ay = Number(a.y_m ?? a[1]), az = Number(a.z_m ?? a[2])
+      const bx = Number(b.x_m ?? b[0]), by = Number(b.y_m ?? b[1]), bz = Number(b.z_m ?? b[2])
+      if ([ax, ay, az, bx, by, bz].every(Number.isFinite)) {
+        return [(ax + bx) / 2, (ay + by) / 2, (az + bz) / 2]
+      }
+    }
+  }
+
+  // Node position in IR / candidate
+  for (const n of Array.isArray(irData?.nodes) ? irData.nodes : []) {
+    if (!targets.has(String(n.node_id ?? n.id))) continue
+    const p = n.position || n
+    const x = Number(p.x_m ?? p[0]), y = Number(p.y_m ?? p[1]), z = Number(p.z_m ?? n.ground_elevation_m ?? 0)
+    if ([x, y, z].every(Number.isFinite)) return [x, y, z]
+  }
+  for (const n of Array.isArray(candidate?.nodes) ? candidate.nodes : []) {
+    if (!targets.has(String(n.node_id))) continue
+    const x = Number(n.x_m), y = Number(n.y_m), z = Number(n.invert_anchor_m ?? n.ground_elevation_m ?? 0)
+    if ([x, y, z].every(Number.isFinite)) return [x, y, z]
+  }
+  return null
+}
+
+function setByPointer(obj: any, pointer: string, value: any): void {
+  const tokens = pointer.split("/").slice(1).map((t) => t.replace(/~1/g, "/").replace(/~0/g, "~"))
+  if (!tokens.length) return
+  let cur = obj
+  for (let i = 0; i < tokens.length - 1; i++) {
+    const key = /^\d+$/.test(tokens[i]) ? Number(tokens[i]) : tokens[i]
+    cur = cur?.[key]
+    if (cur == null) return
+  }
+  const last = /^\d+$/.test(tokens[tokens.length - 1]) ? Number(tokens[tokens.length - 1]) : tokens[tokens.length - 1]
+  if (cur != null) cur[last] = value
+}
+
+function finiteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null
+}
+
+function positiveNumber(value: unknown): number | null {
+  const n = finiteNumber(value)
+  return n !== null && n > 0 ? n : null
+}
+
+/** Build a SceneGeometry-compatible Ghost Diff preview IR without fabricating physical dimensions. */
+export function buildPreviewIrFromPatches(
+  candidate: any,
+  patches: { path: string; value: any }[],
+  baseIr?: any
+): any | null {
+  if (!candidate || !Array.isArray(patches) || patches.length === 0) return null
+  try {
+    const draft = structuredClone(candidate)
+    for (const p of patches) setByPointer(draft, p.path, p.value)
+    const nodesList: any[] = Array.isArray(draft.nodes) ? draft.nodes : []
+    const segsList: any[] = Array.isArray(draft.segments) ? draft.segments : []
+
+    const baseNodeInvert = new Map<string, number>()
+    for (const bn of Array.isArray(baseIr?.nodes) ? baseIr.nodes : []) {
+      const id = String(bn.node_id ?? bn.id ?? "")
+      const inv = finiteNumber(bn.ports?.[0]?.position?.z_m ?? bn.invert_elevation_m ?? bn.position?.z_m)
+      if (id && inv !== null) baseNodeInvert.set(id, inv)
+    }
+
+    const zMap = new Map<string, number>()
+    const nodeById = new Map<string, any>()
+    for (const n of nodesList) {
+      const nid = String(n.node_id)
+      nodeById.set(nid, n)
+      const anchor = finiteNumber(n.invert_anchor_m)
+      if (anchor !== null) zMap.set(nid, anchor)
+    }
+
+    // Propagate downstream invert only when design_slope is an explicit finite number (including 0)
+    for (let pass = 0; pass < segsList.length; pass++) {
+      for (const s of segsList) {
+        const a = nodeById.get(String(s.start_node_id))
+        const b = nodeById.get(String(s.end_node_id))
+        if (!a || !b) continue
+        const za = zMap.get(String(a.node_id))
+        const slope = finiteNumber(s.design_slope)
+        const ax = finiteNumber(a.x_m), ay = finiteNumber(a.y_m)
+        const bx = finiteNumber(b.x_m), by = finiteNumber(b.y_m)
+        if (za != null && slope !== null && ax !== null && ay !== null && bx !== null && by !== null && !zMap.has(String(b.node_id))) {
+          const len = Math.hypot(bx - ax, by - ay)
+          zMap.set(String(b.node_id), za - len * slope)
+        }
+      }
+    }
+
+    // Fallback for untouched nodes using known baseIr invert elevation (never invent magic constants)
+    for (const n of nodesList) {
+      const nid = String(n.node_id)
+      if (!zMap.has(nid) && baseNodeInvert.has(nid)) {
+        zMap.set(nid, baseNodeInvert.get(nid)!)
+      }
+    }
+
+    const origNodeById = new Map<string, any>()
+    for (const on of Array.isArray(candidate.nodes) ? candidate.nodes : []) {
+      origNodeById.set(String(on.node_id), on)
+    }
+    const origSegById = new Map<string, any>()
+    for (const os of Array.isArray(candidate.segments) ? candidate.segments : []) {
+      origSegById.set(String(os.segment_id), os)
+    }
+
+    const irNodes = nodesList
+      .map((n) => {
+        const x = finiteNumber(n.x_m), y = finiteNumber(n.y_m)
+        const z = zMap.get(String(n.node_id)) ?? finiteNumber(n.ground_elevation_m)
+        if (x === null || y === null || z === null) return null
+        return {
+          node_id: n.node_id,
+          position: { x_m: x, y_m: y, z_m: z },
+          ground_elevation_m: finiteNumber(n.ground_elevation_m),
+          invert_elevation_m: zMap.get(String(n.node_id)) ?? null,
+        }
+      })
+      .filter(Boolean)
+
+    const buildIrSeg = (s: any) => {
+      const a = nodeById.get(String(s.start_node_id))
+      const b = nodeById.get(String(s.end_node_id))
+      if (!a || !b) return null
+      const ax = finiteNumber(a.x_m), ay = finiteNumber(a.y_m)
+      const bx = finiteNumber(b.x_m), by = finiteNumber(b.y_m)
+      const za = zMap.get(String(a.node_id)) ?? finiteNumber(a.ground_elevation_m)
+      const zb = zMap.get(String(b.node_id)) ?? finiteNumber(b.ground_elevation_m)
+      if (ax === null || ay === null || bx === null || by === null || za === null || zb === null) return null
+      const inner = positiveNumber(s.inner_diameter_mm)
+      const outer = positiveNumber(s.outer_diameter_mm)
+      const useAxis = inner !== null
+      const offset = useAxis ? inner / 2000 : 0
+      return {
+        segment_id: s.segment_id,
+        centerline_reference: useAxis ? "axis" : "invert",
+        inner_diameter_mm: inner,
+        outer_diameter_mm: outer,
+        diameter_mm: positiveNumber(s.diameter_mm),
+        centerline: [
+          { x_m: ax, y_m: ay, z_m: za + offset },
+          { x_m: bx, y_m: by, z_m: zb + offset },
+        ],
+      }
+    }
+
+    const segChanged = (s: any): boolean => {
+      const orig = origSegById.get(String(s.segment_id))
+      if (!orig) return true
+      if (JSON.stringify(orig) !== JSON.stringify(s)) return true
+      const oa = origNodeById.get(String(s.start_node_id))
+      const ob = origNodeById.get(String(s.end_node_id))
+      const na = nodeById.get(String(s.start_node_id))
+      const nb = nodeById.get(String(s.end_node_id))
+      return JSON.stringify(oa) !== JSON.stringify(na) || JSON.stringify(ob) !== JSON.stringify(nb)
+    }
+
+    const changedSegs = segsList.filter(segChanged).map(buildIrSeg).filter(Boolean)
+    const irSegs = changedSegs.length > 0 ? changedSegs : segsList.map(buildIrSeg).filter(Boolean)
+    return { protocol_version: "1.1", nodes: irNodes, segments: irSegs }
+  } catch {
+    return null
+  }
+}
+
+function isMunicipalCandidateObject(parsed: any): parsed is Record<string, any> {
+  return Boolean(
+    parsed &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      Array.isArray(parsed.nodes) &&
+      Array.isArray(parsed.segments) &&
+      parsed.nodes.length > 0 &&
+      parsed.segments.length > 0
+  )
+}
+
+/** Detect if an assistant text response contains a raw municipal JSON candidate. */
+export function extractMunicipalCandidateFromReply(text: string): Record<string, any> | null {
+  if (!text || !text.includes("\"nodes\"") || !text.includes("\"segments\"")) return null
+
+  // 1. Prefer fenced code blocks (scan from last to first for final answer)
+  const fenceMatches = Array.from(text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi))
+  for (let i = fenceMatches.length - 1; i >= 0; i--) {
+    const candidateStr = fenceMatches[i][1]?.trim()
+    if (!candidateStr || !candidateStr.startsWith("{")) continue
+    try {
+      const parsed = JSON.parse(candidateStr)
+      if (isMunicipalCandidateObject(parsed)) return parsed
+    } catch {
+      // continue to next block
+    }
+  }
+
+  // 2. Fallback: string-aware balanced-brace JSON object scanner
+  let depth = 0
+  let inString = false
+  let escaped = false
+  let objStart = -1
+  let latestValid: Record<string, any> | null = null
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (inString) {
+      if (escaped) {
+        escaped = false
+      } else if (ch === "\\") {
+        escaped = true
+      } else if (ch === "\"") {
+        inString = false
+      }
+      continue
+    }
+    if (ch === "\"") {
+      inString = true
+    } else if (ch === "{") {
+      if (depth === 0) objStart = i
+      depth++
+    } else if (ch === "}" && depth > 0) {
+      depth--
+      if (depth === 0 && objStart >= 0) {
+        const snippet = text.slice(objStart, i + 1)
+        if (snippet.includes("\"nodes\"") && snippet.includes("\"segments\"")) {
+          try {
+            const parsed = JSON.parse(snippet)
+            if (isMunicipalCandidateObject(parsed)) latestValid = parsed
+          } catch {
+            // ignore non-JSON braces
+          }
+        }
+        objStart = -1
+      }
+    }
+  }
+  return latestValid
+}

@@ -1,7 +1,20 @@
 import React, { useState, useEffect, useRef } from "react"
-import { api, SessionEvent, ApprovalItem, ModelsSettingsData, ProviderItem, buildSessionEventsStreamUrl, deriveRunActivity, deriveThreadView, deriveRunWrapUp, isApprovalSignal } from "@/services/api"
+import {
+  api,
+  MunicipalState,
+  SessionEvent,
+  ApprovalItem,
+  InteractiveQuestionItem,
+  LocalPermissionMode,
+  ModelsSettingsData,
+  ProviderItem,
+  buildSessionEventsStreamUrl,
+  deriveRunActivity,
+  deriveThreadView,
+  deriveRunWrapUp,
+  isApprovalSignal,
+} from "@/services/api"
 import { Button } from "@/components/ui/button"
-import { Textarea } from "@/components/ui/textarea"
 import { Badge } from "@/components/ui/badge"
 import {
   DropdownMenu,
@@ -24,14 +37,10 @@ import {
   ShieldCheck,
   StopCircle,
   Square,
-  Download,
   Mic,
   MicOff,
-  Slash,
-  History,
   GitBranch,
   X,
-  Check,
   MessageSquare,
   ArrowLeft,
   MoreHorizontal,
@@ -44,25 +53,19 @@ import {
   Compass,
   Hammer,
   PackageCheck,
-  Folder,
-  Laptop,
-  Code2,
   Loader2,
   Ban,
+  PanelRightClose,
 } from "lucide-react"
+import type { WorkspaceViewMode } from "@/components/layout/FloatingTopChrome"
+import {
+  extractMunicipalCandidateFromReply,
+  extractMunicipalProblems,
+} from "@/components/viewport/municipalHelpers"
 import { toast } from "sonner"
 import { ModelPicker, type ReasoningLevel } from "./ModelPicker"
 import { PlanSteps, parsePlanSteps } from "./PlanSteps"
 import { DiffView } from "./DiffView"
-import { ChatHeroWelcome } from "./ChatHeroWelcome"
-
-// 工程领域 Playbook 选项
-const PLAYBOOK_OPTIONS = [
-  { id: "municipal_utility", label: "市政给排水管网", desc: "重力流管网放样、标高碰撞自愈与管件布尔求交" },
-  { id: "single_asset_hero", label: "单体资产建模", desc: "高精度单体建筑、桥梁、塔架参数化几何生成" },
-  { id: "edo_cyberpunk_district", label: "Edo 街区规划", desc: "多地块建筑群拓扑生成与空间路网协同" },
-  { id: "general", label: "常规工程任务", desc: "通用参数化 CAD 脚本编写、图纸校验与审图答疑" },
-]
 
 // 斜杠命令:通用(agent 标配)+ 建模专用(匹配 BIM 需求)
 const SLASH_COMMANDS = [
@@ -128,6 +131,15 @@ interface ChatThreadProps {
   onToggleExpand?: () => void
   width?: number
   style?: React.CSSProperties
+  floatingMode?: boolean
+  onCollapseChat?: () => void
+  municipalState?: MunicipalState | null
+  onAutoSyncCandidate?: (candidate: Record<string, any>, targetSessionId?: string) => Promise<void>
+  onJumpToView?: (mode: WorkspaceViewMode) => void
+  onFocusObject?: (id: string) => void
+  onQuickExportVectorworks?: (opts?: { retryOf?: string }) => Promise<void>
+  onAutoRefine?: () => Promise<void>
+  autoRefining?: boolean
 }
 
 export const ChatThread: React.FC<ChatThreadProps> = ({
@@ -144,9 +156,23 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   onToggleExpand,
   width,
   style,
+  floatingMode = false,
+  onCollapseChat,
+  municipalState = null,
+  onAutoSyncCandidate,
+  onJumpToView,
+  onFocusObject,
+  onQuickExportVectorworks,
+  onAutoRefine,
+  autoRefining = false,
 }) => {
+  const [exportingGate, setExportingGate] = useState(false)
+  const [confirmHostExport, setConfirmHostExport] = useState(false)
+  const [pendingCandidateImport, setPendingCandidateImport] = useState<{
+    candidate: Record<string, any>
+    sessionId?: string
+  } | null>(null)
   const [events, setEvents] = useState<SessionEvent[]>([])
-  const [loading, setLoading] = useState(false)
   const [inputText, setInputText] = useState("")
   const [sending, setSending] = useState(false)
   const [approvals, setApprovals] = useState<ApprovalItem[]>([])
@@ -154,29 +180,6 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const [showIR, setShowIR] = useState(false)
   const [runActive, setRunActive] = useState(false)
   const [stopping, setStopping] = useState(false)
-
-  // 算子权限等级 (与 ChatHeroWelcome / ToolsetTab 联动)
-  const [toolsetPreset, setToolsetPreset] = useState<"minimal" | "modeling" | "full">("modeling")
-  useEffect(() => {
-    const refreshToolset = () => {
-      api.getToolset().then((res) => {
-        if (res && res.preset) setToolsetPreset(res.preset)
-      }).catch(() => {})
-    }
-    refreshToolset()
-    window.addEventListener("wb-toolset-change", refreshToolset)
-    return () => window.removeEventListener("wb-toolset-change", refreshToolset)
-  }, [])
-  const handleToolsetPresetChange = async (preset: "minimal" | "modeling" | "full") => {
-    setToolsetPreset(preset)
-    try {
-      await api.setToolset(preset)
-      window.dispatchEvent(new CustomEvent("wb-toolset-change"))
-      toast.success(`求解模式已设为: ${preset === "minimal" ? "Ask 方案答疑" : preset === "full" ? "Build 直接建模" : "Plan 规划推演"}`)
-    } catch (e: any) {
-      toast.error("设置失败: " + e.message)
-    }
-  }
 
   // Current model selection
   const [modelsData, setModelsData] = useState<ModelsSettingsData | null>(null)
@@ -241,13 +244,58 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const [queuedMsgs, setQueuedMsgs] = useState<string[]>([])
   const [showQueuedList, setShowQueuedList] = useState(false)
   // 确认后的执行计划 spec(可编辑+Given-When-Then 验收)
-  const [planSpec, setPlanSpec] = useState<any[] | null>(null)
+  const [, setPlanSpec] = useState<any[] | null>(null)
   // 权限模式:plan只读(拦截写工具)/agent审批(默认HITL)/yolo自主(跳过审批)
   const [mode, setMode] = useState<"plan" | "agent" | "yolo">(() => {
     const saved = localStorage.getItem("wb_mode")
     return saved === "plan" || saved === "yolo" ? saved : "agent"
   })
   useEffect(() => localStorage.setItem("wb_mode", mode), [mode])
+
+  // 四档本地 Agent Harness 权限切换 (request_review / default / auto / turbo)
+  const [permissionMode, setPermissionMode] = useState<LocalPermissionMode>(() => {
+    const saved = localStorage.getItem("wb_permission_mode")
+    return saved === "request_review" || saved === "auto" || saved === "turbo" ? saved : "default"
+  })
+  useEffect(() => {
+    api
+      .getPermissionMode()
+      .then((res) => {
+        if (res?.permission_mode) {
+          setPermissionMode(res.permission_mode)
+          localStorage.setItem("wb_permission_mode", res.permission_mode)
+        }
+      })
+      .catch(() => {})
+  }, [])
+  const handlePermissionModeChange = async (next: LocalPermissionMode) => {
+    setPermissionMode(next)
+    localStorage.setItem("wb_permission_mode", next)
+    setMode(next === "request_review" ? "plan" : next === "turbo" ? "yolo" : "agent")
+    try {
+      await api.setPermissionMode(next)
+      if (runActive && sessionId) {
+        await api.setRunPermissionMode(sessionId, next)
+      }
+      const labelMap: Record<LocalPermissionMode, string> = {
+        request_review: "Requests Review（全程逐条人工审批）",
+        default: "Default（标准读写与脚本门禁）",
+        auto: "Auto（工作区自治 · 高危脚本/外部目录仍审批）",
+        turbo: "Turbo（极速全放行 · 保留组织 DENY 锁）",
+      }
+      toast.success(`权限档位已切换: ${labelMap[next]}`)
+    } catch (e: any) {
+      toast.error("权限切换失败: " + (e?.message || String(e)))
+    }
+  }
+
+  // 对话内交互式问题卡片 (多选 + 自定义文本) & 打断续跑态
+  const [questions, setQuestions] = useState<InteractiveQuestionItem[]>([])
+  const [customQuestionInputs, setCustomQuestionInputs] = useState<Record<string, string>>({})
+  const [answeringQuestionId, setAnsweringQuestionId] = useState<string | null>(null)
+  const [resumableRun, setResumableRun] = useState(false)
+  const [resumePrompt, setResumePrompt] = useState("")
+  const [resuming, setResuming] = useState(false)
   // @mention 引用(@ir/@rule/@file/@memory)+ 选中引用列表
   const [mentionOpen, setMentionOpen] = useState(false)
   const [mentionQuery, setMentionQuery] = useState("")
@@ -261,7 +309,6 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const abortRef = useRef<AbortController | null>(null)
 
   const scrollRef = useRef<HTMLDivElement | null>(null)
-  const currentPlaybookObj = PLAYBOOK_OPTIONS.find((p) => p.id === playbook) || PLAYBOOK_OPTIONS[0]
   const fileInputRef = useRef<HTMLInputElement | null>(null)
 
   // Load events
@@ -297,6 +344,16 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     }
   }
 
+  // Load interactive questions (多选/自定义输入)
+  const loadQuestions = async () => {
+    try {
+      const res = await api.getQuestions(sessionId || undefined).catch(() => [])
+      setQuestions(res.filter((q) => !q.status || q.status === "pending"))
+    } catch (e) {
+      console.error(e)
+    }
+  }
+
   // Load models config
   const loadModels = async () => {
     try {
@@ -326,18 +383,22 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     return () => window.removeEventListener("wb-models-change", refreshModels)
   }, [])
 
-  // 运行状态查询：驱动「停止运行」按钮显隐（SSE 终态/事件到达时也会即时调用，避免 10s 轮询滞后）
+  // 运行状态查询：驱动「停止/打断」与「继续恢复」按钮显隐
   const checkRunActive = async () => {
     if (!sessionId) {
       setRunActive(false)
+      setResumableRun(false)
       return
     }
     try {
       const res = await api.getActiveRun()
       const runs: any[] = res?.runs || (res?.run ? [res.run] : [])
-      setRunActive(runs.some((r) => r.active && r.session_id === sessionId))
+      const mine = runs.find((r) => r.session_id === sessionId)
+      setRunActive(Boolean(mine?.active))
+      setResumableRun(Boolean(mine && !mine.active && mine.status === "interrupted"))
     } catch {
       setRunActive(false)
+      setResumableRun(false)
     }
   }
 
@@ -346,10 +407,14 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   useEffect(() => {
     loadEvents()
     loadApprovals()
+    loadQuestions()
     loadModels()
 
     if (!sessionId) {
-      const timer = setInterval(loadApprovals, 3000)
+      const timer = setInterval(() => {
+        loadApprovals()
+        loadQuestions()
+      }, 3000)
       return () => clearInterval(timer)
     }
 
@@ -371,6 +436,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         fallbackTimer = setInterval(() => {
           loadEvents()
           loadApprovals()
+          loadQuestions()
         }, 3000)
       }
       if (!retryTimer) {
@@ -393,8 +459,11 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             setEvents((prev) =>
               prev.some((p) => p.id && p.id === ev.id) ? prev : [...prev, ev]
             )
-            // 审批请求/裁决信号：立即刷新 HITL 决策门卡片,不等 3s 轮询
+            // 审批请求/交互问题信号：立即刷新决策门卡片
             if (isApprovalSignal(ev)) loadApprovals()
+            const ct = ev.payload?.customType
+            if (ct === "interactive_question" || ct === "interactive_answer") loadQuestions()
+            if (ct === "run_interrupted" || ct === "run_resumed") checkRunActive()
           } catch {}
         }
         es.onerror = () => {
@@ -405,6 +474,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
           if (disposed) return
           loadEvents()
           checkRunActive()
+          loadQuestions()
           startFallback()
         }
       } catch {
@@ -413,7 +483,10 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     }
     connect()
 
-    const approvalTimer = setInterval(loadApprovals, 3000)
+    const approvalTimer = setInterval(() => {
+      loadApprovals()
+      loadQuestions()
+    }, 3000)
     return () => {
       disposed = true
       es?.close()
@@ -447,6 +520,67 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       toast.error("停止失败: " + e.message)
     } finally {
       setStopping(false)
+    }
+  }
+
+  const handleInterruptRun = async () => {
+    if (!sessionId || stopping) return
+    setStopping(true)
+    try {
+      await api.interruptRun(sessionId)
+      toast.info("已优雅打断当前任务：检查点已保存，可随时补充指示并继续恢复")
+      stoppedRef.current = true
+      setRunActive(false)
+      setResumableRun(true)
+      await loadQuestions()
+      await loadEvents()
+    } catch (e: any) {
+      toast.error("打断失败: " + (e?.message || String(e)))
+    } finally {
+      setStopping(false)
+    }
+  }
+
+  const handleResumeRun = async (customPrompt?: string) => {
+    if (!sessionId || resuming) return
+    setResuming(true)
+    try {
+      const promptToSend = (customPrompt ?? resumePrompt).trim()
+      await api.resumeRun(sessionId, {
+        ...(promptToSend ? { prompt: promptToSend } : {}),
+        permission_mode: permissionMode,
+      })
+      toast.success("已从上次中断检查点继续运行任务")
+      setResumePrompt("")
+      setResumableRun(false)
+      setRunActive(true)
+      await loadEvents()
+    } catch (e: any) {
+      toast.error("恢复继续失败: " + (e?.message || String(e)))
+    } finally {
+      setResuming(false)
+    }
+  }
+
+  const handleAnswerQuestion = async (
+    questionId: string,
+    payload: { selected_id?: string; custom_text?: string; cancelled?: boolean }
+  ) => {
+    setAnsweringQuestionId(questionId)
+    try {
+      await api.answerQuestion(questionId, payload)
+      setCustomQuestionInputs((prev) => {
+        const next = { ...prev }
+        delete next[questionId]
+        return next
+      })
+      toast.success("已提交决策答复，继续求解中")
+      await loadQuestions()
+      await loadEvents()
+    } catch (e: any) {
+      toast.error("提交问题答复失败: " + (e?.message || String(e)))
+    } finally {
+      setAnsweringQuestionId(null)
     }
   }
 
@@ -576,7 +710,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     // /solve 明确指令走 batch pipeline 批量求解运行（非普通对话）
     if (text.startsWith("/solve")) {
       try {
-        await api.startRun(text, playbook || "municipal_utility", mode)
+        await api.startRun(text, playbook || "municipal_utility", mode, undefined, permissionMode)
         await loadEvents()
       } catch (err: any) {
         console.error(err)
@@ -604,6 +738,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
     // 普通对话 → 流式打字机（对齐 Codex/ZCode：思考态 + 逐字正文 + 光标 + 可中断）
     setStreamingMsg({ content: "", reasoning: "" })
+    let streamedReplyText = ""
     const ctrl = new AbortController()
     abortRef.current = ctrl
     try {
@@ -611,8 +746,10 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         text,
         effectiveSessionId || undefined,
         {
-          onDelta: (t) =>
-            setStreamingMsg((prev) => (prev ? { ...prev, content: prev.content + t } : prev)),
+          onDelta: (t) => {
+            streamedReplyText += t
+            setStreamingMsg((prev) => (prev ? { ...prev, content: prev.content + t } : prev))
+          },
           onReasoning: (t) =>
             setStreamingMsg((prev) => (prev ? { ...prev, reasoning: prev.reasoning + t } : prev)),
           onUsage: (u) => setUsedTokens((prev) => prev + (u.total_tokens || u.completion_tokens || 0)),
@@ -624,11 +761,24 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         refs
       )
       // done：后端已成对落盘 user+assistant，拉真实事件替换乐观/流式态
+      let latestEvs: SessionEvent[] = []
       if (effectiveSessionId) {
-        const evs = await api.getSessionEvents(effectiveSessionId)
-        setEvents(evs)
+        latestEvs = await api.getSessionEvents(effectiveSessionId)
+        setEvents(latestEvs)
       } else {
         await loadEvents()
+      }
+      if (onAutoSyncCandidate) {
+        const lastAssistant = [...latestEvs].reverse().find((e) => e.type === "message" && e.payload?.role === "assistant")?.payload?.content
+        const candidateText = streamedReplyText || (typeof lastAssistant === "string" ? lastAssistant : "")
+        const extracted = extractMunicipalCandidateFromReply(candidateText)
+        if (extracted) {
+          if (!municipalState && mode !== "plan") {
+            void onAutoSyncCandidate(extracted, effectiveSessionId || undefined)
+          } else {
+            setPendingCandidateImport({ candidate: extracted, sessionId: effectiveSessionId || undefined })
+          }
+        }
       }
     } catch (err: any) {
       if (err?.name !== "AbortError") {
@@ -883,19 +1033,25 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     setVoiceOn(true)
   }
 
+  const containerClasses = isExpanded
+    ? "w-full flex-1 bg-background flex flex-col h-full min-h-0 select-none pt-14"
+    : floatingMode
+      ? "w-full h-full rounded-2xl border border-border/80 bg-background/95 backdrop-blur-md shadow-xl overflow-hidden flex flex-col min-h-0 select-none"
+      : "onyx-nav shrink-0 border-l border-neutral-200/80 dark:border-neutral-800 bg-card/30 flex flex-col h-full min-h-0 select-none"
+
   return (
     <div
-      style={!isExpanded ? { width: width ? `${width}px` : undefined, ...style } : style}
-      className={`${isExpanded ? "w-full flex-1" : "onyx-nav shrink-0 border-l border-neutral-200/80 dark:border-neutral-800"} bg-card/30 flex flex-col h-full min-h-0 select-none`}
+      style={!isExpanded && !floatingMode ? { width: width ? `${width}px` : undefined, ...style } : style}
+      className={containerClasses}
     >
       {/* 线程顶部信息条 */}
-      <div className="h-12 border-b border-border/70 px-3.5 flex items-center justify-between shrink-0 bg-background/50">
-        <div className="flex items-center space-x-2 min-w-0 flex-1 pr-2">
+      <div className="h-12 border-b border-border/70 px-3 flex items-center justify-between gap-1.5 shrink-0 bg-background/50 overflow-hidden">
+        <div className="flex items-center space-x-1.5 min-w-0 flex-1">
           <Bot className="h-4 w-4 text-primary shrink-0" />
           <span className="text-xs font-semibold truncate text-foreground">
             {sessionTitle}
           </span>
-          {playbook && (
+          {playbook && !floatingMode && (
             <Badge variant="secondary" className="text-[10px] px-1.5 py-0 shrink-0 font-mono">
               {playbook}
             </Badge>
@@ -904,15 +1060,26 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
         <div className="flex items-center space-x-1.5 shrink-0">
           {runActive && (
-            <button
-              onClick={handleStopRun}
-              disabled={stopping}
-              className="px-2 py-1 rounded text-[11px] font-medium text-rose-500 border border-rose-500/40 hover:bg-rose-500/10 transition-colors flex items-center gap-1"
-              title="停止当前运行（在下一个审批门处安全中止）"
-            >
-              <StopCircle className="h-3.5 w-3.5" />
-              {stopping ? "停止中" : "停止"}
-            </button>
+            <>
+              <button
+                onClick={handleInterruptRun}
+                disabled={stopping}
+                className="px-2 py-1 rounded text-[11px] font-medium text-amber-600 dark:text-amber-400 border border-amber-500/40 hover:bg-amber-500/10 transition-colors flex items-center gap-1"
+                title="优雅打断当前任务并保留检查点，支持随时续跑"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                打断
+              </button>
+              <button
+                onClick={handleStopRun}
+                disabled={stopping}
+                className="px-2 py-1 rounded text-[11px] font-medium text-rose-500 border border-rose-500/40 hover:bg-rose-500/10 transition-colors flex items-center gap-1"
+                title="停止当前运行（在下一个审批门处安全中止）"
+              >
+                <StopCircle className="h-3.5 w-3.5" />
+                {stopping ? "停止中" : "停止"}
+              </button>
+            </>
           )}
 
           {/* IR 查看切换按钮（对话模式下呈现；IR 模式由卡片内单一返回按钮控制） */}
@@ -976,6 +1143,18 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               ) : (
                 <Maximize2 className="h-3.5 w-3.5" />
               )}
+            </button>
+          )}
+          {onCollapseChat && !isExpanded && (
+            <button
+              type="button"
+              onClick={onCollapseChat}
+              className="inline-flex items-center gap-1 px-1.5 py-1 rounded-lg text-[11px] font-medium text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
+              title="收起对话卡片"
+              aria-label="收起对话卡片"
+            >
+              <PanelRightClose className="h-3.5 w-3.5" />
+              {!runActive && <span className="hidden sm:inline">收起</span>}
             </button>
           )}
         </div>
@@ -1490,8 +1669,305 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                 </div>
               </div>
             ))}
+
+            {/* 对话内交互式选项与自定义文本输入问题卡片 (Interactive Questions) */}
+            {questions.map((q) => {
+              const qId = q.question_id || q.id
+              const customVal = customQuestionInputs[qId] || ""
+              const busyQ = answeringQuestionId === qId
+              return (
+                <div
+                  key={qId}
+                  className="p-3.5 rounded-xl border border-sky-500/40 bg-sky-500/5 space-y-2.5 text-xs shadow-sm"
+                >
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center space-x-2">
+                      <MessageSquare className="h-4 w-4 text-sky-500" />
+                      <span className="font-semibold text-foreground">{q.title}</span>
+                    </div>
+                    <Badge className="bg-sky-500/15 text-sky-600 dark:text-sky-400 border-sky-500/30 text-[10px]">
+                      待选择确认
+                    </Badge>
+                  </div>
+                  <p className="text-muted-foreground leading-relaxed">{q.prompt}</p>
+                  {q.options && q.options.length > 0 && (
+                    <div className="flex flex-col gap-1.5">
+                      {q.options.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={busyQ}
+                          onClick={() => handleAnswerQuestion(qId, { selected_id: opt.id })}
+                          className={`text-left px-3 py-2 rounded-lg border transition-colors cursor-pointer ${
+                            opt.recommended
+                              ? "border-sky-500/50 bg-sky-500/10 hover:bg-sky-500/20"
+                              : "border-border/70 bg-background/70 hover:bg-muted/60"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between font-medium text-foreground">
+                            <span>{opt.label}</span>
+                            {opt.recommended && (
+                              <span className="text-[10px] text-sky-600 dark:text-sky-400 font-mono">
+                                推荐
+                              </span>
+                            )}
+                          </div>
+                          {opt.description && (
+                            <div className="text-[11px] text-muted-foreground mt-0.5">{opt.description}</div>
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {q.allow_custom !== false && (
+                    <div className="flex items-center gap-2 pt-1">
+                      <input
+                        type="text"
+                        value={customVal}
+                        onChange={(e) =>
+                          setCustomQuestionInputs((prev) => ({ ...prev, [qId]: e.target.value }))
+                        }
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && customVal.trim()) {
+                            e.preventDefault()
+                            handleAnswerQuestion(qId, { custom_text: customVal })
+                          }
+                        }}
+                        placeholder={q.custom_placeholder || "或输入自定义数值/意见..."}
+                        className="flex-1 h-7 px-2.5 rounded-lg border border-border/70 bg-background text-xs outline-none focus:border-sky-500"
+                      />
+                      <Button
+                        size="sm"
+                        disabled={busyQ || !customVal.trim()}
+                        onClick={() => handleAnswerQuestion(qId, { custom_text: customVal })}
+                        className="h-7 px-3 text-xs bg-sky-600 hover:bg-sky-700 text-white"
+                      >
+                        提交自定义
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              )
+            })}
           </>
         )}
+
+        {/* Pending Candidate JSON Import Confirmation Banner (prevents accidental overwrite) */}
+        {pendingCandidateImport && onAutoSyncCandidate && (
+          <div className="p-3 rounded-xl border border-sky-500/45 bg-sky-500/[0.06] space-y-2 shadow-sm text-xs">
+            <div className="font-semibold text-sky-700 dark:text-sky-300">
+              检测到回复中包含市政管网 JSON 候选
+            </div>
+            <p className="text-[11px] text-muted-foreground leading-relaxed">
+              {municipalState
+                ? `当前会话已有已保存设计（版本 ${municipalState.revision}），直接导入将覆盖当前参数并使旧确认失效。`
+                : "当前为只读规划模式，是否将该管网候选导入 3D 视口与合规校核？"}
+            </p>
+            <div className="flex items-center gap-2">
+              <Button
+                size="sm"
+                className="h-7 text-[11px] bg-primary text-primary-foreground"
+                onClick={async () => {
+                  const pending = pendingCandidateImport
+                  setPendingCandidateImport(null)
+                  await onAutoSyncCandidate(pending.candidate, pending.sessionId)
+                }}
+              >
+                确认导入 3D 与校核
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 text-[11px]"
+                onClick={() => setPendingCandidateImport(null)}
+              >
+                忽略
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {/* Municipal Inline Approval Gate & Conflict Summary Card */}
+        {municipalState && (() => {
+          const summary = extractMunicipalProblems(municipalState)
+          const executable = !!municipalState.validation?.executable
+          const deliveryStatus = municipalState.delivery?.status
+          const confirmed = !!municipalState.confirmation
+          const previousVwDelivery = [...(municipalState.history || []), municipalState.delivery]
+            .filter((item: any) => item?.host === "vectorworks" && item?.revision === municipalState.revision && item?.status)
+            .at(-1)
+          const retryVwDelivery = ["failed", "interrupted"].includes(previousVwDelivery?.status || "")
+
+          if (!executable && summary.items.length > 0) {
+            return (
+              <div className="p-3 rounded-xl border border-amber-500/45 bg-amber-500/[0.06] space-y-2 shadow-sm text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-amber-700 dark:text-amber-300">
+                    管网阻塞门禁 · {summary.items.length} 项待处理
+                  </span>
+                  <span className="text-[10px] font-mono text-muted-foreground">v{municipalState.revision}</span>
+                </div>
+                <div className="space-y-1">
+                  {summary.items.slice(0, 2).map((prob) => (
+                    <button
+                      key={prob.id}
+                      type="button"
+                      onClick={() => prob.objectIds[0] && onFocusObject?.(prob.objectIds[0])}
+                      className="w-full text-left rounded-md px-2 py-1 bg-background/70 hover:bg-background border border-border/60 transition-colors"
+                    >
+                      <div className="font-medium truncate">{prob.title}</div>
+                      <div className="text-[11px] text-muted-foreground truncate">{prob.detail}</div>
+                    </button>
+                  ))}
+                </div>
+                <div className="flex flex-wrap gap-2 pt-0.5">
+                  {onAutoRefine && (
+                    <Button
+                      size="sm"
+                      className="h-7 text-[11px] bg-primary text-primary-foreground"
+                      disabled={exportingGate || autoRefining}
+                      onClick={() => { void onAutoRefine() }}
+                    >
+                      {autoRefining ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : <Sparkles className="h-3 w-3 mr-1" />}
+                      {autoRefining ? "自愈中..." : "CEGIS 自愈"}
+                    </Button>
+                  )}
+                  {onJumpToView && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-7 text-[11px]"
+                      onClick={() => onJumpToView("review")}
+                    >
+                      复核与导出
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )
+          }
+          if (executable && !deliveryStatus) {
+            return (
+              <div className="p-3 rounded-xl border border-amber-500/45 bg-amber-500/[0.06] space-y-2 shadow-sm text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-foreground">
+                    {confirmed ? "审批门 · 已人工确认，可导出至 Vectorworks" : "审批门 · 待人工复核后导出"}
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-semibold">PASS</span>
+                </div>
+                <p className="text-[11px] text-muted-foreground leading-relaxed">
+                  {confirmed
+                    ? `版本 ${municipalState.revision} 已通过人工确认，将创建 ${municipalState.candidate?.segments?.length || 0} 段直管实体与 ${municipalState.candidate?.nodes?.length || 0} 座检查井示意对象，并执行 IFC4X3 / IDS 闭环校验。`
+                    : `版本 ${municipalState.revision} 确定性规则已通过。请前往「复核与导出」核对未检查范围与视觉结果并勾选人工确认后再执行宿主导出。`}
+                </p>
+                {confirmed && confirmHostExport ? (
+                  <div className="rounded-lg border border-border bg-background/90 p-2 space-y-2">
+                    <p className="text-[11px] text-muted-foreground leading-relaxed">
+                      执行前需确认：Vectorworks 已启动并加载 runner、当前为空白文档且单位为米；仅支持直管网格实体且闭合性无法在宿主读回验证。
+                      {retryVwDelivery ? " 前次导出未完成，请先核对宿主文档后再重新执行。" : ""}
+                    </p>
+                    <div className="flex items-center gap-2">
+                      {onQuickExportVectorworks && (
+                        <Button
+                          size="sm"
+                          disabled={exportingGate}
+                          onClick={async () => {
+                            setExportingGate(true)
+                            try {
+                              await onQuickExportVectorworks(
+                                retryVwDelivery && previousVwDelivery?.execution_id
+                                  ? { retryOf: previousVwDelivery.execution_id }
+                                  : undefined
+                              )
+                              setConfirmHostExport(false)
+                            } finally {
+                              setExportingGate(false)
+                            }
+                          }}
+                          className="h-7 text-[11px] bg-primary hover:bg-primary/90 text-primary-foreground"
+                        >
+                          {exportingGate ? "正在导出..." : retryVwDelivery ? "已核对宿主，重新执行" : "确认执行导出"}
+                        </Button>
+                      )}
+                      <Button size="sm" variant="ghost" className="h-7 text-[11px]" onClick={() => setConfirmHostExport(false)}>
+                        取消
+                      </Button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    {confirmed && onQuickExportVectorworks ? (
+                      <Button
+                        size="sm"
+                        disabled={exportingGate}
+                        onClick={() => setConfirmHostExport(true)}
+                        className="h-7 text-[11px] bg-primary hover:bg-primary/90 text-primary-foreground"
+                      >
+                        导出至 Vectorworks
+                      </Button>
+                    ) : null}
+                    {onJumpToView && (
+                      <Button
+                        size="sm"
+                        variant={confirmed ? "outline" : "default"}
+                        className="h-7 text-[11px]"
+                        onClick={() => onJumpToView("review")}
+                      >
+                        {confirmed ? "查看复核台账" : "前往复核并确认"}
+                      </Button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )
+          }
+          if (deliveryStatus) {
+            const isOk = deliveryStatus === "completed"
+            const isFailed = deliveryStatus === "failed" || deliveryStatus === "interrupted"
+            const cardCls = isOk
+              ? "border-emerald-500/35 bg-emerald-500/[0.05]"
+              : isFailed
+              ? "border-rose-500/40 bg-rose-500/[0.06]"
+              : "border-amber-500/40 bg-amber-500/[0.06]"
+            const titleCls = isOk
+              ? "text-emerald-700 dark:text-emerald-300"
+              : isFailed
+              ? "text-rose-700 dark:text-rose-300"
+              : "text-amber-700 dark:text-amber-300"
+            const statusLabel =
+              deliveryStatus === "completed"
+                ? "已导出与验证"
+                : deliveryStatus === "partial"
+                ? "部分完成（见回执分层）"
+                : deliveryStatus === "running"
+                ? "宿主执行中..."
+                : deliveryStatus === "interrupted"
+                ? "执行中断"
+                : "导出失败"
+            const detailLine =
+              isFailed
+                ? municipalState.delivery?.error || municipalState.delivery?.receipt?.errors?.join("；") || "宿主执行未完成，请前往复核页核对"
+                : `IFC4X3：${municipalState.delivery?.receipt?.ifc?.status || "未生成或待检查"}`
+            return (
+              <div className={`p-2.5 rounded-xl border flex items-center justify-between gap-2 text-xs ${cardCls}`}>
+                <div className="min-w-0">
+                  <div className={`font-semibold ${titleCls}`}>
+                    交付状态 · {statusLabel}
+                  </div>
+                  <div className="text-[11px] text-muted-foreground truncate">
+                    {detailLine}
+                  </div>
+                </div>
+                {onJumpToView && (
+                  <Button size="sm" variant="outline" className="h-7 text-[11px] shrink-0" onClick={() => onJumpToView("review")}>
+                    查看回执
+                  </Button>
+                )}
+              </div>
+            )
+          }
+          return null
+        })()}
       </div>
 
       {/* 底部输入器 Composer (统一贴底对话框，对齐图二与图一环境条) */}
@@ -1583,14 +2059,55 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                 {activityText || "工程求解器运算中..."}
               </span>
             </div>
-            <button
-              type="button"
-              onClick={handleStopAll}
-              className="text-[11px] font-medium text-rose-500 hover:text-rose-600 bg-rose-500/10 hover:bg-rose-500/20 px-2 py-0.5 rounded-md transition-colors cursor-pointer"
-              title="打断中止"
+            <div className="flex items-center gap-1.5">
+              {runActive && (
+                <button
+                  type="button"
+                  onClick={handleInterruptRun}
+                  className="text-[11px] font-medium text-amber-600 dark:text-amber-400 hover:bg-amber-500/20 bg-amber-500/10 px-2 py-0.5 rounded-md transition-colors cursor-pointer"
+                  title="优雅打断并保留检查点"
+                >
+                  打断保留
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleStopAll}
+                className="text-[11px] font-medium text-rose-500 hover:text-rose-600 bg-rose-500/10 hover:bg-rose-500/20 px-2 py-0.5 rounded-md transition-colors cursor-pointer"
+                title="打断中止"
+              >
+                打断中止
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* 运行被打断后的无缝续跑横幅 (Interrupt & Resume) */}
+        {!sending && !runActive && resumableRun && sessionId && (
+          <div className="rounded-xl border border-amber-500/40 bg-amber-500/5 px-3 py-2 flex items-center gap-2 text-xs">
+            <RotateCcw className="h-3.5 w-3.5 text-amber-500 shrink-0" />
+            <span className="text-foreground font-medium shrink-0">已中断并保存检查点</span>
+            <input
+              type="text"
+              value={resumePrompt}
+              onChange={(e) => setResumePrompt(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault()
+                  handleResumeRun()
+                }
+              }}
+              placeholder="可选：补充继续指示（留空则直接接续上次检查点）..."
+              className="flex-1 h-7 px-2 rounded-md border border-border/60 bg-background text-xs outline-none focus:border-amber-500"
+            />
+            <Button
+              size="sm"
+              disabled={resuming}
+              onClick={() => handleResumeRun()}
+              className="h-7 px-2.5 text-xs bg-amber-600 hover:bg-amber-700 text-white shrink-0"
             >
-              打断中止
-            </button>
+              {resuming ? "恢复中..." : "继续上次任务"}
+            </Button>
           </div>
         )}
 
@@ -1731,8 +2248,45 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               </button>
             </div>
 
-            {/* 右侧：模型选择器 + 发送/停止按钮 (宽敞排布、纯净优雅、永不挤折行) */}
+            {/* 右侧：四档本地权限切换 + 模型选择器 + 发送/停止按钮 */}
             <div className="flex items-center gap-1.5 shrink-0">
+              {/* 四档本地运行权限切换 (Review / Default / Auto / Turbo) */}
+              <div
+                className="inline-flex items-center rounded-lg border border-border/60 bg-muted/30 p-0.5 text-[10px]"
+                title="本地 Harness 权限档位切换：Review(全程审批) / Default(标准) / Auto(工作区自治) / Turbo(极速)"
+              >
+                {(
+                  [
+                    { id: "request_review", label: "Review" },
+                    { id: "default", label: "Default" },
+                    { id: "auto", label: "Auto" },
+                    { id: "turbo", label: "Turbo" },
+                  ] as Array<{ id: LocalPermissionMode; label: string }>
+                ).map((item) => {
+                  const active = permissionMode === item.id
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => handlePermissionModeChange(item.id)}
+                      className={`px-1.5 py-0.5 rounded-md transition-colors cursor-pointer font-medium ${
+                        active
+                          ? item.id === "turbo"
+                            ? "bg-rose-500/20 text-rose-600 dark:text-rose-300"
+                            : item.id === "auto"
+                            ? "bg-emerald-500/20 text-emerald-700 dark:text-emerald-300"
+                            : item.id === "request_review"
+                            ? "bg-amber-500/20 text-amber-700 dark:text-amber-300"
+                            : "bg-background text-foreground shadow-2xs"
+                          : "text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  )
+                })}
+              </div>
+
               {/* 模型+思考+上下文 三合一选择器 */}
               <ModelPicker
                 modelsData={modelsData}

@@ -6,9 +6,6 @@ import {
   Maximize2,
   Minimize2,
   FileCode,
-  Send,
-  HelpCircle,
-  Play,
   CornerDownLeft,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -33,6 +30,7 @@ interface BottomTerminalPanelProps {
   sessionId?: string | null
   running?: boolean
   sessionTitle?: string
+  embedded?: boolean
 }
 
 /**
@@ -44,7 +42,7 @@ export const BottomTerminalPanel: React.FC<BottomTerminalPanelProps> = ({
   onClose,
   sessionId,
   running = false,
-  sessionTitle,
+  embedded = false,
 }) => {
   const [activeTab, setActiveTab] = useState<"terminal" | "output">("terminal")
   const [isMaximized, setIsMaximized] = useState(false)
@@ -266,47 +264,47 @@ export const BottomTerminalPanel: React.FC<BottomTerminalPanelProps> = ({
 
   return (
     <div
-      className={`w-full shrink-0 border-t border-border/80 bg-zinc-950 text-zinc-100 flex flex-col select-none font-mono shadow-inner z-20 transition-all duration-200 ${
-        isMaximized ? "h-[420px]" : "h-60"
+      className={`w-full shrink-0 bg-zinc-950 text-zinc-100 flex flex-col select-none font-mono shadow-inner z-20 transition-all duration-200 ${
+        embedded ? "h-full border-0" : isMaximized ? "h-[420px] border-t border-border/80" : "h-60 border-t border-border/80"
       }`}
     >
       {/* 1. 顶栏 Header: VS Code 经典 Tab 导航与右侧操作按钮 */}
-      <div className="h-8 px-2.5 border-b border-zinc-800 bg-zinc-900/90 flex items-center justify-between shrink-0">
+      <div className="h-8 px-2 border-b border-zinc-800 bg-zinc-900/90 flex items-center justify-between gap-1 shrink-0 overflow-hidden">
         {/* 左侧 Tabs 切换 */}
-        <div className="flex items-center space-x-1">
+        <div className="flex items-center space-x-1 min-w-0">
           <button
             type="button"
             onClick={() => setActiveTab("terminal")}
-            className={`flex items-center gap-1.5 px-2.5 py-1 text-xs rounded transition-all font-sans font-medium ${
+            className={`flex items-center gap-1 px-2 py-1 text-[11px] rounded transition-all font-sans font-medium whitespace-nowrap ${
               activeTab === "terminal"
-                ? "bg-zinc-800 text-white shadow-xs"
+                ? "bg-zinc-800 text-white shadow-sm"
                 : "text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/50"
             }`}
           >
-            <TermIcon className="h-3 w-3 text-emerald-400" />
-            <span>终端 (Terminal)</span>
+            <TermIcon className="h-3 w-3 text-emerald-400 shrink-0" />
+            <span>{embedded ? "终端" : "终端 (Terminal)"}</span>
           </button>
 
           <button
             type="button"
             onClick={() => setActiveTab("output")}
-            className={`flex items-center gap-1.5 px-2.5 py-1 text-xs rounded transition-all font-sans font-medium ${
+            className={`flex items-center gap-1 px-2 py-1 text-[11px] rounded transition-all font-sans font-medium whitespace-nowrap ${
               activeTab === "output"
-                ? "bg-zinc-800 text-white shadow-xs"
+                ? "bg-zinc-800 text-white shadow-sm"
                 : "text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/50"
             }`}
           >
-            <FileCode className="h-3 w-3 text-sky-400" />
-            <span>输出 (Output)</span>
-            <span className="px-1 py-0.2 rounded text-[10px] bg-zinc-800 text-zinc-400 font-mono">
+            <FileCode className="h-3 w-3 text-sky-400 shrink-0" />
+            <span>{embedded ? "日志" : "输出 (Output)"}</span>
+            <span className="px-1 py-0.5 rounded text-[10px] leading-none bg-zinc-800 text-zinc-400 font-mono">
               {outputLines.length}
             </span>
           </button>
 
           {running && (
-            <span className="ml-2 px-1.5 py-0.2 rounded text-[10px] bg-amber-500/15 text-amber-400 border border-amber-500/30 flex items-center gap-1 font-sans">
-              <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
-              任务运行中 · 支持实时纠偏
+            <span className="ml-1 px-1.5 py-0.5 rounded text-[10px] leading-none bg-amber-500/15 text-amber-400 border border-amber-500/30 flex items-center gap-1 font-sans truncate">
+              <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse shrink-0" />
+              <span className="truncate">{embedded ? "运行中" : "任务运行中 · 支持实时纠偏"}</span>
             </span>
           )}
         </div>
@@ -327,25 +325,29 @@ export const BottomTerminalPanel: React.FC<BottomTerminalPanelProps> = ({
             <span className="hidden md:inline font-sans">清空</span>
           </Button>
 
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => setIsMaximized(!isMaximized)}
-            className="h-6 w-6 p-0 text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 rounded"
-            title={isMaximized ? "还原面板高度" : "最大化面板高度"}
-          >
-            {isMaximized ? <Minimize2 className="h-3 w-3" /> : <Maximize2 className="h-3 w-3" />}
-          </Button>
+          {!embedded && (
+            <>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setIsMaximized(!isMaximized)}
+                className="h-6 w-6 p-0 text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 rounded"
+                title={isMaximized ? "还原面板高度" : "最大化面板高度"}
+              >
+                {isMaximized ? <Minimize2 className="h-3 w-3" /> : <Maximize2 className="h-3 w-3" />}
+              </Button>
 
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={onClose}
-            className="h-6 w-6 p-0 text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 rounded"
-            title="收起底部面板"
-          >
-            <X className="h-3.5 w-3.5" />
-          </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={onClose}
+                className="h-6 w-6 p-0 text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 rounded"
+                title="收起底部面板"
+              >
+                <X className="h-3.5 w-3.5" />
+              </Button>
+            </>
+          )}
         </div>
       </div>
 
@@ -419,7 +421,7 @@ export const BottomTerminalPanel: React.FC<BottomTerminalPanelProps> = ({
                   : "输入工程指令、斜杠命令 (如 /solve, /scad, /vision, help) 或按回车执行..."
               }
               className="flex-1 bg-transparent border-none outline-none font-mono text-[11.5px] text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:ring-0 p-0"
-              autoFocus
+              autoFocus={!embedded}
             />
 
             <Button

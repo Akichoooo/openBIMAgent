@@ -242,6 +242,43 @@ export interface ModelsSettingsData {
   current: string
 }
 
+export type LocalPermissionMode = "request_review" | "default" | "auto" | "turbo"
+
+export interface InteractiveQuestionOption {
+  id: string
+  label: string
+  description?: string
+  recommended?: boolean
+  value?: any
+}
+
+export interface InteractiveQuestionItem {
+  id: string
+  question_id: string
+  session_id: string
+  title: string
+  prompt: string
+  category?: string
+  options: InteractiveQuestionOption[]
+  allow_custom?: boolean
+  custom_placeholder?: string
+  default_option_id?: string | null
+  metadata?: Record<string, any>
+  status?: string
+  requested_at?: string
+}
+
+export interface ProjectConstraintsResponse {
+  status: string
+  constraints: Record<string, any>
+  enforcement_status?: "active_deterministic_solver" | "stored_no_active_solver" | string
+  effective_limits?: Record<string, any>
+  relaxations?: Array<Record<string, any>>
+  requires_confirmation?: boolean
+  choice_questions?: InteractiveQuestionItem[]
+  human_experience_overrides?: Array<Record<string, any>>
+}
+
 export interface ApprovalItem {
   id: string
   operation: string
@@ -651,6 +688,10 @@ async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
 }
 
 export const api = {
+  authHeaders(): Record<string, string> {
+    return getHeaders()
+  },
+
   // Sessions
   async listSessions(): Promise<SessionItem[]> {
     const res = await request<any>("/api/v1/sessions")
@@ -745,7 +786,8 @@ export const api = {
     brief: string,
     playbook?: string,
     mode?: string,
-    workspaceId?: string
+    workspaceId?: string,
+    permissionMode?: LocalPermissionMode
   ): Promise<any> {
     return request("/api/v1/runs", {
       method: "POST",
@@ -755,6 +797,7 @@ export const api = {
         playbook,
         ...(mode ? { mode } : {}),
         ...(workspaceId ? { workspace_id: workspaceId } : {}),
+        ...(permissionMode ? { permission_mode: permissionMode } : {}),
       }),
     })
   },
@@ -768,6 +811,36 @@ export const api = {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({}),
+    })
+  },
+
+  async interruptRun(sessionId: string): Promise<any> {
+    return request(`/api/v1/runs/${sessionId}/interrupt`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    })
+  },
+
+  async resumeRun(
+    sessionId: string,
+    payload?: { prompt?: string; permission_mode?: LocalPermissionMode }
+  ): Promise<any> {
+    return request(`/api/v1/runs/${sessionId}/resume`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload || {}),
+    })
+  },
+
+  async setRunPermissionMode(
+    sessionId: string,
+    permissionMode: LocalPermissionMode
+  ): Promise<any> {
+    return request(`/api/v1/runs/${sessionId}/permission_mode`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ permission_mode: permissionMode }),
     })
   },
 
@@ -874,8 +947,13 @@ export const api = {
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
   },
 
-  async municipalAction(sessionId: string, action: string, body: Record<string, any>): Promise<{ state: MunicipalState }> {
+  async municipalAction(sessionId: string, action: string, body: Record<string, any>): Promise<{ state: MunicipalState; auto_refine?: Record<string, any> }> {
     return request(`/api/v1/municipal/${encodeURIComponent(sessionId)}/${action}`, { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+  },
+
+  async autoRefineMunicipal(sessionId: string, body: Record<string, any>): Promise<{ state: MunicipalState; auto_refine?: Record<string, any> }> {
+    return request(`/api/v1/municipal/${encodeURIComponent(sessionId)}/auto-refine`, { method: "POST",
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
   },
 
@@ -1247,5 +1325,71 @@ export const api = {
   // Audit 审计日志(安全操作留痕,倒序)
   async getAudit(tail = 100): Promise<{ items: any[] }> {
     return request(`/api/v1/audit?tail=${tail}`)
+  },
+
+  async reportAudit(payload: {
+    action: string
+    detail?: Record<string, any>
+    result?: string
+  }): Promise<any> {
+    return request("/api/v1/audit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    })
+  },
+
+  // Interactive Questions (多选 + 自定义文本输入)
+  async getQuestions(sessionId?: string): Promise<InteractiveQuestionItem[]> {
+    const q = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : ""
+    const res = await request<any>(`/api/v1/questions${q}`)
+    return res.items || res.questions || []
+  },
+
+  async answerQuestion(
+    questionId: string,
+    payload: { selected_id?: string; custom_text?: string; cancelled?: boolean }
+  ): Promise<any> {
+    return request(`/api/v1/questions/${encodeURIComponent(questionId)}/answer`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    })
+  },
+
+  // Local Permission Mode (4 档权限: request_review / default / auto / turbo)
+  async getPermissionMode(): Promise<{
+    permission_mode: LocalPermissionMode
+    meta?: Record<string, any>
+    modes?: Array<Record<string, any>>
+  }> {
+    return request("/api/v1/settings/permissions")
+  },
+
+  async setPermissionMode(permissionMode: LocalPermissionMode): Promise<any> {
+    return request("/api/v1/settings/permissions", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ permission_mode: permissionMode }),
+    })
+  },
+
+  // Project Constraints Overlay (市政约束后端同步与经验冲突抉择)
+  async getConstraints(): Promise<ProjectConstraintsResponse> {
+    return request<ProjectConstraintsResponse>("/api/v1/settings/constraints")
+  },
+
+  async saveConstraints(payload: Record<string, any>): Promise<ProjectConstraintsResponse> {
+    return request<ProjectConstraintsResponse>("/api/v1/settings/constraints", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    })
+  },
+
+  async resetConstraints(): Promise<ProjectConstraintsResponse> {
+    return request<ProjectConstraintsResponse>("/api/v1/settings/constraints", {
+      method: "DELETE",
+    })
   },
 }

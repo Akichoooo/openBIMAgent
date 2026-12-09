@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react"
+import React, { useCallback, useEffect, useRef, useState } from "react"
 import { api, type MunicipalState, type MunicipalVisionConfig, type MunicipalVisualIssue, type MunicipalVisualReport } from "@/services/api"
 import { Button } from "@/components/ui/button"
 import { LockKeyhole, UnlockKeyhole, Plus, Trash2, ChevronDown, ChevronUp } from "lucide-react"
@@ -21,6 +21,50 @@ function focusParameter(path: string) {
   const input = document.getElementsByName(path)[0] as HTMLInputElement | undefined
   input?.scrollIntoView({ block: "center", behavior: "smooth" })
   input?.focus()
+}
+
+function stateSignature(s: MunicipalState | null | undefined): string {
+  if (!s) return ""
+  return [
+    s.revision,
+    s.candidate_sha256 || "",
+    s.locks?.length ?? 0,
+    s.proposal?.proposal_id || "",
+    s.confirmation?.revision ?? "",
+    s.visual?.status || "",
+    s.visual?.revision ?? "",
+    s.delivery?.status || "",
+    s.history?.length ?? 0,
+  ].join(":")
+}
+
+function AuthPreviewImage({ src, alt, className }: { src: string; alt: string; className?: string }) {
+  const canAuthFetch =
+    typeof (api as any)?.authHeaders === "function" &&
+    typeof fetch === "function" &&
+    typeof URL.createObjectURL === "function"
+  const [loaded, setLoaded] = useState<{ src: string; url: string } | null>(null)
+
+  useEffect(() => {
+    if (!canAuthFetch) return
+    let active = true
+    let created = ""
+    fetch(src, { headers: (api as any).authHeaders() })
+      .then((resp) => (resp.ok ? resp.blob() : null))
+      .then((blob) => {
+        if (!active || !blob) return
+        created = URL.createObjectURL(blob)
+        setLoaded({ src, url: created })
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+      if (created) URL.revokeObjectURL(created)
+    }
+  }, [src, canAuthFetch])
+
+  const displaySrc = !canAuthFetch ? src : loaded?.src === src ? loaded.url : undefined
+  return <img className={className} src={displaySrc} alt={alt} />
 }
 
 function visualFailureGuidance(report: MunicipalVisualReport, config: MunicipalVisionConfig | null): string {
@@ -143,9 +187,31 @@ function emptyCandidate(sessionId: string) {
   }
 }
 
-export function MunicipalWorkbench({ sessionId, sourceIr, onModelChange }: { sessionId: string | null; sourceIr?: any; onModelChange: (ir: any) => void }) {
-  const [state, setState] = useState<MunicipalState | null>(null)
-  const [draft, setDraft] = useState<Record<string, any> | null>(null)
+export function MunicipalWorkbench({
+  sessionId,
+  sourceIr,
+  onModelChange,
+  variant = "inline",
+  onLocateObject,
+  externalState,
+  externalLoaded,
+  onStateChange,
+}: {
+  sessionId: string | null
+  sourceIr?: any
+  onModelChange: (ir: any) => void
+  variant?: "inline" | "tab"
+  onLocateObject?: (objectId: string) => void
+  externalState?: MunicipalState | null
+  externalLoaded?: boolean
+  onStateChange?: (state: MunicipalState) => void
+}) {
+  const controlled = externalState !== undefined
+  const [state, setState] = useState<MunicipalState | null>(() => (controlled ? externalState : null))
+  const [draft, setDraft] = useState<Record<string, any> | null>(() =>
+    controlled && externalState ? structuredClone(externalState.candidate) : null
+  )
+  const [pendingExternalState, setPendingExternalState] = useState<MunicipalState | null>(null)
   const [open, setOpen] = useState(true)
   const [busy, setBusy] = useState("")
   const [error, setError] = useState("")
@@ -155,33 +221,111 @@ export function MunicipalWorkbench({ sessionId, sourceIr, onModelChange }: { ses
   const [exportHost, setExportHost] = useState<"vectorworks" | "blender" | "">("")
   const [visionConfig, setVisionConfig] = useState<MunicipalVisionConfig | null>(null)
   const currentSession = useRef(sessionId)
-  currentSession.current = sessionId
   const modelCallback = useRef(onModelChange)
-  modelCallback.current = onModelChange
+  const stateChangeCallback = useRef(onStateChange)
+  const dirtyRef = useRef(dirty)
+  const lastExternalSigRef = useRef<string>(
+    controlled && externalState ? stateSignature(externalState) : ""
+  )
 
-  function accept(next: MunicipalState) {
-    setState(next); setDraft(structuredClone(next.candidate)); setDirty(false); setReviewed(false); setExportHost("")
-    modelCallback.current(next.validation.compiled_ir ? { ...next.validation.compiled_ir, preview_collision_context: next.candidate.collision_context } : null)
-    window.dispatchEvent(new CustomEvent("municipal-updated", { detail: { sessionId: next.session_id, state: next } }))
-  }
+  useEffect(() => {
+    currentSession.current = sessionId
+    modelCallback.current = onModelChange
+    stateChangeCallback.current = onStateChange
+    dirtyRef.current = dirty
+  })
 
-  async function load() {
+  const accept = useCallback((next: MunicipalState, emit = true) => {
+    setState(next)
+    setDraft(structuredClone(next.candidate))
+    setPendingExternalState(null)
+    setDirty(false)
+    setReviewed(false)
+    setExportHost("")
+    lastExternalSigRef.current = stateSignature(next)
+    modelCallback.current(
+      next.validation.compiled_ir
+        ? { ...next.validation.compiled_ir, preview_collision_context: next.candidate.collision_context }
+        : null
+    )
+    if (emit) {
+      if (stateChangeCallback.current) {
+        stateChangeCallback.current(next)
+      } else {
+        window.dispatchEvent(new CustomEvent("municipal-updated", { detail: { sessionId: next.session_id, state: next } }))
+      }
+    }
+  }, [])
+
+  const load = useCallback(async () => {
     if (!sessionId) return
     const sid = sessionId
-    setBusy("加载任务"); setError("")
+    setBusy("加载任务")
+    setError("")
     try {
       const result = await api.getMunicipal(sid)
       if (currentSession.current !== sid) return
       if (result.state) accept(result.state)
-      else { setState(null); setDraft(emptyCandidate(sid)); setDirty(true) }
-    } catch (e: any) { if (currentSession.current === sid) setError(e.message) }
-    finally { if (currentSession.current === sid) setBusy("") }
-  }
+      else {
+        setState(null)
+        setDraft(emptyCandidate(sid))
+        setPendingExternalState(null)
+        setDirty(true)
+      }
+    } catch (e: any) {
+      if (currentSession.current === sid) setError(e.message)
+    } finally {
+      if (currentSession.current === sid) setBusy("")
+    }
+  }, [sessionId, accept])
 
+  // Standalone mode (used by unit tests / inline usage without parent-managed state)
   useEffect(() => {
-    setState(null); setDraft(null); setDirty(false); setReviewed(false); setError(""); setExportHost("")
-    void load()
-  }, [sessionId])
+    if (controlled) return
+    const timer = window.setTimeout(() => {
+      setState(null)
+      setDraft(null)
+      setPendingExternalState(null)
+      setDirty(false)
+      setReviewed(false)
+      setError("")
+      setExportHost("")
+      void load()
+    }, 0)
+    return () => window.clearTimeout(timer)
+  }, [controlled, sessionId, load])
+
+  // Controlled mode: synchronize parent-owned MunicipalState without wiping unsaved dirty edits
+  useEffect(() => {
+    if (!controlled) return
+    if (externalState) {
+      const sig = stateSignature(externalState)
+      if (sig === lastExternalSigRef.current) return
+      if (dirtyRef.current) {
+        const timer = window.setTimeout(() => setPendingExternalState(externalState), 0)
+        return () => window.clearTimeout(timer)
+      }
+      lastExternalSigRef.current = sig
+      const timer = window.setTimeout(() => {
+        setState(externalState)
+        setDraft(structuredClone(externalState.candidate))
+        setPendingExternalState(null)
+        setDirty(false)
+        setReviewed(false)
+        setExportHost("")
+      }, 0)
+      return () => window.clearTimeout(timer)
+    }
+    if (externalLoaded && sessionId) {
+      const timer = window.setTimeout(() => {
+        setState(null)
+        setPendingExternalState(null)
+        setDraft((prev) => prev ?? emptyCandidate(sessionId))
+        setDirty((prev) => prev || true)
+      }, 0)
+      return () => window.clearTimeout(timer)
+    }
+  }, [controlled, externalState, externalLoaded, sessionId])
 
   useEffect(() => {
     let active = true
@@ -193,9 +337,25 @@ export function MunicipalWorkbench({ sessionId, sourceIr, onModelChange }: { ses
 
   useEffect(() => {
     const expand = () => setOpen(true)
+    const onExternalState = (e: Event) => {
+      if (controlled) return
+      const detail = (e as CustomEvent)?.detail
+      if (!detail?.state) return
+      if (!detail.sessionId || detail.sessionId === currentSession.current) {
+        if (dirtyRef.current) {
+          setPendingExternalState(detail.state)
+        } else {
+          accept(detail.state, false)
+        }
+      }
+    }
     window.addEventListener("municipal-expand", expand)
-    return () => window.removeEventListener("municipal-expand", expand)
-  }, [])
+    window.addEventListener("municipal-external-state", onExternalState)
+    return () => {
+      window.removeEventListener("municipal-expand", expand)
+      window.removeEventListener("municipal-external-state", onExternalState)
+    }
+  }, [controlled, accept])
 
   function edit(group: string, index: number, key: string, value: any) {
     setDraft(prev => { if (!prev) return prev; const next = structuredClone(prev); next[group][index][key] = value; return next })
@@ -291,21 +451,29 @@ export function MunicipalWorkbench({ sessionId, sourceIr, onModelChange }: { ses
   const ifcDownloadUrl = sessionId ? api.municipalIfcDownloadUrl(sessionId) : ""
   const previousDelivery = state ? [...state.history, state.delivery].filter(item => item.host === exportHost && item.revision === state.revision && item.status).at(-1) : undefined
   const retryDelivery = ["failed", "interrupted"].includes(previousDelivery?.status || "")
-  return <section className="border-t border-border bg-background flex flex-col min-h-0 shrink-0" aria-label="管网检查与修复">
-    <button className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
-      aria-expanded={open} onClick={() => setOpen(!open)}>
-      <span className="text-sm font-semibold">管网检查与修复 <span className="ml-2 font-normal text-muted-foreground">{dirty ? "有未保存修改" : state ? `版本 ${state.revision} · ${ready ? "可人工复核" : "待处理"}` : "补充工程条件"}</span></span>
-      {open ? <ChevronDown size={16} /> : <ChevronUp size={16} />}
-    </button>
-    {open && <div className="max-h-[62vh] overflow-y-auto px-4 pb-4 space-y-5 text-sm">
-      {!sessionId ? <p className="text-muted-foreground">先新建或选择一个市政工程对话，再补充坐标、标高和管材尺寸。</p> : <>
-        <p className="max-w-prose text-muted-foreground">小型重力污水网：填写条件 → 检查问题 → 审阅修复 → 锁定参数 → 确认导出。坐标和标高单位为米；DN 是名义管径，实际内外径请按管材资料填写。</p>
-        {!state && sourceIr?.segments?.length > 0 && <Button variant="outline" disabled={!!busy} onClick={() => action("import-ir", "导入对话生成的管网", { compiled_ir: sourceIr })}>从当前对话模型开始（替换未保存表单）</Button>}
-        {error && <div role="alert" className="rounded-md border border-destructive p-3 space-y-2"><p className="break-words">{error}</p>
-          <Button size="sm" variant="outline" disabled={!!busy} onClick={load}>重新加载已保存版本</Button>
-          <p className="text-xs text-muted-foreground">重新加载会舍弃表单中未保存的修改。</p></div>}
-        {busy && <p role="status" aria-live="polite" className="text-muted-foreground">{busy}中，请稍候…</p>}
-        {draft && <fieldset disabled={!!busy} className="space-y-5 disabled:opacity-70">
+  const leftFormContent = <>
+    <p className="max-w-prose text-muted-foreground">小型重力污水网：填写条件 → 检查问题 → 审阅修复 → 锁定参数 → 确认导出。坐标和标高单位为米；DN 是名义管径，实际内外径请按管材资料填写。</p>
+    {pendingExternalState && (
+      <div role="status" className="rounded-md border border-amber-500/60 bg-amber-500/10 p-3 space-y-2 text-xs">
+        <p className="font-medium text-amber-800 dark:text-amber-200">
+          外部视图已将管网更新至版本 {pendingExternalState.revision}，你在表单中仍有未保存的草稿。
+        </p>
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" variant="outline" onClick={() => accept(pendingExternalState, false)}>
+            同步最新版（舍弃草稿）
+          </Button>
+          <Button size="sm" variant="ghost" onClick={() => setPendingExternalState(null)}>
+            继续保留当前草稿
+          </Button>
+        </div>
+      </div>
+    )}
+    {!state && sourceIr?.segments?.length > 0 && <Button variant="outline" disabled={!!busy} onClick={() => action("import-ir", "导入对话生成的管网", { compiled_ir: sourceIr })}>从当前对话模型开始（替换未保存表单）</Button>}
+    {error && <div role="alert" className="rounded-md border border-destructive p-3 space-y-2"><p className="break-words">{error}</p>
+      <Button size="sm" variant="outline" disabled={!!busy} onClick={load}>重新加载已保存版本</Button>
+      <p className="text-xs text-muted-foreground">重新加载会舍弃表单中未保存的修改。</p></div>}
+    {busy && <p role="status" aria-live="polite" className="text-muted-foreground">{busy}中，请稍候…</p>}
+    {draft && <fieldset disabled={!!busy} className="space-y-5 disabled:opacity-70">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <label className="space-y-1"><span className="block text-xs text-muted-foreground">工程名称</span><input className={fieldClass} value={draft.system_name || ""} onChange={e => setRoot("system_name", e.target.value)} /></label>
             <label className="space-y-1"><span className="block text-xs text-muted-foreground">高程基准（例如项目采用的高程基准）</span><input className={fieldClass} value={draft.coordinate_reference?.vertical_datum || ""}
@@ -359,7 +527,9 @@ export function MunicipalWorkbench({ sessionId, sourceIr, onModelChange }: { ses
             <Button variant="outline" disabled={dirty || !state?.validation.compiled_ir} onClick={() => action("visual", "渲染并视觉检查")}>视觉检查</Button>
           </div>
         </fieldset>}
-        {state && <div className="space-y-4">
+  </>
+
+  const rightReviewContent = state ? <div className="space-y-4">
           <div className="space-y-2"><h3 className="font-medium">检查结果{dirty ? "（对应已保存版本）" : ""}</h3>
             <p className="text-xs text-muted-foreground">几何与领域规则判断数值；视觉检查提供可定位的疑点。未检查项不算通过，也不代表已完成水力或工程合规审查。</p>
             {problems.length === 0 ? <p>当前检查范围内没有待处理问题。</p> : <ul className="divide-y divide-border">{problems.map((issue: any, i: number) => <li key={i} className="py-2 space-y-1">
@@ -368,6 +538,7 @@ export function MunicipalWorkbench({ sessionId, sourceIr, onModelChange }: { ses
               <p className="text-xs text-muted-foreground break-words">{issue.rule_id}{issue.field_path ? ` · ${issue.field_path}` : ""}</p>
               {issue.evidence?.source_clause && <p className="text-xs text-muted-foreground break-words">依据：{issue.evidence.source_clause}</p>}
               {issue.field_path && <button className="text-xs text-primary underline underline-offset-4" onClick={() => { const input = document.getElementsByName(issue.field_path)[0]; input?.scrollIntoView({ block: "center", behavior: "smooth" }); input?.focus() }}>定位参数</button>}
+              {onLocateObject && issue.object_ids?.[0] && <button type="button" className="ml-3 text-xs text-sky-600 dark:text-sky-400 underline underline-offset-4" onClick={() => onLocateObject(String(issue.object_ids[0]))}>定位 3D</button>}
             </li>)}</ul>}
           </div>
           {state.proposal && <div className="space-y-2"><h3 className="font-medium">建议修改</h3>{state.proposal.patches.length ? <>
@@ -396,7 +567,7 @@ export function MunicipalWorkbench({ sessionId, sourceIr, onModelChange }: { ses
             {visual?.failure_code && <p className="text-xs text-muted-foreground break-words">{visualFailureGuidance(visual, visionConfig)}</p>}
             {visual?.status === "observed" && <p className="text-xs text-muted-foreground">本次视觉检查未返回可定位疑点。这不等于工程合规通过；确定性检查仍是唯一工程判定来源。</p>}
             {!!visualIssues.length && <div className="space-y-2">{visualIssues.map((item, i) => <IssueCard key={i} issue={item} deterministicRuleIds={deterministicRuleIds} />)}</div>}
-            {visual?.preview && <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">{["iso", "front", "top"].map((view, i) => <figure key={view}><img className="w-full rounded border border-border" src={`/api/v1/municipal/${encodeURIComponent(sessionId || "")}/preview/${view}?revision=${visual.revision ?? state.revision}`} alt={`${["轴测", "正视", "俯视"][i]}图，版本 ${visual.revision ?? state.revision}`} /><figcaption className="text-xs text-muted-foreground">{["轴测", "正视", "俯视"][i]} · 已保存版本 {visual.revision ?? state.revision}</figcaption></figure>)}</div>}
+            {visual?.preview && <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">{["iso", "front", "top"].map((view, i) => <figure key={view}><AuthPreviewImage className="w-full rounded border border-border" src={`/api/v1/municipal/${encodeURIComponent(sessionId || "")}/preview/${view}?revision=${visual.revision ?? state.revision}`} alt={`${["轴测", "正视", "俯视"][i]}图，版本 ${visual.revision ?? state.revision}`} /><figcaption className="text-xs text-muted-foreground">{["轴测", "正视", "俯视"][i]} · 已保存版本 {visual.revision ?? state.revision}</figcaption></figure>)}</div>}
             {!!visualPatches.length && <div className="rounded-md border border-border p-2 space-y-1">
               <p className="font-medium">视觉建议的有限修改（尚未应用）</p>
               <ul className="space-y-1 text-xs">{visualPatches.map((p, i) => <li key={i} className="break-words"><span className="font-medium">{p.path}</span>：{String(p.old_value)} → {String(p.value)}<span className="block text-muted-foreground">{p.reason}</span></li>)}</ul>
@@ -461,7 +632,31 @@ export function MunicipalWorkbench({ sessionId, sourceIr, onModelChange }: { ses
                   {!!ifcChecks.ifc_schema.issues?.length && <ul className="mt-1 list-disc pl-4 space-y-1">{ifcChecks.ifc_schema.issues.slice(0, 10).map((item: any, i: number) => <li key={i} className="break-words">[{item.level}] {item.message}{item.instance ? `（${item.instance}）` : ""}</li>)}</ul>}
                 </details>}
                 {ifcGeneration?.status === "generated" && <div className="flex flex-wrap items-center gap-2">
-                  <a className="underline" href={ifcDownloadUrl} download>下载 IFC</a>
+                  <a
+                    className="underline"
+                    href={ifcDownloadUrl}
+                    download
+                    onClick={async (e) => {
+                      const authFn = (api as any)?.authHeaders
+                      if (typeof authFn !== "function" || typeof fetch !== "function" || typeof URL.createObjectURL !== "function") return
+                      e.preventDefault()
+                      try {
+                        const resp = await fetch(ifcDownloadUrl, { headers: authFn() })
+                        if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+                        const blob = await resp.blob()
+                        const url = URL.createObjectURL(blob)
+                        const a = document.createElement("a")
+                        a.href = url
+                        a.download = `municipal-${sessionId || "model"}-r${state.revision}.ifc`
+                        a.click()
+                        URL.revokeObjectURL(url)
+                      } catch (err: any) {
+                        setError(err?.message || "IFC 下载失败")
+                      }
+                    }}
+                  >
+                    下载 IFC
+                  </a>
                   <details className="text-muted-foreground"><summary className="cursor-pointer">哈希与文件</summary>
                     <p className="break-all">SHA-256：{ifcGeneration.ifc_sha256}</p>
                     <p className="break-all">文件：{ifcGeneration.ifc_path}（{ifcGeneration.ifc_bytes ?? "?"} 字节）</p>
@@ -487,7 +682,47 @@ export function MunicipalWorkbench({ sessionId, sourceIr, onModelChange }: { ses
             </div>}
           </div>
           <details className="text-xs text-muted-foreground"><summary className="cursor-pointer">修改记录</summary><ol className="mt-2 space-y-1">{state.history.slice(-12).map((entry: any, i: number) => <li key={i}>版本 {entry.revision} · {entry.action} · {entry.source || entry.actor || "系统"} · {entry.at}</li>)}</ol><p className="mt-2">完整条件保存在当前任务中；节点与参数修改会使旧确认失效。</p></details>
-        </div>}
+        </div> : (variant === "tab" ? <div className="rounded-xl border border-dashed border-border p-6 text-center text-muted-foreground">
+          {sourceIr?.segments?.length > 0
+            ? "左侧点击「从当前对话模型开始」导入管网后，将在此显示合规校核、三视图视觉审查与宿主/IFC4X3 交付回执。"
+            : "在左侧补充工程条件并保存后，将在此显示确定性合规校核、视觉审查与导出状态。"}
+        </div> : null)
+
+  if (variant === "tab") {
+    return <section className="h-full w-full bg-background flex flex-col min-h-0" aria-label="管网检查与修复">
+      {!sessionId ? (
+        <div className="flex-1 flex items-center justify-center p-6 pt-20 text-sm text-muted-foreground">
+          先新建或选择一个市政工程对话，再补充坐标、标高和管材尺寸。
+        </div>
+      ) : (
+        <div className="flex-1 min-h-0 overflow-y-auto lg:overflow-hidden grid grid-cols-1 lg:grid-cols-12 pt-28 lg:pt-16">
+          <div className="lg:col-span-5 lg:h-full lg:overflow-y-auto px-5 py-5 border-b lg:border-b-0 lg:border-r border-border/60 space-y-5 text-sm bg-background/80">
+            <div className="flex items-center justify-between gap-2 pb-3 border-b border-border/60">
+              <span className="text-sm font-semibold">管网参数与条件</span>
+              <span className="text-xs text-muted-foreground">
+                {dirty ? "有未保存修改" : state ? `版本 ${state.revision} · ${ready ? "可人工复核" : "待处理"}` : "补充工程条件"}
+              </span>
+            </div>
+            {leftFormContent}
+          </div>
+          <div className="lg:col-span-7 lg:h-full lg:overflow-y-auto px-6 py-5 space-y-5 text-sm bg-muted/15">
+            {rightReviewContent}
+          </div>
+        </div>
+      )}
+    </section>
+  }
+
+  return <section className="border-t border-border bg-background flex flex-col min-h-0 shrink-0" aria-label="管网检查与修复">
+    <button className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+      aria-expanded={open} onClick={() => setOpen(!open)}>
+      <span className="text-sm font-semibold">管网检查与修复 <span className="ml-2 font-normal text-muted-foreground">{dirty ? "有未保存修改" : state ? `版本 ${state.revision} · ${ready ? "可人工复核" : "待处理"}` : "补充工程条件"}</span></span>
+      {open ? <ChevronDown size={16} /> : <ChevronUp size={16} />}
+    </button>
+    {open && <div className="max-h-[62vh] overflow-y-auto px-4 pb-4 space-y-5 text-sm">
+      {!sessionId ? <p className="text-muted-foreground">先新建或选择一个市政工程对话，再补充坐标、标高和管材尺寸。</p> : <>
+        {leftFormContent}
+        {rightReviewContent}
       </>}
     </div>}
   </section>

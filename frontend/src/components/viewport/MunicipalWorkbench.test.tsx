@@ -236,4 +236,23 @@ describe("municipal editing workflow", () => {
     fireEvent.click(screen.getByRole("button", { name: "审阅视觉修改建议" }))
     await waitFor(() => expect(api.municipalAction).toHaveBeenCalledWith("s", "propose", expect.objectContaining({ source: "visual", base_revision: 2, candidate_sha256: "digest" })))
   })
+
+  it("preserves unsaved dirty form edits in controlled mode when external state updates", async () => {
+    const s1 = saved()
+    const s2 = { ...saved(), revision: 3, candidate_sha256: "digest-v3" }
+    const { rerender } = render(
+      <MunicipalWorkbench sessionId="s" onModelChange={vi.fn()} externalState={s1} externalLoaded={true} />
+    )
+    expect(api.getMunicipal).not.toHaveBeenCalled()
+    const xInput = await screen.findByLabelText("MH-1 X 坐标 (m)")
+    fireEvent.change(xInput, { target: { value: "42" } })
+    expect(xInput).toHaveValue(42)
+
+    rerender(<MunicipalWorkbench sessionId="s" onModelChange={vi.fn()} externalState={s2} externalLoaded={true} />)
+    expect(await screen.findByText(/外部视图已将管网更新至版本 3/)).toBeInTheDocument()
+    expect(screen.getByLabelText("MH-1 X 坐标 (m)")).toHaveValue(42)
+
+    fireEvent.click(screen.getByRole("button", { name: /同步最新版/ }))
+    await waitFor(() => expect(screen.getByLabelText("MH-1 X 坐标 (m)")).toHaveValue(0))
+  })
 })

@@ -1,5 +1,6 @@
 import React from "react"
 import { AlertTriangle } from "lucide-react"
+import { api } from "@/services/api"
 
 interface State {
   hasError: boolean
@@ -15,19 +16,15 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
 
   componentDidCatch(error: Error, info: React.ErrorInfo) {
     console.error("ErrorBoundary caught:", error, info.componentStack)
-    // 容错+审计联动:前端崩溃上报后端审计(失败静默,不阻断降级 UI)
+    // 容错+审计联动:前端崩溃上报后端审计(复用带认证头的 api.reportAudit，失败静默不阻断降级 UI)
     try {
-      fetch("/api/v1/audit", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "frontend_crash",
-          detail: {
-            message: String(error?.message || error),
-            stack: String(info.componentStack || "").slice(0, 300),
-          },
-          result: "reported",
-        }),
+      api.reportAudit({
+        action: "frontend_crash",
+        detail: {
+          message: String(error?.message || error),
+          stack: String(info.componentStack || "").slice(0, 300),
+        },
+        result: "reported",
       }).catch(() => {})
     } catch {
       /* 静默 */

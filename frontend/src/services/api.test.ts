@@ -307,3 +307,35 @@ describe("子代理生命周期：关联、终态推进、审批信号、收尾�
     expect(stats.seconds).toBe(65)
   })
 })
+
+describe("api — Phase 2 Agent Harness 端点契约", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it("getQuestions / answerQuestion 与 permissionMode / interrupt / resume 请求格式正确", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ status: "success", items: [], permission_mode: "auto", constraints: {} }),
+    } as unknown as Response)
+    vi.stubGlobal("fetch", fetchMock)
+
+    await api.getQuestions("sess-9")
+    await api.answerQuestion("q-1", { selected_id: "use_human_experience", custom_text: "0.55" })
+    await api.setPermissionMode("auto")
+    await api.interruptRun("sess-9")
+    await api.resumeRun("sess-9", { prompt: "按新参数继续", permission_mode: "auto" })
+    await api.saveConstraints({ trafficRoadCoverMinM: 0.55, confirm_human_override: true })
+
+    const urls = fetchMock.mock.calls.map((c) => String(c[0]))
+    expect(urls).toEqual([
+      "/api/v1/questions?session_id=sess-9",
+      "/api/v1/questions/q-1/answer",
+      "/api/v1/settings/permissions",
+      "/api/v1/runs/sess-9/interrupt",
+      "/api/v1/runs/sess-9/resume",
+      "/api/v1/settings/constraints",
+    ])
+  })
+})

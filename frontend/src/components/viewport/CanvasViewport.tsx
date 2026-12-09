@@ -9,10 +9,43 @@ export interface CanvasViewportProps {
   viewMode: "3d" | "plan" | "prof"
   onViewModeChange?: (mode: "3d" | "plan" | "prof") => void
   irData?: any
+  previewIrData?: any
   isDark?: boolean
+  selectedId?: string | null
+  onSelectObject?: (id: string | null) => void
+  focusTarget?: Point3 | null
+  focusSeq?: number
+  issueIds?: Set<string>
+  warningIds?: Set<string>
+  lockedIds?: Set<string>
+  compactLabels?: boolean
+  onToggleCompactLabels?: () => void
+  gridEnabled?: boolean
+  onToggleGrid?: () => void
+  exagEnabled?: boolean
+  onToggleExag?: () => void
+  spinEnabled?: boolean
+  onToggleSpin?: () => void
+  cameraResetKey?: number
+  onResetCamera?: () => void
+  hideTopChrome?: boolean
+  hideRightControls?: boolean
 }
 
 type Point2 = [number, number]
+type HitTarget2D =
+  | { kind: "node"; id: string; x: number; y: number }
+  | { kind: "segment"; id: string; a: Point2; b: Point2 }
+  | { kind: "box"; id: string; minX: number; minY: number; maxX: number; maxY: number }
+
+function distPointToSegment2D(p: Point2, a: Point2, b: Point2): number {
+  const dx = b[0] - a[0]
+  const dy = b[1] - a[1]
+  const lenSq = dx * dx + dy * dy
+  if (lenSq < 1e-9) return Math.hypot(p[0] - a[0], p[1] - a[1])
+  const t = Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / lenSq))
+  return Math.hypot(p[0] - (a[0] + t * dx), p[1] - (a[1] + t * dy))
+}
 function convexHull(points: Point2[]): Point2[] {
   const sorted = [...points].sort((a, b) => a[0] - b[0] || a[1] - b[1])
   const cross = (a: Point2, b: Point2, c: Point2) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
@@ -35,15 +68,51 @@ function cylinderVertices(a: Point3, b: Point3, radius: number): Point3[] {
   }))
 }
 
-export const CanvasViewport: React.FC<CanvasViewportProps> = ({ viewMode, irData, isDark = true }) => {
+export const CanvasViewport: React.FC<CanvasViewportProps> = ({
+  viewMode,
+  irData,
+  previewIrData,
+  isDark = true,
+  selectedId = null,
+  onSelectObject,
+  focusTarget = null,
+  focusSeq = 0,
+  issueIds,
+  warningIds,
+  lockedIds,
+  compactLabels = true,
+  gridEnabled: controlledGrid,
+  onToggleGrid,
+  exagEnabled: controlledExag,
+  onToggleExag,
+  spinEnabled: controlledSpin,
+  onToggleSpin,
+  cameraResetKey: controlledResetKey,
+  onResetCamera,
+  hideTopChrome = false,
+  hideRightControls = false,
+}) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const containerRef = useRef<HTMLDivElement | null>(null)
+  const hitTargetsRef = useRef<HitTarget2D[]>([])
   const scene = useMemo(() => parseSceneGeometry(irData), [irData])
-  const [gridEnabled, setGridEnabled] = useState(true)
-  const [exagEnabled, setExagEnabled] = useState(false)
-  const [spinEnabled, setSpinEnabled] = useState(false)
+  const previewScene = useMemo(() => (previewIrData ? parseSceneGeometry(previewIrData) : null), [previewIrData])
+  const [internalGrid, setInternalGrid] = useState(true)
+  const [internalExag, setInternalExag] = useState(false)
+  const [internalSpin, setInternalSpin] = useState(false)
   const [isFullscreen, setIsFullscreen] = useState(false)
-  const [cameraResetKey, setCameraResetKey] = useState(0)
+  const [internalResetKey, setInternalResetKey] = useState(0)
+  const gridEnabled = controlledGrid ?? internalGrid
+  const exagEnabled = controlledExag ?? internalExag
+  const spinEnabled = controlledSpin ?? internalSpin
+  const cameraResetKey = controlledResetKey ?? internalResetKey
+  const toggleGrid = () => (onToggleGrid ? onToggleGrid() : setInternalGrid(v => !v))
+  const toggleExag = () => (onToggleExag ? onToggleExag() : setInternalExag(v => !v))
+  const toggleSpin = () => (onToggleSpin ? onToggleSpin() : setInternalSpin(v => !v))
+  const resetCam = () => {
+    if (onResetCamera) onResetCamera()
+    else setInternalResetKey(v => v + 1)
+  }
   const hasData = scene.nodes.length + scene.pipes.length + scene.obstacles.length > 0
   const solids = scene.pipes.filter(p => p.solid).length
   const horizontalAxis = scene.bounds.max[0] - scene.bounds.min[0] >= scene.bounds.max[1] - scene.bounds.min[1] ? 0 : 1
@@ -61,7 +130,11 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({ viewMode, irData
     canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr)
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     ctx.clearRect(0, 0, W, H)
-    if (!hasData) return
+    const hits: HitTarget2D[] = []
+    if (!hasData) {
+      hitTargetsRef.current = []
+      return
+    }
     const isPlan = viewMode === "plan"
     const hx = isPlan ? 0 : horizontalAxis, vy = isPlan ? 1 : 2
     const spanX = Math.max(scene.bounds.max[hx] - scene.bounds.min[hx], 1)
@@ -122,34 +195,123 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({ viewMode, irData
       }
     }
     scene.obstacles.forEach(o => {
+      const hasErr = issueIds?.has(o.id) ?? false
+      const isSel = selectedId === o.id
+      const obsColor = isSel ? "#e11d48" : hasErr ? "#ef4444" : "#d97706"
       if (o.kind === "aabb") {
         const corners: Point3[] = [0, 1].flatMap(x => [0, 1].flatMap(y => [0, 1].map(z => [x ? o.max[0] : o.min[0], y ? o.max[1] : o.min[1], z ? o.max[2] : o.min[2]] as Point3)))
-        polygon(corners, "#d97706")
-        const p = project(o.max); label(`${o.id} · 包围盒 Z ${o.min[2]}–${o.max[2]}m`, [p[0] + 8, p[1] - 12], isDark ? "#fcd34d" : "#92400e")
+        polygon(corners, obsColor)
+        const projected = corners.map(project)
+        hits.push({
+          kind: "box",
+          id: o.id,
+          minX: Math.min(...projected.map(c => c[0])),
+          minY: Math.min(...projected.map(c => c[1])),
+          maxX: Math.max(...projected.map(c => c[0])),
+          maxY: Math.max(...projected.map(c => c[1])),
+        })
+        const p = project(o.max)
+        label(
+          compactLabels && !isSel && !hasErr ? o.id : `${o.id} · 包围盒 Z ${o.min[2]}–${o.max[2]}m`,
+          [p[0] + 8, p[1] - 12],
+          isSel ? "#e11d48" : isDark ? "#fcd34d" : "#92400e"
+        )
       } else {
-        pipeFootprint([o.start, o.end], o.outer / 2000, "#d97706", true)
-        const p = project(o.start); label(`${o.id} · 既有管 OD ${o.outer}mm · 胶囊体`, [p[0] + 8, p[1] - 12], isDark ? "#fcd34d" : "#92400e")
+        pipeFootprint([o.start, o.end], o.outer / 2000, obsColor, true)
+        hits.push({ kind: "segment", id: o.id, a: project(o.start), b: project(o.end) })
+        const p = project(o.start)
+        label(
+          compactLabels && !isSel && !hasErr ? o.id : `${o.id} · 既有管 OD ${o.outer}mm · 胶囊体`,
+          [p[0] + 8, p[1] - 12],
+          isSel ? "#e11d48" : isDark ? "#fcd34d" : "#92400e"
+        )
       }
     })
     scene.pipes.forEach((pipe, index) => {
       const points = pipe.axis ?? pipe.points
-      if (pipe.solid) pipeFootprint(points, pipe.outer! / 2000, "#3b82f6")
-      path(points, isDark ? "#93c5fd" : "#1d4ed8", !pipe.solid)
+      const hasErr = issueIds?.has(pipe.id) ?? false
+      const hasWarn = warningIds?.has(pipe.id) ?? false
+      const isLocked = lockedIds?.has(pipe.id) ?? false
+      const isSel = selectedId === pipe.id
+      const pipeColor = isSel ? "#6366f1" : hasErr ? "#ef4444" : hasWarn ? "#f59e0b" : "#3b82f6"
+      const strokeColor = isSel ? "#4f46e5" : hasErr ? "#dc2626" : hasWarn ? "#d97706" : (isDark ? "#93c5fd" : "#1d4ed8")
+      if (pipe.solid) pipeFootprint(points, pipe.outer! / 2000, pipeColor)
+      path(points, strokeColor, !pipe.solid)
+      points.slice(1).forEach((pt, idx) => {
+        hits.push({ kind: "segment", id: pipe.id, a: project(points[idx]), b: project(pt) })
+      })
       if (!isPlan && pipe.axis && pipe.invert) path(pipe.invert, isDark ? "#6ee7b7" : "#047857", true)
       const a = points[Math.floor((points.length - 1) / 2)], b = points[Math.ceil((points.length - 1) / 2)]
       const mid = project(a.map((v, i) => (v + b[i]) / 2) as Point3)
-      label(pipeLabel(pipe), [mid[0] - 30, mid[1] + 22 + index % 3 * 18], isDark ? "#93c5fd" : "#1d4ed8")
-      if (!isPlan) label(`${pipeReferenceLabel(pipe)} Z ${points[0][2].toFixed(3)} → ${points[points.length - 1][2].toFixed(3)}m${pipe.invert ? ` · 内底 ${pipe.invert[0][2].toFixed(3)} → ${pipe.invert[pipe.invert.length - 1][2].toFixed(3)}m` : " · 内底未知"}`, [mid[0] - 30, mid[1] + 40 + index % 3 * 18])
+      const showDetail = !compactLabels || isSel || hasErr || hasWarn || isLocked
+      if (showDetail) {
+        label(
+          compactLabels && !isSel ? `${pipe.id}${hasErr ? " · 碰撞" : hasWarn ? " · 待补" : ""}${isLocked ? " [LOCK]" : ""}` : `${pipeLabel(pipe)}${isLocked ? " [LOCK]" : ""}`,
+          [mid[0] - 30, mid[1] + 22 + index % 3 * 18],
+          strokeColor
+        )
+        if (!isPlan && (!compactLabels || isSel)) {
+          label(`${pipeReferenceLabel(pipe)} Z ${points[0][2].toFixed(3)} → ${points[points.length - 1][2].toFixed(3)}m${pipe.invert ? ` · 内底 ${pipe.invert[0][2].toFixed(3)} → ${pipe.invert[pipe.invert.length - 1][2].toFixed(3)}m` : " · 内底未知"}`, [mid[0] - 30, mid[1] + 40 + index % 3 * 18])
+        }
+      }
     })
+    if (previewScene) {
+      previewScene.pipes.forEach((pipe) => {
+        const points = pipe.axis ?? pipe.points
+        path(points, "#10b981", true)
+      })
+    }
     scene.nodes.forEach((n, i) => {
       const p = project(n.point)
+      const isSel = selectedId === n.id
+      const isLocked = lockedIds?.has(n.id) ?? false
+      const hasErr = issueIds?.has(n.id) ?? false
       if (!isPlan && n.ground !== null && n.invert !== null) path([[n.point[0], n.point[1], n.ground], [n.point[0], n.point[1], n.invert]], isDark ? "#cbd5e1" : "#475569", true)
-      ctx.beginPath(); ctx.arc(p[0], p[1], 4, 0, Math.PI * 2); ctx.fillStyle = textColor; ctx.fill()
+      ctx.beginPath(); ctx.arc(p[0], p[1], isSel ? 6 : 4, 0, Math.PI * 2); ctx.fillStyle = isSel ? "#6366f1" : textColor; ctx.fill()
+      hits.push({ kind: "node", id: n.id, x: p[0], y: p[1] })
       const top = !isPlan && n.ground !== null ? project([n.point[0], n.point[1], n.ground]) : p
-      label(`${n.id} · 井位示意`, [top[0] + 8, top[1] - 16 - i % 2 * 18])
-      if (!isPlan && n.ground !== null) label(`地面 ${n.ground.toFixed(2)}m`, [top[0] + 8, top[1] - 1 - i % 2 * 18])
+      const showDetail = !compactLabels || isSel || isLocked || hasErr
+      label(
+        showDetail ? `${n.id}${isLocked ? " [LOCK]" : ""} · 井位示意` : n.id,
+        [top[0] + 8, top[1] - 16 - i % 2 * 18]
+      )
+      if (!isPlan && showDetail && n.ground !== null) label(`地面 ${n.ground.toFixed(2)}m`, [top[0] + 8, top[1] - 1 - i % 2 * 18])
     })
-  }, [viewMode, scene, isDark, gridEnabled, exaggeration, hasData, horizontalAxis])
+    hitTargetsRef.current = hits
+  }, [viewMode, scene, previewScene, isDark, gridEnabled, exaggeration, hasData, horizontalAxis, selectedId, issueIds, warningIds, lockedIds, compactLabels])
+
+  const handleCanvasClick = useCallback((e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (!onSelectObject || !canvasRef.current) return
+    const rect = canvasRef.current.getBoundingClientRect()
+    const pt: Point2 = [e.clientX - rect.left, e.clientY - rect.top]
+    const targets = hitTargetsRef.current
+    // Priority 1: Nodes
+    let bestId: string | null = null
+    let bestDist = 14
+    for (const t of targets) {
+      if (t.kind !== "node") continue
+      const d = Math.hypot(pt[0] - t.x, pt[1] - t.y)
+      if (d < bestDist) { bestDist = d; bestId = t.id }
+    }
+    if (bestId) { onSelectObject(bestId); return }
+    // Priority 2: Segments / existing pipes
+    bestDist = 10
+    for (const t of targets) {
+      if (t.kind !== "segment") continue
+      const d = distPointToSegment2D(pt, t.a, t.b)
+      if (d < bestDist) { bestDist = d; bestId = t.id }
+    }
+    if (bestId) { onSelectObject(bestId); return }
+    // Priority 3: AABB obstacles
+    for (const t of targets) {
+      if (t.kind !== "box") continue
+      if (pt[0] >= t.minX - 6 && pt[0] <= t.maxX + 6 && pt[1] >= t.minY - 6 && pt[1] <= t.maxY + 6) {
+        onSelectObject(t.id)
+        return
+      }
+    }
+    onSelectObject(null)
+  }, [onSelectObject])
 
   useEffect(() => { render(); const observer = new ResizeObserver(render); if (containerRef.current) observer.observe(containerRef.current); return () => observer.disconnect() }, [render])
   useEffect(() => {
@@ -165,29 +327,66 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({ viewMode, irData
   const schematicCount = scene.pipes.length - solids
 
   return <div ref={containerRef} className="onyx-viewport relative w-full h-full min-h-0 overflow-hidden bg-background flex flex-col">
-    {viewMode === "3d" && hasData ? <Scene3D irData={irData} isDark={isDark} showGrid={gridEnabled} verticalExag={exagEnabled} autoRotate={spinEnabled} cameraResetKey={cameraResetKey} />
-      : <canvas ref={canvasRef} className="w-full h-full block" aria-label={viewMode === "plan" ? "管网平面投影" : "管网高程正投影"} />}
+    {viewMode === "3d" && hasData ? (
+      <Scene3D
+        irData={irData}
+        previewIrData={previewIrData}
+        isDark={isDark}
+        showGrid={gridEnabled}
+        verticalExag={exagEnabled}
+        autoRotate={spinEnabled}
+        cameraResetKey={cameraResetKey}
+        selectedId={selectedId}
+        onSelectObject={onSelectObject}
+        focusTarget={focusTarget}
+        focusSeq={focusSeq}
+        issueIds={issueIds}
+        warningIds={warningIds}
+        lockedIds={lockedIds}
+        compactLabels={compactLabels}
+      />
+    ) : (
+      <canvas
+        ref={canvasRef}
+        onClick={handleCanvasClick}
+        className="w-full h-full block cursor-crosshair"
+        aria-label={viewMode === "plan" ? "管网平面投影" : "管网高程正投影"}
+      />
+    )}
     {hasData && <>
-      <div className="absolute top-3 left-3 right-14 pointer-events-none z-10 space-y-1 text-xs text-foreground">
-        <div className="inline-block rounded border border-border bg-background/95 px-2 py-1 shadow-sm">{scene.nodes.length} 个井位 · {solids} 段实体 · {schematicCount} 段参考线 · {scene.obstacles.length} 个障碍物</div>
-        <div className="w-fit max-w-full rounded border border-border bg-background/95 px-2 py-1 text-muted-foreground">
-          {viewMode === "3d" ? "拖动旋转 · 滚轮缩放 · 井位为示意标记" : viewMode === "plan" ? "平面 X–Y 正投影 · 坐标单位 m" : `${axisName}–高程正投影 · 非路线里程，前后几何可能重叠`}
-          {viewMode !== "plan" && ` · 垂直比例 ×${exaggeration}`}
+      {!hideTopChrome && (
+        <div className="absolute top-3 left-3 right-14 pointer-events-none z-10 space-y-1 text-xs text-foreground">
+          <div className="inline-block rounded border border-border bg-background/95 px-2 py-1 shadow-sm">{scene.nodes.length} 个井位 · {solids} 段实体 · {schematicCount} 段参考线 · {scene.obstacles.length} 个障碍物</div>
+          <div className="w-fit max-w-full rounded border border-border bg-background/95 px-2 py-1 text-muted-foreground">
+            {viewMode === "3d" ? "拖动旋转 · 滚轮缩放 · 点击井/管段可就地调参锁定" : viewMode === "plan" ? "平面 X–Y 正投影 · 坐标单位 m" : `${axisName}–高程正投影 · 非路线里程，前后几何可能重叠`}
+            {viewMode !== "plan" && ` · 垂直比例 ×${exaggeration}`}
+          </div>
         </div>
-      </div>
-      <div className="absolute top-3 right-3 flex flex-col gap-1.5 z-10">
-        <Button variant="outline" size="sm" className={toolClass} onClick={() => setGridEnabled(v => !v)} title="切换参考网格" aria-label="切换参考网格" aria-pressed={gridEnabled}><Grid className="h-4 w-4" /></Button>
-        {viewMode !== "plan" && <Button variant="outline" size="sm" className={toolClass} onClick={() => setExagEnabled(v => !v)} title="切换垂直比例：×1 / ×3" aria-label="切换垂直比例：×1 / ×3" aria-pressed={exagEnabled}><ArrowUpDown className="h-4 w-4" /></Button>}
-        {viewMode === "3d" && <Button variant="outline" size="sm" className={toolClass} onClick={() => setSpinEnabled(v => !v)} title="自动环绕旋转" aria-label="自动环绕旋转" aria-pressed={spinEnabled}><RotateCw className="h-4 w-4" /></Button>}
-        <Button variant="outline" size="sm" className={toolClass} onClick={() => { setCameraResetKey(v => v + 1); render() }} title="适配全部几何" aria-label="适配全部几何"><Target className="h-4 w-4" /></Button>
-        <Button variant="outline" size="sm" className={toolClass} onClick={toggleFullscreen} title={isFullscreen ? "退出全屏" : "全屏视口"} aria-label={isFullscreen ? "退出全屏" : "全屏视口"}>{isFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}</Button>
-      </div>
-      <div className="absolute bottom-3 left-3 right-3 z-10 pointer-events-none rounded border border-border bg-background/95 px-2 py-1 text-xs leading-relaxed text-muted-foreground">
-        蓝色实体按轴线与 OD 绘制；参考线宽度及井位标记大小仅作示意。{viewMode === "prof" ? "绿色虚线为内底线。" : ""}{viewMode === "3d" ? `网格参考高程 ${scene.bounds.min[2].toFixed(2)}m。` : ""}
-        {schematicCount > 0 && " 参考线缺少实体所需的物理尺寸或高程语义；DN 为公称值。"}
-      </div>
+      )}
+      {!hideRightControls && (
+        <div className="absolute top-3 right-3 flex flex-col gap-1.5 z-10">
+          <Button variant="outline" size="sm" className={toolClass} onClick={toggleGrid} title="切换参考网格" aria-label="切换参考网格" aria-pressed={gridEnabled}><Grid className="h-4 w-4" /></Button>
+          {viewMode !== "plan" && <Button variant="outline" size="sm" className={toolClass} onClick={toggleExag} title="切换垂直比例：×1 / ×3" aria-label="切换垂直比例：×1 / ×3" aria-pressed={exagEnabled}><ArrowUpDown className="h-4 w-4" /></Button>}
+          {viewMode === "3d" && <Button variant="outline" size="sm" className={toolClass} onClick={toggleSpin} title="自动环绕旋转" aria-label="自动环绕旋转" aria-pressed={spinEnabled}><RotateCw className="h-4 w-4" /></Button>}
+          <Button variant="outline" size="sm" className={toolClass} onClick={() => { resetCam(); render() }} title="适配全部几何" aria-label="适配全部几何"><Target className="h-4 w-4" /></Button>
+          <Button variant="outline" size="sm" className={toolClass} onClick={toggleFullscreen} title={isFullscreen ? "退出全屏" : "全屏视口"} aria-label={isFullscreen ? "退出全屏" : "全屏视口"}>{isFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}</Button>
+        </div>
+      )}
+      {!hideTopChrome && (
+        <div className="absolute bottom-3 left-3 right-3 z-10 pointer-events-none rounded border border-border bg-background/95 px-2 py-1 text-xs leading-relaxed text-muted-foreground">
+          蓝色实体按轴线与 OD 绘制，红色高亮为冲突管段，绿色虚线为修复预览；参考线宽度及井位标记大小仅作示意。{viewMode === "prof" ? "绿色虚线为内底线。" : ""}{viewMode === "3d" ? `网格参考高程 ${scene.bounds.min[2].toFixed(2)}m。` : ""}
+          {schematicCount > 0 && " 参考线缺少实体所需的物理尺寸或高程语义；DN 为公称值。"}
+        </div>
+      )}
     </>}
-    {scene.notices.length > 0 && <div role="status" className="absolute top-24 left-3 right-14 z-10 max-h-28 overflow-auto rounded border border-amber-600/50 bg-background/95 px-2 py-1 text-xs text-amber-700 dark:text-amber-300">{scene.notices.map((n, i) => <p key={i}>{n}</p>)}</div>}
+    {scene.notices.length > 0 && (
+      <div
+        role="status"
+        className={`absolute ${hideTopChrome ? "top-16 left-3 max-w-md" : "top-24 left-3 right-14"} z-10 max-h-28 overflow-auto rounded-xl border border-amber-600/50 bg-background/95 backdrop-blur-md px-2.5 py-1.5 text-xs text-amber-700 dark:text-amber-300 shadow-sm`}
+      >
+        {scene.notices.map((n, i) => <p key={i}>{n}</p>)}
+      </div>
+    )}
     {!hasData && <div className="absolute inset-0 flex items-center justify-center pointer-events-none"><div className="max-w-sm px-8 text-center space-y-2"><p className="text-sm font-medium text-foreground">暂无可显示的几何</p><p className="text-xs leading-relaxed text-muted-foreground">选择设计候选或已有会话后显示真实路径与高程。</p></div></div>}
   </div>
 }
