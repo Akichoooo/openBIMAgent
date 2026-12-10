@@ -13,15 +13,11 @@ import {
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import {
-  BookOpen,
   Sparkles,
   Check,
   RefreshCw,
-  Layers,
   Code2,
-  Trash2,
   Plus,
-  ExternalLink,
   Upload,
 } from "lucide-react"
 import { toast } from "sonner"
@@ -36,6 +32,7 @@ interface SkillItem {
   standard?: string
   tools?: string[]
   content?: string
+  fromBackend?: boolean
 }
 
 const DEFAULT_BUILTIN_SKILLS: SkillItem[] = [
@@ -144,6 +141,9 @@ export const SkillsTab: React.FC = () => {
   const [candidates, setCandidates] = useState<any[]>([])
   const [loading, setLoading] = useState(false)
   const [selectedSkill, setSelectedSkill] = useState<SkillItem>(DEFAULT_BUILTIN_SKILLS[0])
+  const [loadedBodies, setLoadedBodies] = useState<Record<string, string>>({})
+  const [bodyErrors, setBodyErrors] = useState<Record<string, string>>({})
+  const [loadingBodyFor, setLoadingBodyFor] = useState<string | null>(null)
   const [approvingId, setApprovingId] = useState<string | null>(null)
   const [discardingId, setDiscardingId] = useState<string | null>(null)
 
@@ -199,8 +199,39 @@ allowed-tools:
     reader.readAsText(file)
   }
 
+  const fetchSkillBody = async (skill: SkillItem) => {
+    if (!skill?.name || !skill.fromBackend || loadedBodies[skill.id]) {
+      return
+    }
+    setLoadingBodyFor(skill.id)
+    setBodyErrors((prev) => {
+      if (!(skill.id in prev)) return prev
+      const next = { ...prev }
+      delete next[skill.id]
+      return next
+    })
+    try {
+      const res = await api.invokeSkill(skill.name)
+      const body = res?.skill?.body
+      if (typeof body === "string" && body.trim()) {
+        setLoadedBodies((prev) => ({ ...prev, [skill.id]: body }))
+      }
+    } catch (e: any) {
+      setBodyErrors((prev) => ({ ...prev, [skill.id]: e?.message || "加载技能正文失败" }))
+    } finally {
+      setLoadingBodyFor((cur) => (cur === skill.id ? null : cur))
+    }
+  }
+
+  const handleSelectSkill = (skill: SkillItem) => {
+    setSelectedSkill(skill)
+    void fetchSkillBody(skill)
+  }
+
   const loadSkills = async () => {
     setLoading(true)
+    setLoadedBodies({})
+    setBodyErrors({})
     try {
       const res = await api.listSkills().catch(() => ({ skills: [], candidates: [] }))
       const backendSkills: any[] = res.skills || []
@@ -234,11 +265,12 @@ allowed-tools:
           standard: bs.standard || "SKILL.MD",
           tools: bs.tools || [],
           content: bs.content || `name: ${bs.name}\nversion: ${bs.version || "1.0"}\ndescription: ${bs.description || ""}`,
+          fromBackend: true,
         }))
         setSkills(merged)
-        if (!selectedSkill || !merged.some((s) => s.id === selectedSkill.id)) {
-          setSelectedSkill(merged[0])
-        }
+        const nextSelected = merged.find((s) => s.id === selectedSkill?.id) || merged[0]
+        setSelectedSkill(nextSelected)
+        void fetchSkillBody(nextSelected)
       } else {
         setSkills(DEFAULT_BUILTIN_SKILLS)
         setSelectedSkill(DEFAULT_BUILTIN_SKILLS[0])
@@ -251,7 +283,10 @@ allowed-tools:
   }
 
   useEffect(() => {
-    loadSkills()
+    const timer = window.setTimeout(() => {
+      void loadSkills()
+    }, 0)
+    return () => window.clearTimeout(timer)
   }, [])
 
   const handleToggle = (skillId: string, checked: boolean) => {
@@ -454,7 +489,7 @@ allowed-tools:
               return (
                 <div
                   key={skill.id}
-                  onClick={() => setSelectedSkill(skill)}
+                  onClick={() => handleSelectSkill(skill)}
                   className={`grid grid-cols-12 px-4 py-3 items-center text-xs cursor-pointer transition-colors ${
                     isSelected
                       ? "bg-violet-50/60 dark:bg-violet-950/20"
@@ -512,7 +547,7 @@ allowed-tools:
                     <button
                       onClick={(e) => {
                         e.stopPropagation()
-                        setSelectedSkill(skill)
+                        handleSelectSkill(skill)
                       }}
                       className="text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 transition-colors"
                     >
@@ -551,13 +586,19 @@ allowed-tools:
             </h3>
           </div>
           <span className="text-[11px] font-mono text-neutral-400">
-            {selectedSkill?.id}.skill.yaml
+            {loadingBodyFor === selectedSkill?.id ? "加载完整正文..." : `${selectedSkill?.id || "skill"}/SKILL.md`}
           </span>
         </div>
 
+        {selectedSkill && bodyErrors[selectedSkill.id] && (
+          <p className="text-xs text-amber-600 dark:text-amber-400">
+            正文按需加载失败（{bodyErrors[selectedSkill.id]}），以下仅展示目录元数据。
+          </p>
+        )}
+
         <div className="rounded-xl border border-neutral-200/80 dark:border-neutral-800 bg-[#fbfbfd] dark:bg-neutral-900/80 p-4 shadow-2xs">
           <textarea
-            value={selectedSkill?.content || ""}
+            value={(selectedSkill && loadedBodies[selectedSkill.id]) || selectedSkill?.content || ""}
             readOnly
             className="w-full bg-transparent font-mono text-xs text-neutral-800 dark:text-neutral-200 resize-y min-h-[170px] focus:outline-none leading-relaxed selection:bg-violet-100 dark:selection:bg-violet-900"
             spellCheck={false}

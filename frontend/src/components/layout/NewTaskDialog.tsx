@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react"
-import { api, WorkspaceItem } from "@/services/api"
+import { api, LocalPermissionMode, WorkspaceItem } from "@/services/api"
 import { emit } from "@/lib/events"
 import { DISCIPLINES, DEFAULT_DISCIPLINE } from "@/lib/disciplines"
 import {
@@ -23,9 +23,9 @@ import {
   Sparkles,
   Folder,
   ShieldCheck,
-  Compass,
-  Hammer,
-  MessageSquare,
+  Lock,
+  Zap,
+  Bot,
 } from "lucide-react"
 
 interface NewTaskDialogProps {
@@ -46,41 +46,48 @@ export const NewTaskDialog: React.FC<NewTaskDialogProps> = ({
   const [isCustomFolder, setIsCustomFolder] = useState(false)
   const [customPath, setCustomPath] = useState("")
   const [customName, setCustomName] = useState("")
-  const [mode, setMode] = useState<"plan" | "agent" | "ask">("plan")
+  const [permissionMode, setPermissionMode] = useState<LocalPermissionMode>("default")
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const userPickedPermRef = React.useRef(false)
+  const userPickedWsRef = React.useRef(false)
 
   useEffect(() => {
     if (!open) return
+    let cancelled = false
+    userPickedPermRef.current = false
+    userPickedWsRef.current = false
     const load = async () => {
       try {
-        const res = await api.listWorkspaces()
-        setWorkspaces(res.items || [])
-        if (res.current) {
-          setSelectedWorkspaceId(res.current)
-          const cur = res.items.find((it) => it.id === res.current)
-          if (cur?.execution_mode) setMode(cur.execution_mode as any)
-        } else {
-          setSelectedWorkspaceId("none")
+        const [wsRes, permRes] = await Promise.allSettled([
+          api.listWorkspaces(),
+          api.getPermissionMode(),
+        ])
+        if (cancelled) return
+        if (wsRes.status === "fulfilled" && !userPickedWsRef.current) {
+          const res = wsRes.value
+          setWorkspaces(res.items || [])
+          setSelectedWorkspaceId(res.current || "none")
+        } else if (wsRes.status === "fulfilled") {
+          setWorkspaces(wsRes.value.items || [])
+        }
+        if (permRes.status === "fulfilled" && permRes.value?.permission_mode && !userPickedPermRef.current) {
+          setPermissionMode(permRes.value.permission_mode)
         }
       } catch (e) {
         console.error(e)
       }
     }
-    load()
+    void load()
+    return () => {
+      cancelled = true
+    }
   }, [open])
 
   const handleWorkspaceChange = (val: string) => {
+    userPickedWsRef.current = true
     setSelectedWorkspaceId(val)
-    if (val === "custom") {
-      setIsCustomFolder(true)
-    } else {
-      setIsCustomFolder(false)
-      if (val !== "none") {
-        const target = workspaces.find((w) => w.id === val)
-        if (target?.execution_mode) setMode(target.execution_mode as any)
-      }
-    }
+    setIsCustomFolder(val === "custom")
   }
 
   const handleSubmit = async () => {
@@ -101,7 +108,7 @@ export const NewTaskDialog: React.FC<NewTaskDialogProps> = ({
         emit("workspace-changed")
       }
 
-      const res = await api.startRun(brief.trim(), playbook, mode as any, wsId)
+      const res = await api.startRun(brief.trim(), playbook, "agent", wsId, permissionMode)
       if (res?.session_id) {
         onOpenChange(false)
         setBrief("")
@@ -180,35 +187,48 @@ export const NewTaskDialog: React.FC<NewTaskDialogProps> = ({
             )}
           </div>
 
-          {/* 工作交互模式 (Ask / Plan / Build) */}
+          {/* 运行审批档位 (四档 Harness 权限) */}
           <div className="space-y-1.5">
             <label className="text-xs font-medium text-foreground">
-              工作交互模式 (Interaction Mode)
+              运行权限与审批档位 (Permission Mode)
             </label>
-            <Select value={mode} onValueChange={(m: any) => setMode(m)}>
+            <Select
+              value={permissionMode}
+              onValueChange={(m) => {
+                userPickedPermRef.current = true
+                setPermissionMode(m as LocalPermissionMode)
+              }}
+            >
               <SelectTrigger className="text-xs h-9">
-                <SelectValue placeholder="选择工作模式" />
+                <SelectValue placeholder="选择审批档位" />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="plan" className="text-xs">
+                <SelectItem value="request_review" className="text-xs">
                   <div className="flex items-center space-x-2">
-                    <Compass className="h-3.5 w-3.5 text-violet-500" />
-                    <span className="font-medium">Plan 规划与追问模式</span>
-                    <span className="text-muted-foreground text-[11px]">（推荐：先出方案并主动追问不确定参数）</span>
+                    <Lock className="h-3.5 w-3.5 text-amber-500" />
+                    <span className="font-medium">Requests Review · 全程审批</span>
+                    <span className="text-muted-foreground text-[11px]">（每一步写入与宿主导出均需人工确认）</span>
                   </div>
                 </SelectItem>
-                <SelectItem value="agent" className="text-xs">
+                <SelectItem value="default" className="text-xs">
                   <div className="flex items-center space-x-2">
-                    <Hammer className="h-3.5 w-3.5 text-amber-500" />
-                    <span className="font-medium">Build 建模与自愈模式</span>
-                    <span className="text-muted-foreground text-[11px]">（敏捷放样：自动执行几何生成与自愈）</span>
+                    <ShieldCheck className="h-3.5 w-3.5 text-sky-500" />
+                    <span className="font-medium">Default · 标准门禁</span>
+                    <span className="text-muted-foreground text-[11px]">（推荐：工作区受限读写 + 关键动作审批）</span>
                   </div>
                 </SelectItem>
-                <SelectItem value="ask" className="text-xs">
+                <SelectItem value="auto" className="text-xs">
                   <div className="flex items-center space-x-2">
-                    <MessageSquare className="h-3.5 w-3.5 text-sky-500" />
-                    <span className="font-medium">Ask 方案答疑模式</span>
-                    <span className="text-muted-foreground text-[11px]">（只读分析：查阅规范、审图答疑，不改动模型）</span>
+                    <Bot className="h-3.5 w-3.5 text-emerald-500" />
+                    <span className="font-medium">Auto · 工作区自治</span>
+                    <span className="text-muted-foreground text-[11px]">（工作区内自动放行，高危脚本/外部目录仍审批）</span>
+                  </div>
+                </SelectItem>
+                <SelectItem value="turbo" className="text-xs">
+                  <div className="flex items-center space-x-2">
+                    <Zap className="h-3.5 w-3.5 text-rose-500" />
+                    <span className="font-medium">Turbo · 极速全放行</span>
+                    <span className="text-muted-foreground text-[11px]">（跳过一般确认，仍受组织 DENY 锁约束）</span>
                   </div>
                 </SelectItem>
               </SelectContent>

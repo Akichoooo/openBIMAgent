@@ -35,6 +35,8 @@ import {
   FileText,
   Sun,
   Moon,
+  Search,
+  X,
 } from "lucide-react"
 import { toast } from "sonner"
 import { on } from "@/lib/events"
@@ -102,6 +104,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   runningSessionId,
 }) => {
   const [sessions, setSessions] = useState<SessionItem[]>([])
+  const [searchQuery, setSearchQuery] = useState("")
+  const [matchedSearch, setMatchedSearch] = useState<{ query: string; ids: Set<string> } | null>(null)
   const [loading, setLoading] = useState(false)
   const [pinnedIds, setPinnedIds] = useState<string[]>([])
   const [currentWorkspaceId, setCurrentWorkspaceId] = useState<string | null>(null)
@@ -297,6 +301,41 @@ export const Sidebar: React.FC<SidebarProps> = ({
     })
   }
 
+  // Debounced full-text session search via GET /api/v1/sessions/search
+  useEffect(() => {
+    const q = searchQuery.trim()
+    if (q.length < 2) return
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      api
+        .searchSessions(q, 20)
+        .then((hits) => {
+          if (cancelled) return
+          setMatchedSearch({
+            query: q,
+            ids: new Set(hits.map((h: any) => String(h.session_id || h.id || "")).filter(Boolean)),
+          })
+        })
+        .catch(() => {})
+    }, 180)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [searchQuery])
+
+  const filteredSessions = useMemo(() => {
+    const trimmed = searchQuery.trim()
+    if (!trimmed) return sessions
+    const q = trimmed.toLowerCase()
+    const ftsIds = matchedSearch?.query === trimmed ? matchedSearch.ids : null
+    return sessions.filter((s) => {
+      const titleHit = getSessionTitle(s).toLowerCase().includes(q) || s.session_id.toLowerCase().includes(q)
+      const ftsHit = ftsIds ? ftsIds.has(s.session_id) : false
+      return titleHit || ftsHit
+    })
+  }, [sessions, searchQuery, matchedSearch])
+
   // 以真实工程文件夹 (Workspace) 严谨组织目录分组，严格使用真实工程文件夹名称，绝不以规范领域 (Playbook) 命名
   interface FolderGroup {
     id: string
@@ -311,7 +350,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         {
           id: currentWorkspaceId || "default",
           name: "openBIMAgent",
-          sessions: sortSessions(sessions),
+          sessions: sortSessions(filteredSessions),
         },
       ]
     }
@@ -327,7 +366,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     })
 
     const unassigned: SessionItem[] = []
-    sessions.forEach((s) => {
+    filteredSessions.forEach((s) => {
       if (s.workspace && wsMap.has(s.workspace)) {
         wsMap.get(s.workspace)!.sessions.push(s)
       } else if (currentWorkspaceId && wsMap.has(currentWorkspaceId)) {
@@ -353,7 +392,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }
 
     return result
-  }, [workspaces, sessions, currentWorkspaceId, pinnedIds])
+  }, [workspaces, filteredSessions, currentWorkspaceId, pinnedIds])
 
   return (
     <aside
@@ -368,18 +407,44 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <button
           onClick={() => (onNewChat ? onNewChat() : onOpenNewTask())}
           className="shrink-0 h-9 w-9 flex items-center justify-center rounded-xl bg-violet-600 hover:bg-violet-700 active:scale-95 text-white shadow-xs transition-all cursor-pointer group"
-          title="新建对话 (⌘K)"
+          title="新建空白对话"
           aria-label="新建对话"
         >
           <Plus className="h-4 w-4 stroke-[2.5] group-hover:rotate-90 transition-transform duration-200" />
         </button>
       </div>
 
+      {/* 搜索任务输入框 */}
+      <div className="px-2.5 pb-1.5 shrink-0">
+        <div className="relative flex items-center">
+          <Search className="h-3.5 w-3.5 text-neutral-400 absolute left-2.5 pointer-events-none" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="搜索会话标题或对话内容..."
+            className="w-full h-7 pl-7 pr-6 rounded-lg border border-neutral-200/80 dark:border-neutral-800 bg-background/80 text-xs text-foreground placeholder:text-neutral-400 outline-none focus:border-primary/60"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery("")}
+              className="absolute right-1.5 p-0.5 rounded text-neutral-400 hover:text-foreground"
+              aria-label="清空搜索"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          )}
+        </div>
+      </div>
+
       {/* 任务列表分类条 (包含刷新按钮，对齐图三) */}
       <div className="px-3 pt-1 pb-1 flex items-center justify-between text-[11px] font-semibold text-neutral-500 dark:text-neutral-400 shrink-0">
         <div className="flex items-center space-x-1.5">
           <span>任务</span>
-          <span className="font-mono text-[10px] text-neutral-400">({sessions.length})</span>
+          <span className="font-mono text-[10px] text-neutral-400">
+            ({searchQuery.trim() ? `${filteredSessions.length}/${sessions.length}` : sessions.length})
+          </span>
         </div>
         <button
           onClick={() => {
@@ -411,16 +476,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
             return (
               <div key={group.id} className="space-y-1">
-                {/* 文件夹分组标题（对齐图二/图三：点击折叠展开，支持三点菜单与新建会话） */}
+                {/* 文件夹分组标题（主折叠按钮 + 同级操作按钮，支持完整键盘可达） */}
                 <div
-                  onClick={() => toggleFolderCollapse(group.id)}
-                  className={`flex items-center justify-between px-1.5 py-1 text-xs font-semibold rounded-lg transition-colors group/folder select-none cursor-pointer ${
+                  className={`flex items-center justify-between px-1.5 py-1 text-xs font-semibold rounded-lg transition-colors group/folder select-none ${
                     isCurrentWs
                       ? "text-neutral-900 dark:text-neutral-100 bg-neutral-200/50 dark:bg-neutral-800/50"
                       : "text-neutral-700 dark:text-neutral-300 hover:bg-neutral-200/40 dark:hover:bg-neutral-800/40"
                   }`}
                 >
-                  <div className="flex items-center space-x-1.5 truncate min-w-0 flex-1">
+                  <button
+                    type="button"
+                    aria-expanded={!isCollapsed}
+                    onClick={() => toggleFolderCollapse(group.id)}
+                    className="flex items-center space-x-1.5 truncate min-w-0 flex-1 text-left rounded px-0.5 py-0.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
                     <Folder className={`h-3.5 w-3.5 shrink-0 ${isCurrentWs ? "text-violet-600 dark:text-violet-400" : "text-neutral-500 dark:text-neutral-400"}`} />
                     <span className="truncate">{folderLabel}</span>
                     {group.sessions.length > 0 && (
@@ -428,16 +497,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         {group.sessions.length}
                       </span>
                     )}
-                  </div>
-                  <div
-                    className="flex items-center space-x-1 shrink-0 text-neutral-400"
-                    onClick={(e) => e.stopPropagation()}
-                  >
+                  </button>
+                  <div className="flex items-center space-x-1 shrink-0 text-neutral-400">
                     {/* 目录操作下拉菜单 (对齐图二: 复制工程名称 / 目录设置，靠左对齐避免遮挡目录文本，打开图一工程目录设置) */}
                     <DropdownMenu>
                       <DropdownMenuTrigger asChild>
                         <button
-                          className="p-0.5 rounded opacity-70 group-hover/folder:opacity-100 hover:bg-neutral-200/70 dark:hover:bg-neutral-800 hover:text-neutral-800 dark:hover:text-neutral-100 transition-all cursor-pointer"
+                          type="button"
+                          aria-label={`${folderLabel} 目录操作`}
+                          className="p-0.5 rounded opacity-70 group-hover/folder:opacity-100 hover:bg-neutral-200/70 dark:hover:bg-neutral-800 hover:text-neutral-800 dark:hover:text-neutral-100 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                           title="目录操作"
                         >
                           <MoreVertical className="h-3 w-3" />
@@ -469,6 +537,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
                     {/* 新建任务 (+) */}
                     <button
+                      type="button"
+                      aria-label={`在「${folderLabel}」新建对话`}
                       onClick={(e) => {
                         e.stopPropagation()
                         if (onNewChat) {
@@ -477,7 +547,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           onOpenNewTask()
                         }
                       }}
-                      className="p-0.5 rounded opacity-70 group-hover/folder:opacity-100 hover:bg-neutral-200/70 dark:hover:bg-neutral-800 hover:text-neutral-800 dark:hover:text-neutral-100 transition-all cursor-pointer"
+                      className="p-0.5 rounded opacity-70 group-hover/folder:opacity-100 hover:bg-neutral-200/70 dark:hover:bg-neutral-800 hover:text-neutral-800 dark:hover:text-neutral-100 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       title={`在「${folderLabel}」工程目录下新建对话`}
                     >
                       <Plus className="h-3 w-3" />
@@ -501,43 +571,51 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       return (
                         <div
                           key={s.session_id}
-                          onClick={() => onSelectSession(s.session_id)}
-                          className={`group relative flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs cursor-pointer transition-all ${
+                          className={`group relative flex items-center justify-between rounded-lg text-xs transition-all ${
                             isActive
                               ? "onyx-session-active"
                               : "text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100 hover:bg-neutral-100/80 dark:hover:bg-neutral-800/60"
                           }`}
                         >
-                          {/* 会话名称与置顶徽标 */}
-                          <div className="flex items-center space-x-1.5 min-w-0 flex-1 pr-12">
-                            {isPinned && (
-                              <Pin className="h-3 w-3 text-amber-500 fill-amber-500 shrink-0 rotate-45" />
+                          {/* 主会话选择按钮（可 Tab 聚焦并回车激活） */}
+                          <button
+                            type="button"
+                            aria-current={isActive ? "page" : undefined}
+                            onClick={() => onSelectSession(s.session_id)}
+                            className="flex-1 min-w-0 flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          >
+                            <span className="flex items-center space-x-1.5 min-w-0 flex-1 pr-12">
+                              {isPinned && (
+                                <Pin className="h-3 w-3 text-amber-500 fill-amber-500 shrink-0 rotate-45" />
+                              )}
+                              <span className="truncate text-xs">
+                                {getSessionTitle(s)}
+                              </span>
+                            </span>
+
+                            {/* 右侧：正在运行状态 (带缺口旋转圆圈，对齐图二) 或 相对时间 (1h) */}
+                            {isRunning ? (
+                              <span className="flex items-center shrink-0 pr-0.5" title="正在执行任务...">
+                                <span className="h-3.5 w-3.5 rounded-full border-[1.5px] border-neutral-300 dark:border-neutral-600 border-t-neutral-800 dark:border-t-neutral-100 animate-spin" />
+                              </span>
+                            ) : (
+                              <span className="text-[10px] text-neutral-400 group-hover:opacity-0 group-focus-within:opacity-0 transition-opacity shrink-0">
+                                {formatRelativeTime(s.last_active)}
+                              </span>
                             )}
-                            <span className="truncate text-xs">
-                              {getSessionTitle(s)}
-                            </span>
-                          </div>
+                          </button>
 
-                          {/* 右侧：正在运行状态 (带缺口旋转圆圈，对齐图二) 或 相对时间 (1h) */}
-                          {isRunning ? (
-                            <div className="flex items-center shrink-0 pr-0.5" title="正在执行任务...">
-                              <div className="h-3.5 w-3.5 rounded-full border-[1.5px] border-neutral-300 dark:border-neutral-600 border-t-neutral-800 dark:border-t-neutral-100 animate-spin" />
-                            </div>
-                          ) : (
-                            <span className="text-[10px] text-neutral-400 group-hover:opacity-0 transition-opacity shrink-0">
-                              {formatRelativeTime(s.last_active)}
-                            </span>
-                          )}
-
-                          {/* 悬浮操作图标 (永久 flex 占位 + 柔和透明度显隐，彻底杜绝 display:none 导致关闭退出动画时回闪到左上角) */}
+                          {/* 悬浮/聚焦操作图标 (同级兄弟节点，避免嵌套 button) */}
                           <div className={`absolute right-1 top-1/2 -translate-y-1/2 flex items-center space-x-0.5 bg-white/95 dark:bg-neutral-900/95 py-0.5 px-1 rounded-md shadow-xs border border-neutral-200/60 dark:border-neutral-800/60 transition-opacity duration-150 ${
                             menuOpenSessionId === s.session_id
                               ? "opacity-100 pointer-events-auto"
-                              : "opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto"
+                              : "opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto"
                           }`}>
                             <button
+                              type="button"
+                              aria-label={isPinned ? "取消置顶" : "置顶会话"}
                               onClick={(e) => togglePin(s.session_id, e)}
-                              className={`p-1 rounded hover:bg-neutral-100 dark:hover:bg-neutral-800 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 transition-colors ${
+                              className={`p-1 rounded hover:bg-neutral-100 dark:hover:bg-neutral-800 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                                 isPinned ? "text-amber-500" : ""
                               }`}
                               title={isPinned ? "取消置顶" : "置顶会话"}
@@ -546,8 +624,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
                             </button>
 
                             <button
+                              type="button"
+                              aria-label="移入归档"
                               onClick={(e) => handleArchive(s.session_id, e)}
-                              className="p-1 rounded hover:bg-neutral-100 dark:hover:bg-neutral-800 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 transition-colors"
+                              className="p-1 rounded hover:bg-neutral-100 dark:hover:bg-neutral-800 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                               title="移入归档"
                             >
                               <Archive className="h-3.5 w-3.5" />
@@ -567,8 +647,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
                             >
                               <DropdownMenuTrigger asChild>
                                 <button
+                                  type="button"
+                                  aria-label="更多会话操作"
                                   onClick={(e) => e.stopPropagation()}
-                                  className={`p-1 rounded hover:bg-neutral-100 dark:hover:bg-neutral-800 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 transition-colors ${
+                                  className={`p-1 rounded hover:bg-neutral-100 dark:hover:bg-neutral-800 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                                     menuOpenSessionId === s.session_id ? "bg-neutral-200/80 dark:bg-neutral-800 text-neutral-800 dark:text-neutral-100" : ""
                                   }`}
                                   title="更多操作"

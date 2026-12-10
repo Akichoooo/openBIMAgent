@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from "react"
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
+import React, { useState } from "react"
+import { Card, CardContent } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Switch } from "@/components/ui/switch"
 import {
@@ -10,48 +10,38 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import {
-  ShieldCheck,
-  ShieldAlert,
-  Terminal,
-  Cpu,
   Search,
-  Wrench,
-  CheckCircle2,
-  Folder,
-  Layers,
-  Sparkles,
-  ExternalLink,
   RotateCw,
-  Sliders,
-  Check,
 } from "lucide-react"
 import { toast } from "sonner"
 import { api } from "@/services/api"
+import { emit } from "@/lib/events"
+import { readBool, readStored, writeStored } from "@/lib/storage"
 
 export function GeneralTab() {
   // 沙箱设置与权限 (对标图三)
   const [sandboxScope, setSandboxScope] = useState<string>(() => {
-    return localStorage.getItem("wb_sandbox_scope") || "restricted"
+    return readStored("wb_sandbox_scope") || "restricted"
   })
   const [defaultPerm, setDefaultPerm] = useState<boolean>(() => {
-    return localStorage.getItem("wb_perm_default") !== "false"
+    return readBool("wb_perm_default", true)
   })
   const [fullAccess, setFullAccess] = useState<boolean>(() => {
-    return localStorage.getItem("wb_perm_full") === "true"
+    return readBool("wb_perm_full", false)
   })
 
   // 常规运行环境 (对标图二)
   const [defaultEditor, setDefaultEditor] = useState<string>(() => {
-    return localStorage.getItem("wb_default_editor") || "vscode"
+    return readStored("wb_default_editor") || "vscode"
   })
   const [agentEnv, setAgentEnv] = useState<string>(() => {
-    return localStorage.getItem("wb_agent_env") || "native"
+    return readStored("wb_agent_env") || "native"
   })
   const [shell, setShell] = useState<string>(() => {
-    return localStorage.getItem("wb_shell") || "powershell"
+    return readStored("wb_shell") || "powershell"
   })
   const [terminalPosition, setTerminalPosition] = useState<"bottom" | "right">(() => {
-    return (localStorage.getItem("wb_terminal_pos") as any) || "bottom"
+    return (readStored("wb_terminal_pos") as "bottom" | "right") || "bottom"
   })
 
   // 依赖项与诊断 (对标图三)
@@ -61,26 +51,26 @@ export function GeneralTab() {
 
   // 网页搜索与交互 (对标图三)
   const [webSearchMode, setWebSearchMode] = useState<string>(() => {
-    return localStorage.getItem("wb_web_search") || "cached"
+    return readStored("wb_web_search") || "cached"
   })
   const [verbosity, setVerbosity] = useState<string>(() => {
-    return localStorage.getItem("wb_verbosity") || "default"
-  })
-  const [reasoningSummary, setReasoningSummary] = useState<string>(() => {
-    return localStorage.getItem("wb_reasoning_summary") || "auto"
+    return readStored("wb_verbosity") || "default"
   })
   const [sendShortcut, setSendShortcut] = useState<string>(() => {
-    return localStorage.getItem("wb_send_shortcut") || "enter"
+    return readStored("wb_send_shortcut") || "enter"
   })
   const [followupMode, setFollowupMode] = useState<string>(() => {
-    return localStorage.getItem("wb_followup_mode") || "queue"
+    return readStored("wb_followup_mode") || "queue"
   })
   const [showCtxUsage, setShowCtxUsage] = useState<boolean>(() => {
-    return localStorage.getItem("wb_show_ctx_usage") !== "false"
+    return readBool("wb_show_ctx_usage", true)
   })
 
   const saveSetting = (key: string, val: string) => {
-    localStorage.setItem(key, val)
+    writeStored(key, val)
+    if (key === "wb_send_shortcut" || key === "wb_followup_mode" || key === "wb_show_ctx_usage") {
+      emit("wb-settings-change")
+    }
   }
 
   const runDiagnostics = async () => {

@@ -1127,6 +1127,18 @@ export const api = {
     return request("/api/v1/skills")
   },
 
+  async invokeSkill(name: string): Promise<{
+    status: string
+    skill?: { name: string; description?: string; when_to_use?: string; source?: string; body: string }
+    error?: string
+  }> {
+    return request("/api/v1/skills/invoke", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    })
+  },
+
   async approveSkillCandidate(candidateId: string): Promise<any> {
     const raw = typeof candidateId === "object" ? ((candidateId as any).file || (candidateId as any).id || "") : String(candidateId || "")
     const file = raw.endsWith(".md") ? raw : `${raw}.md`
@@ -1315,6 +1327,25 @@ export const api = {
   // Runtime Info
   async getRuntimeInfo(): Promise<any> {
     return request("/api/v1/demo/runtime-info")
+  },
+
+  async getRuntimeMode(): Promise<{
+    status: string
+    mode: string
+    direct_host_exports: boolean
+    direct_prompt_invocation: boolean
+  }> {
+    return request("/api/v1/runtime")
+  },
+
+  async getMcpHealth(): Promise<{
+    status: string
+    declared_hosts: string[]
+    live_probe_endpoint: string
+    loop_mcp_governance: string
+    tools: string[]
+  }> {
+    return request("/api/v1/mcp/health")
   },
 
   // 上下文构成（含服务端自动压缩预算 context_budget_ratio）

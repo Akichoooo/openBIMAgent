@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -235,6 +236,90 @@ def _extract_text(completion: dict[str, Any]) -> str:
         return ""
 
 
+def _clean_ref_text(val: Any, limit: int = 120) -> str:
+    return re.sub(r"[\r\n\x00-\x1f]+", " ", str(val or "")).strip()[:limit]
+
+
+def _lookup_ir_ref_summary(session_id: str, obj_id: str) -> str:
+    """Best-effort, read-only lookup of a referenced node/segment in the session's workflow store."""
+    if not session_id or not obj_id:
+        return ""
+    try:
+        from openbimagent.server.municipal_workflow import MunicipalWorkflowStore
+        from openbimagent.server.paths import get_default_workflow_store, sessions_dir
+
+        target_root = (sessions_dir() / "municipal").resolve()
+        store = get_default_workflow_store()
+        if store is None or Path(getattr(store, "root", "")).resolve() != target_root:
+            store = MunicipalWorkflowStore(target_root)
+        state = store.get(session_id)
+    except Exception:
+        return ""
+    if not isinstance(state, dict):
+        return ""
+    cand = state.get("candidate") if isinstance(state.get("candidate"), dict) else {}
+    for node in cand.get("nodes") or []:
+        if isinstance(node, dict) and str(node.get("node_id") or "") == obj_id:
+            parts = [
+                f"{k}={node[k]}"
+                for k in ("x_m", "y_m", "ground_elevation_m", "invert_anchor_m")
+                if node.get(k) is not None
+            ]
+            if parts:
+                return f"节点 {obj_id} ({', '.join(parts)})"[:220]
+    for seg in cand.get("segments") or []:
+        if isinstance(seg, dict) and str(seg.get("segment_id") or "") == obj_id:
+            parts = [
+                f"{k}={seg[k]}"
+                for k in (
+                    "start_node_id",
+                    "end_node_id",
+                    "diameter_mm",
+                    "inner_diameter_mm",
+                    "outer_diameter_mm",
+                    "design_slope",
+                    "surface_context",
+                )
+                if seg.get(k) is not None
+            ]
+            if parts:
+                return f"管段 {obj_id} ({', '.join(parts)})"[:220]
+    return ""
+
+
+def _format_refs_context(raw_refs: Any, session_id: str = "") -> str:
+    """将前端 @mention refs 规范化为有界只读提示段（不读取宿主文件系统路径）。"""
+    if not isinstance(raw_refs, list) or not raw_refs:
+        return ""
+    lines: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for item in raw_refs:
+        if not isinstance(item, dict):
+            continue
+        kind = _clean_ref_text(item.get("kind"), 16).lower()
+        name = _clean_ref_text(item.get("name"), 120)
+        if kind not in {"ir", "rule", "file", "memory"} or not name:
+            continue
+        if kind == "file":
+            # 仅保留文件名，绝不回显或探测本地目录路径
+            name = Path(name.replace("\\", "/")).name
+            if not name or name in {".", ".."}:
+                continue
+        key = (kind, name)
+        if key in seen:
+            continue
+        seen.add(key)
+        extra = _lookup_ir_ref_summary(session_id, name) if kind == "ir" else ""
+        entry = f"- @{kind}:{name}" + (f" -> {extra}" if extra else "")
+        lines.append(entry[:220])
+        if len(lines) >= 8:
+            break
+    if not lines:
+        return ""
+    section = "[用户显式引用上下文]\n" + "\n".join(lines)
+    return section[:1500]
+
+
 def add_chat(app: FastAPI) -> None:
     """注册 POST /api/v1/chat（由 build_demo_app 调用；变更方法，受 token 守卫）。"""
 
@@ -269,8 +354,12 @@ def add_chat(app: FastAPI) -> None:
         model, base_url, api_key = resolved
 
         history = _session_history(session_id) if session_id else []
+        sys_prompt = _SYSTEM_PROMPT
+        refs_ctx = _format_refs_context(body.get("refs"), session_id)
+        if refs_ctx:
+            sys_prompt += "\n" + refs_ctx
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "system", "content": sys_prompt},
             *history,
             {"role": "user", "content": message},
         ]
@@ -409,6 +498,9 @@ def add_chat_stream(app: FastAPI) -> None:
         eff_dialect, eff_headers = _resolve_dialect_and_headers(model, base_url)
         history = _session_history(session_id) if session_id else []
         sys_prompt = _SYSTEM_PROMPT
+        refs_ctx = _format_refs_context(body.get("refs"), session_id)
+        if refs_ctx:
+            sys_prompt += "\n" + refs_ctx
         if mode == "plan":
             sys_prompt += "\n[只读模式] 仅输出方案/计划/分析,禁止调用任何写工具或修改操作。"
         messages: list[dict[str, Any]] = [

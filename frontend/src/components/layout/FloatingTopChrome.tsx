@@ -49,6 +49,8 @@ export interface FloatingTopChromeProps {
   onViewModeChange: (mode: WorkspaceViewMode) => void
   problemCount: number
   isExecutable: boolean
+  isConfirmed?: boolean
+  deliveryStatus?: string
   isDark: boolean
   onToggleTheme: () => void
   onOpenSettings: (tab?: string) => void
@@ -80,6 +82,8 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
   onViewModeChange,
   problemCount,
   isExecutable,
+  isConfirmed = false,
+  deliveryStatus = "",
   isDark,
   onToggleTheme,
   onOpenSettings,
@@ -153,6 +157,25 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
     { id: "review", label: "复核与导出" },
   ]
 
+  const delivered = deliveryStatus === "completed" || deliveryStatus === "partial"
+  const reviewBadgeText = delivered
+    ? "已交付"
+    : isExecutable && isConfirmed
+    ? "已确认"
+    : isExecutable
+    ? "待确认"
+    : problemCount
+  const reviewBadgeTone = (active: boolean) =>
+    active
+      ? "bg-white/20 text-white"
+      : delivered || (isExecutable && isConfirmed)
+      ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+      : isExecutable
+      ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+      : problemCount > 0
+      ? "bg-rose-500/15 text-rose-600 dark:text-rose-400"
+      : "bg-muted text-muted-foreground"
+
   const capsuleBase = "rounded-full border border-border/80 bg-background/95 backdrop-blur-md shadow-sm"
 
   return (
@@ -168,7 +191,7 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
               type="button"
               onClick={() => setSessionMenuOpen((v) => !v)}
               className="flex items-center gap-1 px-2 py-0.5 rounded-full hover:bg-muted font-medium max-w-[110px] xl:max-w-[150px] transition-colors"
-              title="切换工作区 / 会话列表 (⌘K 新建)"
+              title="切换工作区 / 会话列表"
             >
               <span className="truncate">{activeSessionTitle || "未选择会话"}</span>
               <ChevronDown className="h-3 w-3 shrink-0 text-muted-foreground" />
@@ -273,17 +296,9 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
                 )}
                 {tab.id === "review" && (
                   <span
-                    className={`px-1.5 py-0.5 rounded-full text-[10px] leading-none font-mono tabular-nums ${
-                      active
-                        ? "bg-white/20 text-white"
-                        : isExecutable
-                        ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                        : problemCount > 0
-                        ? "bg-rose-500/15 text-rose-600 dark:text-rose-400"
-                        : "bg-muted text-muted-foreground"
-                    }`}
+                    className={`px-1.5 py-0.5 rounded-full text-[10px] leading-none font-mono tabular-nums ${reviewBadgeTone(active)}`}
                   >
-                    {isExecutable ? "PASS" : problemCount}
+                    {reviewBadgeText}
                   </span>
                 )}
               </button>
@@ -415,17 +430,9 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
                 <span>{tab.label}</span>
                 {tab.id === "review" && (
                   <span
-                    className={`px-1 py-0.5 rounded-full text-[9px] leading-none font-mono tabular-nums ${
-                      active
-                        ? "bg-white/20 text-white"
-                        : isExecutable
-                        ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                        : problemCount > 0
-                        ? "bg-rose-500/15 text-rose-600 dark:text-rose-400"
-                        : "bg-muted text-muted-foreground"
-                    }`}
+                    className={`px-1 py-0.5 rounded-full text-[9px] leading-none font-mono tabular-nums ${reviewBadgeTone(active)}`}
                   >
-                    {isExecutable ? "PASS" : problemCount}
+                    {reviewBadgeText}
                   </span>
                 )}
               </button>

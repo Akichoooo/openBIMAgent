@@ -198,6 +198,7 @@ export function MunicipalWorkbench({
   externalLoaded,
   onStateChange,
   exportHostRequest,
+  onCreateSession,
 }: {
   sessionId: string | null
   sourceIr?: any
@@ -208,7 +209,9 @@ export function MunicipalWorkbench({
   externalLoaded?: boolean
   onStateChange?: (state: MunicipalState) => void
   /** 顶栏导出菜单请求：直接打开对应宿主的导出确认面板（区分 Vectorworks / Blender） */
-  exportHostRequest?: { host: "vectorworks" | "blender"; seq: number } | null
+  exportHostRequest?: { sessionId?: string | null; host: "vectorworks" | "blender"; seq: number; scrollOnly?: boolean } | null
+  /** 空会话时点击创建会话并直达录入 */
+  onCreateSession?: () => void
 }) {
   const controlled = externalState !== undefined
   const [state, setState] = useState<MunicipalState | null>(() => (controlled ? externalState : null))
@@ -339,19 +342,46 @@ export function MunicipalWorkbench({
     return () => { active = false }
   }, [])
 
-  // 顶栏导出菜单 → 打开对应宿主的导出确认面板（seq 变化即视为一次新请求）
+  // 顶栏导出菜单 → 仅在已确认且可执行的同会话中打开对应宿主的导出确认面板；否则滚动引导至确认区
   const exportPanelRef = useRef<HTMLDivElement | null>(null)
-  const pendingExportScroll = useRef(false)
+  const confirmSectionRef = useRef<HTMLDivElement | null>(null)
+  const confirmCheckboxRef = useRef<HTMLInputElement | null>(null)
+  const deliveryReceiptRef = useRef<HTMLDivElement | null>(null)
+  const pendingExportScroll = useRef<"export" | "confirm" | null>(null)
+  const lastExportReqSeqRef = useRef(0)
   useEffect(() => {
-    if (!exportHostRequest) return
-    pendingExportScroll.current = true
-    setExportHost(exportHostRequest.host)
-  }, [exportHostRequest])
+    if (!exportHostRequest || exportHostRequest.seq === lastExportReqSeqRef.current) return
+    if (exportHostRequest.sessionId && exportHostRequest.sessionId !== sessionId) return
+    if (controlled && !externalLoaded && !state) return
+    const req = exportHostRequest
+    const timer = window.setTimeout(() => {
+      lastExportReqSeqRef.current = req.seq
+      const canOpenExport =
+        !dirtyRef.current &&
+        !!state?.confirmation &&
+        !!state?.validation?.executable &&
+        !req.scrollOnly
+      if (canOpenExport) {
+        pendingExportScroll.current = "export"
+        setExportHost(req.host)
+      } else {
+        pendingExportScroll.current = "confirm"
+        setExportHost("")
+        confirmSectionRef.current?.scrollIntoView?.({ behavior: "smooth", block: "center" })
+      }
+    }, 0)
+    return () => window.clearTimeout(timer)
+  }, [exportHostRequest, sessionId, state, controlled, externalLoaded])
   // 面板位于长表单底部：打开后滚到可见位置，避免「点了菜单没反应」
   useEffect(() => {
-    if (!exportHost || !pendingExportScroll.current) return
-    pendingExportScroll.current = false
-    exportPanelRef.current?.scrollIntoView({ behavior: "smooth", block: "center" })
+    if (!pendingExportScroll.current) return
+    if (pendingExportScroll.current === "export" && exportHost) {
+      pendingExportScroll.current = null
+      exportPanelRef.current?.scrollIntoView?.({ behavior: "smooth", block: "center" })
+    } else if (pendingExportScroll.current === "confirm") {
+      pendingExportScroll.current = null
+      confirmSectionRef.current?.scrollIntoView?.({ behavior: "smooth", block: "center" })
+    }
   }, [exportHost])
 
   useEffect(() => {
@@ -467,6 +497,186 @@ export function MunicipalWorkbench({
   const ifcDownloadUrl = sessionId ? api.municipalIfcDownloadUrl(sessionId) : ""
   const previousDelivery = state ? [...state.history, state.delivery].filter(item => item.host === exportHost && item.revision === state.revision && item.status).at(-1) : undefined
   const retryDelivery = ["failed", "interrupted"].includes(previousDelivery?.status || "")
+  const openExportForHost = (host: "vectorworks" | "blender") => {
+    if (exportHost === host) {
+      exportPanelRef.current?.scrollIntoView?.({ behavior: "smooth", block: "center" })
+      return
+    }
+    pendingExportScroll.current = "export"
+    setExportHost(host)
+  }
+  const jumpToConfirm = () => {
+    confirmSectionRef.current?.scrollIntoView?.({ behavior: "smooth", block: "center" })
+    confirmCheckboxRef.current?.focus?.()
+  }
+  const handleDownloadIfc = async (e?: React.MouseEvent<HTMLAnchorElement>) => {
+    if (!ifcDownloadUrl || !state) return
+    const authFn = (api as any)?.authHeaders
+    if (typeof authFn !== "function" || typeof fetch !== "function" || typeof URL.createObjectURL !== "function") return
+    e?.preventDefault()
+    try {
+      const resp = await fetch(ifcDownloadUrl, { headers: authFn() })
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+      const blob = await resp.blob()
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement("a")
+      a.href = url
+      a.download = `municipal-${sessionId || "model"}-r${state.revision}.ifc`
+      a.click()
+      URL.revokeObjectURL(url)
+    } catch (err: any) {
+      setError(err?.message || "IFC 下载失败")
+    }
+  }
+  const deliveryHostLabel =
+    state?.delivery?.host === "blender"
+      ? "Blender"
+      : state?.delivery?.host === "vectorworks"
+      ? "Vectorworks"
+      : (deliveryReceipt?.host || "宿主")
+  const deliveryOutputPath = (state?.delivery as any)?.output_path || deliveryReceipt?.output_path
+  const topNextStepCard = state && variant === "tab" ? (() => {
+    if (dirty) {
+      return (
+        <div aria-label="当前流程下一步" className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-sm font-semibold text-foreground">r{state.revision} · 表单有未保存修改 · 下一步：保存并检查</span>
+            <Button size="sm" disabled={!!busy} onClick={() => action("save", "保存并检查")}>保存并检查</Button>
+          </div>
+          <p className="text-xs text-muted-foreground">保存修改后才会刷新确定性合规校验与 3D/IFC 交付门禁。</p>
+        </div>
+      )
+    }
+
+    const dStatus =
+      state.delivery?.status &&
+      (state.delivery.revision == null || state.delivery.revision === state.revision)
+        ? state.delivery.status
+        : ""
+    if (dStatus) {
+      const statusTitle =
+        dStatus === "completed"
+          ? `r${state.revision} · 交付完成（${deliveryHostLabel}）`
+          : dStatus === "partial"
+          ? `r${state.revision} · 交付部分完成（${deliveryHostLabel}）`
+          : dStatus === "running"
+          ? `r${state.revision} · 正在交付（${deliveryHostLabel}）`
+          : `r${state.revision} · 交付未完成（${deliveryHostLabel}）`
+      const targetHost: "vectorworks" | "blender" = state.delivery?.host === "blender" ? "blender" : "vectorworks"
+      return (
+        <div
+          aria-label="当前交付状态与快捷操作"
+          className="rounded-xl border border-border bg-card p-3.5 shadow-xs space-y-2"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-sm font-semibold text-foreground">{statusTitle}</span>
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span className="px-2 py-0.5 rounded-full bg-muted text-foreground">
+                语义：{deliverySemanticVerified ? "通过" : deliveryReceipt?.semantic_comparison_report ? "未通过" : "未验证"}
+              </span>
+              <span className="px-2 py-0.5 rounded-full bg-muted text-foreground">
+                几何：{geometryStatusLabel(deliveryGeometryStatus)}
+              </span>
+              <span className="px-2 py-0.5 rounded-full bg-muted text-foreground">
+                IFC：{deliveryIfc ? (ifcVerified ? "已验证" : ifcFailed ? "未通过" : ifcGeneration?.status === "generated" ? "已生成" : "未执行") : "未生成"}
+              </span>
+            </div>
+          </div>
+          {deliveryOutputPath && (
+            <p className="text-xs font-mono break-all text-muted-foreground">交付文件：{deliveryOutputPath}</p>
+          )}
+          {(state.delivery?.error || deliveryIfc?.error) && (
+            <p className="text-xs text-destructive break-words">{state.delivery?.error || deliveryIfc?.error}</p>
+          )}
+          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+            {ifcGeneration?.status === "generated" && (
+              <a
+                className="inline-flex items-center justify-center rounded-md border border-input bg-background px-3 py-1.5 text-xs font-medium hover:bg-accent"
+                href={ifcDownloadUrl}
+                download
+                onClick={handleDownloadIfc}
+              >
+                下载 IFC
+              </a>
+            )}
+            {ifcFailed && canRetryIfc && (
+              <Button size="sm" variant="outline" disabled={!!busy} onClick={retryIfcOnly}>
+                重试 IFC
+              </Button>
+            )}
+            {(dStatus === "failed" || dStatus === "interrupted") && (
+              <Button size="sm" variant="outline" disabled={!!busy} onClick={() => openExportForHost(targetHost)}>
+                重新执行交付
+              </Button>
+            )}
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => deliveryReceiptRef.current?.scrollIntoView?.({ behavior: "smooth", block: "center" })}
+            >
+              查看完整回执
+            </Button>
+          </div>
+        </div>
+      )
+    }
+
+    if (!ready) {
+      return (
+        <div aria-label="当前流程下一步" className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3.5 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-sm font-semibold text-foreground">
+              r{state.revision} · 尚有 {problems.length} 项待处理问题 · 下一步：修正或生成建议
+            </span>
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" variant="outline" disabled={!!busy} onClick={() => action("propose", "生成修复建议")}>
+                生成修复建议
+              </Button>
+              {!!state.proposal?.patches?.length && (
+                <Button
+                  size="sm"
+                  disabled={!!busy}
+                  onClick={() => action("apply", "应用修复并复查", { proposal_id: state.proposal?.proposal_id })}
+                >
+                  应用修复并复查
+                </Button>
+              )}
+            </div>
+          </div>
+          <p className="text-xs text-muted-foreground">解决硬约束冲突或补充未知条件后，即可进入人工确认与宿主交付。</p>
+        </div>
+      )
+    }
+
+    if (!state.confirmation) {
+      return (
+        <div aria-label="当前流程下一步" className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3.5 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-sm font-semibold text-foreground">r{state.revision} · 规则校核通过 · 待人工确认</span>
+            <Button size="sm" onClick={jumpToConfirm}>前往人工确认</Button>
+          </div>
+          <p className="text-xs text-muted-foreground">确定性校核已通过；请核对参数与未检查范围并勾选确认，随后即可导出。</p>
+        </div>
+      )
+    }
+
+    return (
+      <div aria-label="当前流程下一步" className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3.5 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-sm font-semibold text-foreground">r{state.revision} · 已人工确认 · 可交付宿主</span>
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" disabled={!!busy} onClick={() => openExportForHost("vectorworks")}>
+              交付至 Vectorworks
+            </Button>
+            <Button size="sm" variant="outline" disabled={!!busy} onClick={() => openExportForHost("blender")}>
+              交付至 Blender
+            </Button>
+          </div>
+        </div>
+        <p className="text-xs text-muted-foreground">人工确认已锁定版本 r{state.revision}，可直接选择宿主生成模型与 IFC4X3 报告。</p>
+      </div>
+    )
+  })() : null
   const leftFormContent = <>
     <p className="max-w-prose text-muted-foreground">小型重力污水网：填写条件 → 检查问题 → 审阅修复 → 锁定参数 → 确认导出。坐标和标高单位为米；DN 是名义管径，实际内外径请按管材资料填写。</p>
     {pendingExternalState && (
@@ -549,6 +759,7 @@ export function MunicipalWorkbench({
   </>
 
   const rightReviewContent = state ? <div className="space-y-4">
+          {topNextStepCard}
           <div className="space-y-2"><h3 className="font-medium">检查结果{dirty ? "（对应已保存版本）" : ""}</h3>
             <p className="text-xs text-muted-foreground">几何与领域规则判断数值；视觉检查提供可定位的疑点。未检查项不算通过，也不代表已完成水力或工程合规审查。</p>
             {problems.length === 0 ? <p>当前检查范围内没有待处理问题。</p> : <ul className="divide-y divide-border">{problems.map((issue: any, i: number) => <li key={i} className="py-2 space-y-1">
@@ -595,9 +806,9 @@ export function MunicipalWorkbench({
               <p className="text-xs text-muted-foreground">应用后会重新运行完整确定性校验；旧视觉结果和人工确认失效，必须再次视觉检查才能声称视觉疑点已修复。</p>
             </div>}
           </div>
-          <div className="border-t border-border pt-4 space-y-3">
+          <div ref={confirmSectionRef} className="border-t border-border pt-4 space-y-3">
             {!!outsideScope.length && <div className="text-xs text-muted-foreground"><p>本轮未检查范围（不计为通过）：</p><ul className="list-disc pl-4">{outsideScope.map((issue: any, i: number) => <li key={i}>{issue.detail}</li>)}</ul></div>}
-            <label className="flex items-start gap-2"><input type="checkbox" className="mt-1" checked={reviewed} disabled={!ready || !!busy} onChange={e => setReviewed(e.target.checked)} /><span>我已核对当前参数、问题列表及未检查范围{!visualDone ? "，知悉本版尚未完成视觉检查" : "，已查看视觉结果与不确定性"}，确认这一版可交给宿主执行。</span></label>
+            <label className="flex items-start gap-2"><input ref={confirmCheckboxRef} type="checkbox" className="mt-1" checked={reviewed} disabled={!ready || !!busy} onChange={e => setReviewed(e.target.checked)} /><span>我已核对当前参数、问题列表及未检查范围{!visualDone ? "，知悉本版尚未完成视觉检查" : "，已查看视觉结果与不确定性"}，确认这一版可交给宿主执行。</span></label>
             <div className="flex flex-wrap gap-2"><Button disabled={!ready || !reviewed || !!busy} onClick={() => action("confirm", "确认当前版本", { reviewed: true, review_token: state.review_token })}>确认版本 {state.revision}</Button>
               <Button variant="outline" disabled={dirty || !state.confirmation || !!busy} onClick={() => setExportHost("vectorworks")}>导出至 Vectorworks</Button>
               <Button variant="ghost" disabled={dirty || !state.confirmation || !!busy} onClick={() => setExportHost("blender")}>导出至 Blender</Button></div>
@@ -610,7 +821,7 @@ export function MunicipalWorkbench({
               {retryDelivery && <p>前次执行未完成或结果未知。请先核对已有文件及宿主文档，确认需要重新执行；本次可能生成另一份宿主模型。</p>}
               <div className="flex gap-2"><Button disabled={!!busy} onClick={() => action("export", "宿主执行与结果检查", { host: exportHost, confirm: true, ...(retryDelivery ? { retry_of: previousDelivery?.execution_id } : {}) })}>{retryDelivery ? "已核对宿主，重新执行" : "确认执行"}</Button><Button variant="ghost" onClick={() => setExportHost("")}>取消</Button></div>
             </div>}
-            {state.delivery.status && <div role="status" className="break-words space-y-1">
+            {state.delivery.status && <div ref={deliveryReceiptRef} role="status" className="break-words space-y-1">
               <p>{state.delivery.status === "completed" ? "宿主实体、语义和几何读回均通过；IFC 结果见下方分层。" : state.delivery.status === "partial" ? "宿主文件已生成（或部分生成）；宿主、IFC 生成与 IFC 检查分层见下。" : state.delivery.status === "running" ? "宿主正在执行…" : "宿主执行未完成。"} {state.delivery.error || state.delivery.receipt?.errors?.join("；")}</p>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
                 <p>宿主结果：{state.delivery.status === "completed" ? "完成" : state.delivery.status === "partial" ? "部分完成" : state.delivery.status === "running" ? "执行中" : "未完成"}</p>
@@ -655,24 +866,7 @@ export function MunicipalWorkbench({
                     className="underline"
                     href={ifcDownloadUrl}
                     download
-                    onClick={async (e) => {
-                      const authFn = (api as any)?.authHeaders
-                      if (typeof authFn !== "function" || typeof fetch !== "function" || typeof URL.createObjectURL !== "function") return
-                      e.preventDefault()
-                      try {
-                        const resp = await fetch(ifcDownloadUrl, { headers: authFn() })
-                        if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
-                        const blob = await resp.blob()
-                        const url = URL.createObjectURL(blob)
-                        const a = document.createElement("a")
-                        a.href = url
-                        a.download = `municipal-${sessionId || "model"}-r${state.revision}.ifc`
-                        a.click()
-                        URL.revokeObjectURL(url)
-                      } catch (err: any) {
-                        setError(err?.message || "IFC 下载失败")
-                      }
-                    }}
+                    onClick={handleDownloadIfc}
                   >
                     下载 IFC
                   </a>
@@ -710,8 +904,16 @@ export function MunicipalWorkbench({
   if (variant === "tab") {
     return <section className="h-full w-full bg-background flex flex-col min-h-0" aria-label="管网检查与修复">
       {!sessionId ? (
-        <div className="flex-1 flex items-center justify-center p-6 pt-20 text-sm text-muted-foreground">
-          先新建或选择一个市政工程对话，再补充坐标、标高和管材尺寸。
+        <div className="flex-1 flex flex-col items-center justify-center p-6 pt-20 text-center space-y-3">
+          <p className="text-sm font-medium text-foreground">先新建或选择一个市政工程对话，再补充坐标、标高和管材尺寸</p>
+          <p className="text-xs text-muted-foreground max-w-md">
+            也可以直接创建一个市政工程会话并打开参数表单，立即开始录入管网条件。
+          </p>
+          {onCreateSession && (
+            <Button size="sm" onClick={onCreateSession}>
+              新建会话并录入管网条件
+            </Button>
+          )}
         </div>
       ) : (
         <div className="flex-1 min-h-0 overflow-y-auto lg:overflow-hidden grid grid-cols-1 lg:grid-cols-12 pt-28 lg:pt-16">

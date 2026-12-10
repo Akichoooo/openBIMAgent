@@ -24,6 +24,8 @@ export interface Scene3DProps {
   frame?: SceneFrame | null
   /** 右侧被浮动对话卡遮挡的宽度（px）：把模型中心移到可见区中心 */
   rightInset?: number
+  /** 对比模式下上层画布不接收指针事件，关闭标签交互与 OrbitControls */
+  interactive?: boolean
   /** 相机同步桥：master 发布、follower 跟随（对比模式下上层 Canvas 不接收指针事件，无反馈环） */
   cameraBridge?: CameraBridge | null
   cameraRole?: "master" | "follower"
@@ -203,6 +205,7 @@ function Pipe({
   hasWarning,
   isLocked,
   compactLabels,
+  interactive = true,
   onSelect,
   onHover,
 }: {
@@ -214,6 +217,7 @@ function Pipe({
   hasWarning: boolean
   isLocked: boolean
   compactLabels: boolean
+  interactive?: boolean
   onSelect?: (id: string) => void
   onHover?: (id: string | null) => void
 }) {
@@ -231,9 +235,9 @@ function Pipe({
           b={p}
           radius={(pipe.outer! / 2000) * (selected ? 1.25 : 1)}
           color={color}
-          onClick={(e) => { e.stopPropagation(); onSelect?.(pipe.id) }}
-          onPointerOver={(e) => { e.stopPropagation(); onHover?.(pipe.id); document.body.style.cursor = "pointer" }}
-          onPointerOut={() => { onHover?.(null); document.body.style.cursor = "auto" }}
+          onClick={interactive ? (e) => { e.stopPropagation(); onSelect?.(pipe.id) } : undefined}
+          onPointerOver={interactive ? (e) => { e.stopPropagation(); onHover?.(pipe.id); document.body.style.cursor = "pointer" } : undefined}
+          onPointerOut={interactive ? () => { onHover?.(null); document.body.style.cursor = "auto" } : undefined}
         />
       )) : (
         <Line
@@ -243,16 +247,17 @@ function Pipe({
           dashed
           dashSize={0.6}
           gapSize={0.35}
-          onClick={(e) => { e.stopPropagation(); onSelect?.(pipe.id) }}
-          onPointerOver={(e) => { e.stopPropagation(); onHover?.(pipe.id); document.body.style.cursor = "pointer" }}
-          onPointerOut={() => { onHover?.(null); document.body.style.cursor = "auto" }}
+          onClick={interactive ? (e) => { e.stopPropagation(); onSelect?.(pipe.id) } : undefined}
+          onPointerOver={interactive ? (e) => { e.stopPropagation(); onHover?.(pipe.id); document.body.style.cursor = "pointer" } : undefined}
+          onPointerOut={interactive ? () => { onHover?.(null); document.body.style.cursor = "auto" } : undefined}
         />
       )}
       {showFull && (
-        <Html position={mid} center zIndexRange={[5, 0]} style={{ pointerEvents: "auto" }}>
+        <Html position={mid} center zIndexRange={[5, 0]} style={{ pointerEvents: interactive ? "auto" : "none" }}>
           <button
             type="button"
-            onClick={(e) => { e.stopPropagation(); onSelect?.(pipe.id) }}
+            disabled={!interactive}
+            onClick={interactive ? (e) => { e.stopPropagation(); onSelect?.(pipe.id) } : undefined}
             className={`mt-8 w-max max-w-56 sm:max-w-72 rounded border px-2 py-0.5 text-[11px] font-medium shadow-sm transition-colors ${
               selected
                 ? "border-indigo-500 bg-indigo-600 text-white"
@@ -290,6 +295,7 @@ export const Scene3D: React.FC<Scene3DProps> = ({
   compactLabels = true,
   frame = null,
   rightInset = 0,
+  interactive = true,
   cameraBridge = null,
   cameraRole = "master",
 }) => {
@@ -361,17 +367,18 @@ export const Scene3D: React.FC<Scene3DProps> = ({
               )}
               <mesh
                 position={point}
-                onClick={(e) => { e.stopPropagation(); onSelectObject?.(n.id) }}
-                onPointerOver={(e) => { e.stopPropagation(); setHoveredId(n.id); document.body.style.cursor = "pointer" }}
-                onPointerOut={() => { setHoveredId(null); document.body.style.cursor = "auto" }}
+                onClick={interactive ? (e) => { e.stopPropagation(); onSelectObject?.(n.id) } : undefined}
+                onPointerOver={interactive ? (e) => { e.stopPropagation(); setHoveredId(n.id); document.body.style.cursor = "pointer" } : undefined}
+                onPointerOut={interactive ? () => { setHoveredId(null); document.body.style.cursor = "auto" } : undefined}
               >
                 <sphereGeometry args={[Math.max(0.28, radius * 0.012), 16, 12]} />
                 <meshStandardMaterial color={selected ? "#6366f1" : isLocked ? "#0284c7" : "#38bdf8"} />
               </mesh>
-              <Html position={top} center zIndexRange={[5, 0]} style={{ pointerEvents: "auto" }}>
+              <Html position={top} center zIndexRange={[5, 0]} style={{ pointerEvents: interactive ? "auto" : "none" }}>
                 <button
                   type="button"
-                  onClick={(e) => { e.stopPropagation(); onSelectObject?.(n.id) }}
+                  disabled={!interactive}
+                  onClick={interactive ? (e) => { e.stopPropagation(); onSelectObject?.(n.id) } : undefined}
                   className={`mb-6 w-max max-w-56 sm:max-w-72 rounded border px-2 py-0.5 text-left text-[11px] shadow-sm transition-colors ${
                     selected
                       ? "border-indigo-500 bg-indigo-600 text-white"
@@ -407,6 +414,7 @@ export const Scene3D: React.FC<Scene3DProps> = ({
             hasWarning={warningIds?.has(pipe.id) ?? false}
             isLocked={lockedIds?.has(pipe.id) ?? false}
             compactLabels={compactLabels}
+            interactive={interactive}
             onSelect={(id) => onSelectObject?.(id)}
             onHover={setHoveredId}
           />
@@ -446,7 +454,7 @@ export const Scene3D: React.FC<Scene3DProps> = ({
               {o.kind === "aabb" ? (
                 <mesh
                   position={toThree(position, origin)}
-                  onClick={(e) => { e.stopPropagation(); onSelectObject?.(o.id) }}
+                  onClick={interactive ? (e) => { e.stopPropagation(); onSelectObject?.(o.id) } : undefined}
                 >
                   <boxGeometry args={[o.max[0] - o.min[0], o.max[2] - o.min[2], o.max[1] - o.min[1]]} />
                   <meshStandardMaterial color={color} transparent opacity={selected ? 0.65 : 0.45} depthWrite={false} />
@@ -458,13 +466,14 @@ export const Scene3D: React.FC<Scene3DProps> = ({
                   radius={o.outer / 2000}
                   color={color}
                   capsule
-                  onClick={(e) => { e.stopPropagation(); onSelectObject?.(o.id) }}
+                  onClick={interactive ? (e) => { e.stopPropagation(); onSelectObject?.(o.id) } : undefined}
                 />
               )}
-              <Html position={toThree(position, origin)} center zIndexRange={[5, 0]} style={{ pointerEvents: "auto" }}>
+              <Html position={toThree(position, origin)} center zIndexRange={[5, 0]} style={{ pointerEvents: interactive ? "auto" : "none" }}>
                 <button
                   type="button"
-                  onClick={(e) => { e.stopPropagation(); onSelectObject?.(o.id) }}
+                  disabled={!interactive}
+                  onClick={interactive ? (e) => { e.stopPropagation(); onSelectObject?.(o.id) } : undefined}
                   className={`mb-10 w-max max-w-56 sm:max-w-72 rounded border px-2 py-0.5 text-[11px] font-medium shadow-sm ${
                     selected
                       ? "border-rose-600 bg-rose-600 text-white"
@@ -478,16 +487,18 @@ export const Scene3D: React.FC<Scene3DProps> = ({
           )
         })}
       </group>
-      <OrbitControls
-        ref={controlsRef}
-        key={resetKey}
-        enableDamping
-        dampingFactor={0.08}
-        autoRotate={autoRotate}
-        autoRotateSpeed={0.8}
-        minDistance={radius * 0.1}
-        maxDistance={radius * 30}
-      />
+      {interactive && (
+        <OrbitControls
+          ref={controlsRef}
+          key={resetKey}
+          enableDamping
+          dampingFactor={0.08}
+          autoRotate={autoRotate}
+          autoRotateSpeed={0.8}
+          minDistance={radius * 0.1}
+          maxDistance={radius * 30}
+        />
+      )}
     </Canvas>
   )
 }

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react"
+import React, { useEffect, useMemo, useState } from "react"
 import type { MunicipalProblemItem } from "@/components/viewport/municipalHelpers"
 import { ProblemDetail } from "@/components/viewport/ProblemDetail"
 import { BottomTerminalPanel } from "./BottomTerminalPanel"
@@ -36,15 +36,13 @@ export const FloatingOutputCard: React.FC<FloatingOutputCardProps> = ({
   useEffect(() => {
     writeStored("openbim_output_collapsed", String(collapsed))
   }, [collapsed])
-  const [selectedTab, setSelectedTab] = useState<"problems" | "terminal" | null>(null)
-  const activeTab: "problems" | "terminal" = selectedTab ?? (problems.length > 0 ? "problems" : "terminal")
-  // 手动选中页签后不再自动切换是已知痛点：只在「问题数增加」时回到自动页签，
-  // 保证新出现的冲突不会被终端页签挡住。
-  const prevProblemCount = useRef(problems.length)
-  useEffect(() => {
-    if (problems.length > prevProblemCount.current) setSelectedTab(null)
-    prevProblemCount.current = problems.length
-  }, [problems.length])
+  const [tabChoice, setTabChoice] = useState<{ tab: "problems" | "terminal"; atCount: number } | null>(null)
+  const activeTab: "problems" | "terminal" =
+    tabChoice && problems.length <= tabChoice.atCount
+      ? tabChoice.tab
+      : problems.length > 0
+        ? "problems"
+        : "terminal"
 
   const recentOutputs = useMemo(() => {
     const out: { ts: string; tag: string; text: string; tone: "ok" | "warn" | "err" | "muted" }[] = []
@@ -111,7 +109,7 @@ export const FloatingOutputCard: React.FC<FloatingOutputCardProps> = ({
         <div className="flex items-center gap-1">
           <button
             type="button"
-            onClick={() => setSelectedTab("problems")}
+            onClick={() => setTabChoice({ tab: "problems", atCount: problems.length })}
             className={`px-2 py-0.5 rounded-md font-medium flex items-center gap-1.5 transition-colors ${
               activeTab === "problems" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
             }`}
@@ -129,7 +127,7 @@ export const FloatingOutputCard: React.FC<FloatingOutputCardProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setSelectedTab("terminal")}
+            onClick={() => setTabChoice({ tab: "terminal", atCount: problems.length })}
             className={`px-2 py-0.5 rounded-md font-medium transition-colors ${
               activeTab === "terminal" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
             }`}
@@ -261,7 +259,7 @@ export const FloatingOutputCard: React.FC<FloatingOutputCardProps> = ({
             sessionId={sessionId}
             running={running}
             sessionTitle={sessionTitle}
-            onClose={() => setSelectedTab("problems")}
+            onClose={() => setTabChoice({ tab: "problems", atCount: problems.length })}
           />
         </div>
       )}

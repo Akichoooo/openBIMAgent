@@ -66,16 +66,20 @@ import {
 } from "@/components/viewport/municipalHelpers"
 import { toast } from "sonner"
 import { emit, on } from "@/lib/events"
+import { readBool, readStored, writeStored } from "@/lib/storage"
 import { ModelPicker, type ReasoningLevel } from "./ModelPicker"
 import { PlanSteps, parsePlanSteps } from "./PlanSteps"
 import { DiffView } from "./DiffView"
+
+const PERMISSION_ORDER: LocalPermissionMode[] = ["request_review", "default", "auto", "turbo"]
 
 // 斜杠命令:通用(agent 标配)+ 建模专用(匹配 BIM 需求)
 const SLASH_COMMANDS = [
   { cmd: "/compact", desc: "上下文压缩说明(服务端自动执行)" },
   { cmd: "/clear", desc: "清空当前输入与流式态" },
-  { cmd: "/model", desc: "切换模型(下方芯片)" },
-  { cmd: "/effort", desc: "切换思考档位(off~max)" },
+  { cmd: "/model", desc: "打开对话设置切换模型" },
+  { cmd: "/effort", desc: "切换思考档位(off/low/medium/high/max)" },
+  { cmd: "/mode", desc: "切换权限档位(review/default/auto/turbo)" },
   { cmd: "/render", desc: "触发 Blender 渲染环(美学精检)" },
   { cmd: "/scad", desc: "触发 OpenSCAD 结构快检环" },
   { cmd: "/vision", desc: "六维视觉评分(critic_render)" },
@@ -244,23 +248,33 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const budgetPct = Math.round(budgetRatio * 100)
 
   // Context 预算上报 App → Header 预算条(pi-mono 范式)
+  // 用 ref 持有回调，避免父组件未 memo 化内联回调引发 Maximum update depth exceeded 死循环
+  const onUsageChangeRef = useRef(onUsageChange)
+  const onEventsChangeRef = useRef(onEventsChange)
+  const onStatusChangeRef = useRef(onStatusChange)
   useEffect(() => {
-    onUsageChange?.(usedTokens, contextWindow)
-  }, [usedTokens, contextWindow, onUsageChange])
+    onUsageChangeRef.current = onUsageChange
+    onEventsChangeRef.current = onEventsChange
+    onStatusChangeRef.current = onStatusChange
+  })
+
+  useEffect(() => {
+    onUsageChangeRef.current?.(usedTokens, contextWindow)
+  }, [usedTokens, contextWindow])
 
   // 运行事件上报 App → 中央底部终端 (VS Code 范式)
   useEffect(() => {
-    onEventsChange?.(events)
-  }, [events, onEventsChange])
+    onEventsChangeRef.current?.(events)
+  }, [events])
 
   // 运行状态与待审批数上报 App → 全局状态栏 StatusBar (VS Code 范式)
   useEffect(() => {
-    onStatusChange?.({
+    onStatusChangeRef.current?.({
       running: runActive || sending,
       currentModel,
       pendingApprovals: approvals.length,
     })
-  }, [runActive, sending, currentModel, approvals.length, onStatusChange])
+  }, [runActive, sending, currentModel, approvals.length])
   const [voiceOn, setVoiceOn] = useState(false)
   const [showCommands, setShowCommands] = useState(false)
   // 长 assistant 消息折叠(默认收起显示总结)+ 展开态
@@ -270,28 +284,42 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const [showQueuedList, setShowQueuedList] = useState(false)
   // 确认后的执行计划 spec(可编辑+Given-When-Then 验收)
   const [, setPlanSpec] = useState<any[] | null>(null)
-  // 权限模式:plan只读(拦截写工具)/agent审批(默认HITL)/yolo自主(跳过审批)
-  const [mode, setMode] = useState<"plan" | "agent" | "yolo">(() => {
-    const saved = localStorage.getItem("wb_mode")
-    return saved === "plan" || saved === "yolo" ? saved : "agent"
-  })
-  useEffect(() => localStorage.setItem("wb_mode", mode), [mode])
-
-  // 四档本地 Agent Harness 权限切换 (request_review / default / auto / turbo)
-  const [permissionMode, setPermissionMode] = useState<LocalPermissionMode>(() => {
-    const saved = localStorage.getItem("wb_permission_mode")
+  // 四档本地 Agent Harness 权限：全局默认值 vs 当前会话运行实例权限隔离
+  const [globalPermissionMode, setGlobalPermissionMode] = useState<LocalPermissionMode>(() => {
+    const saved = readStored("wb_permission_mode")
     return saved === "request_review" || saved === "auto" || saved === "turbo" ? saved : "default"
   })
+  const userChangedGlobalPermRef = useRef(false)
+  const [runPermission, setRunPermission] = useState<{ sessionId: string; mode: LocalPermissionMode } | null>(null)
+  const permissionMode: LocalPermissionMode =
+    (runPermission && runPermission.sessionId === sessionId ? runPermission.mode : null) ?? globalPermissionMode
+  const chatMode: "plan" | "agent" | "yolo" =
+    permissionMode === "request_review" ? "plan" : permissionMode === "turbo" ? "yolo" : "agent"
   useEffect(() => {
     api
       .getPermissionMode()
       .then((res) => {
-        if (res?.permission_mode) {
-          setPermissionMode(res.permission_mode)
-          localStorage.setItem("wb_permission_mode", res.permission_mode)
+        if (res?.permission_mode && !userChangedGlobalPermRef.current) {
+          setGlobalPermissionMode(res.permission_mode)
+          writeStored("wb_permission_mode", res.permission_mode)
         }
       })
       .catch(() => {})
+  }, [])
+  // 通用交互偏好（与 Settings → 通用 页签实时联动）
+  const [sendShortcut, setSendShortcut] = useState<"enter" | "cmd_enter">(() =>
+    readStored("wb_send_shortcut") === "cmd_enter" ? "cmd_enter" : "enter"
+  )
+  const [followupMode, setFollowupMode] = useState<"queue" | "steer">(() =>
+    readStored("wb_followup_mode") === "steer" ? "steer" : "queue"
+  )
+  const [showCtxUsage, setShowCtxUsage] = useState<boolean>(() => readBool("wb_show_ctx_usage", true))
+  useEffect(() => {
+    return on("wb-settings-change", () => {
+      setSendShortcut(readStored("wb_send_shortcut") === "cmd_enter" ? "cmd_enter" : "enter")
+      setFollowupMode(readStored("wb_followup_mode") === "steer" ? "steer" : "queue")
+      setShowCtxUsage(readBool("wb_show_ctx_usage", true))
+    })
   }, [])
   // 全局工具集预设：与顶栏同一来源，切换后广播给顶栏刷新
   const [toolsetPreset, setToolsetPreset] = useState<string>("modeling")
@@ -320,22 +348,40 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   }
 
   const handlePermissionModeChange = async (next: LocalPermissionMode) => {
-    setPermissionMode(next)
-    localStorage.setItem("wb_permission_mode", next)
-    setMode(next === "request_review" ? "plan" : next === "turbo" ? "yolo" : "agent")
+    const labelMap: Record<LocalPermissionMode, string> = {
+      request_review: "Requests Review（全程逐条人工审批）",
+      default: "Default（标准读写与脚本门禁）",
+      auto: "Auto（工作区自治 · 高危脚本/外部目录仍审批）",
+      turbo: "Turbo（极速全放行 · 保留组织 DENY 锁）",
+    }
+    const targetSid = sessionId
+    if (runActive && targetSid) {
+      const prevRunPerm = runPermission
+      setRunPermission({ sessionId: targetSid, mode: next })
+      try {
+        await api.setRunPermissionMode(targetSid, next)
+        toast.success(`当前运行权限已切换: ${labelMap[next]}`)
+      } catch (e: any) {
+        setRunPermission(prevRunPerm)
+        toast.error("权限切换失败: " + (e?.message || String(e)))
+      }
+      return
+    }
+    if (resumableRun && targetSid) {
+      setRunPermission({ sessionId: targetSid, mode: next })
+      toast.info(`恢复后将使用权限档位: ${labelMap[next]}`)
+      return
+    }
+    const prevGlobal = globalPermissionMode
+    userChangedGlobalPermRef.current = true
+    setGlobalPermissionMode(next)
+    writeStored("wb_permission_mode", next)
     try {
       await api.setPermissionMode(next)
-      if (runActive && sessionId) {
-        await api.setRunPermissionMode(sessionId, next)
-      }
-      const labelMap: Record<LocalPermissionMode, string> = {
-        request_review: "Requests Review（全程逐条人工审批）",
-        default: "Default（标准读写与脚本门禁）",
-        auto: "Auto（工作区自治 · 高危脚本/外部目录仍审批）",
-        turbo: "Turbo（极速全放行 · 保留组织 DENY 锁）",
-      }
-      toast.success(`权限档位已切换: ${labelMap[next]}`)
+      toast.success(`默认权限档位已切换: ${labelMap[next]}`)
     } catch (e: any) {
+      setGlobalPermissionMode(prevGlobal)
+      writeStored("wb_permission_mode", prevGlobal)
       toast.error("权限切换失败: " + (e?.message || String(e)))
     }
   }
@@ -344,13 +390,21 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const [questions, setQuestions] = useState<InteractiveQuestionItem[]>([])
   const [customQuestionInputs, setCustomQuestionInputs] = useState<Record<string, string>>({})
   const [answeringQuestionId, setAnsweringQuestionId] = useState<string | null>(null)
+  const [approvalInstructions, setApprovalInstructions] = useState<Record<string, string>>({})
   const [resumableRun, setResumableRun] = useState(false)
   const [resumePrompt, setResumePrompt] = useState("")
   const [resuming, setResuming] = useState(false)
-  // @mention 引用(@ir/@rule/@file/@memory)+ 选中引用列表
+  // @mention 引用(@ir/@rule/@file/@memory)+ 选中引用列表 + 弹出面板键盘游标
   const [mentionOpen, setMentionOpen] = useState(false)
   const [mentionQuery, setMentionQuery] = useState("")
   const [refs, setRefs] = useState<Array<{ kind: string; name: string }>>([])
+  const [popupIdx, setPopupIdx] = useState(0)
+  // 发送历史回溯 (↑/↓) 与双按 Esc 打断防误触计时
+  const [sessionPrompts, setSessionPrompts] = useState<string[]>([])
+  const [historyCursor, setHistoryCursor] = useState(-1)
+  const [draftBeforeHistory, setDraftBeforeHistory] = useState("")
+  const lastEscAtRef = useRef(0)
+  const composerRef = useRef<HTMLTextAreaElement | null>(null)
 
   // Collapsed tool calls
   const [collapsedTools, setCollapsedTools] = useState<Record<string, boolean>>({})
@@ -361,15 +415,21 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const sessionIdRef = useRef(sessionId)
+  useEffect(() => {
+    sessionIdRef.current = sessionId
+  }, [sessionId])
 
   // Load events
   const loadEvents = async () => {
-    if (!sessionId) {
+    const targetSid = sessionId
+    if (!targetSid) {
       setEvents([])
       return
     }
     try {
-      const evs = await api.getSessionEvents(sessionId)
+      const evs = await api.getSessionEvents(targetSid)
+      if (sessionIdRef.current !== targetSid) return
       setEvents((prev) => {
         if (prev.length === evs.length) {
           const lastPrev = prev[prev.length - 1]
@@ -397,8 +457,10 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
   // Load interactive questions (多选/自定义输入)
   const loadQuestions = async () => {
+    const targetSid = sessionId
     try {
-      const res = await api.getQuestions(sessionId || undefined).catch(() => [])
+      const res = await api.getQuestions(targetSid || undefined).catch(() => [])
+      if (sessionIdRef.current !== targetSid) return
       setQuestions(res.filter((q) => !q.status || q.status === "pending"))
     } catch (e) {
       console.error(e)
@@ -433,22 +495,32 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     return on("wb-models-change", refreshModels)
   }, [])
 
-  // 运行状态查询：驱动「停止/打断」与「继续恢复」按钮显隐
+  // 运行状态查询：驱动「停止/打断」「继续恢复」与单次运行权限回显
   const checkRunActive = async () => {
-    if (!sessionId) {
+    const targetSid = sessionId
+    if (!targetSid) {
       setRunActive(false)
       setResumableRun(false)
       return
     }
     try {
       const res = await api.getActiveRun()
+      if (sessionIdRef.current !== targetSid) return
       const runs: any[] = res?.runs || (res?.run ? [res.run] : [])
-      const mine = runs.find((r) => r.session_id === sessionId)
+      const mine = runs.find((r) => r.session_id === targetSid)
       setRunActive(Boolean(mine?.active))
       setResumableRun(Boolean(mine && !mine.active && mine.status === "interrupted"))
+      const pm = mine?.permission_mode
+      if (pm === "request_review" || pm === "default" || pm === "auto" || pm === "turbo") {
+        setRunPermission({ sessionId: targetSid, mode: pm })
+      } else if (!mine) {
+        setRunPermission((cur) => (cur?.sessionId === targetSid ? null : cur))
+      }
     } catch {
-      setRunActive(false)
-      setResumableRun(false)
+      if (sessionIdRef.current === targetSid) {
+        setRunActive(false)
+        setResumableRun(false)
+      }
     }
   }
 
@@ -596,9 +668,10 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     setResuming(true)
     try {
       const promptToSend = (customPrompt ?? resumePrompt).trim()
+      const scopedPerm = runPermission?.sessionId === sessionId ? runPermission.mode : undefined
       await api.resumeRun(sessionId, {
         ...(promptToSend ? { prompt: promptToSend } : {}),
-        permission_mode: permissionMode,
+        ...(scopedPerm ? { permission_mode: scopedPerm } : {}),
       })
       toast.success("已从上次中断检查点继续运行任务")
       setResumePrompt("")
@@ -679,19 +752,38 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     prevRunActiveRef.current = runActive
   }, [runActive, events])
 
-  // 会话切换：重置活动计时/收尾行/停止标记等瞬态,避免跨会话残留
+  // 会话切换：中止旧流式响应并重置所有会话作用域瞬态，避免跨会话残留
   useEffect(() => {
+    abortRef.current?.abort()
     runStartedRef.current = null
     prevRunActiveRef.current = false
     stoppedRef.current = false
+    lastEscAtRef.current = 0
     setWrapUp(null)
     setStopping(false)
+    setSending(false)
+    setStreamingMsg(null)
+    setHistoryCursor(-1)
+    setDraftBeforeHistory("")
+    setShowCommands(false)
+    setMentionOpen(false)
+    setSessionPrompts([])
+    setRefs([])
+    setQueuedMsgs([])
+    setShowQueuedList(false)
+    setPendingCandidateImport(null)
+    setConfirmHostExport(false)
+    setApprovalInstructions({})
+    setCustomQuestionInputs({})
+    setResumePrompt("")
+    setResumableRun(false)
+    setRunPermission(null)
   }, [sessionId])
 
-  // Esc 全局打断（对齐现有打断按钮 handler；输入框聚焦时不劫持按键）
+  // Esc 全局打断（对齐现有打断按钮 handler；输入框聚焦/组合键/长按重复时不劫持）
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || !busy) return
+      if (e.key !== "Escape" || !busy || e.repeat || e.isComposing) return
       const t = e.target as HTMLElement | null
       if (t && (t.tagName === "TEXTAREA" || t.tagName === "INPUT" || t.isContentEditable)) return
       e.preventDefault()
@@ -717,13 +809,15 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     }
   }, [events.length, approvals.length, streamingMsg])
 
-  // 运行中插话纠偏(Devin 范式 mid-run steering):Ctrl/Cmd+Enter 注入指令,不打断当前任务
-  const handleSteer = async () => {
-    const text = inputText.trim()
+  // 运行中插话纠偏(Devin/Codex 范式 mid-run steering):注入指令而不打断当前任务
+  const handleSteer = async (overrideText?: string) => {
+    const text = (overrideText ?? inputText).trim()
     if (!text || !sessionId || !runActive) return
     try {
       const res = await api.steerRun(sessionId, text)
-      setInputText("")
+      if (overrideText === undefined) setInputText("")
+      setHistoryCursor(-1)
+      setSessionPrompts((prev) => (prev[prev.length - 1] === text ? prev : [...prev.slice(-49), text]))
       toast.success(`纠偏指令已注入（待决 ${res.pending} 条）`, {
         description: "已写会话流+审计留痕；审批门与后续角色可消费",
       })
@@ -733,19 +827,56 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     }
   }
 
-  const handleSendMessage = async (e?: React.FormEvent, overrideText?: string) => {
+  const handlePromoteQueuedToSteer = async (idx: number, queuedText: string) => {
+    if (!sessionId || !runActive) return
+    try {
+      const res = await api.steerRun(sessionId, queuedText)
+      setQueuedMsgs((list) => list.filter((_, i) => i !== idx))
+      toast.success(`已转为立即插话纠偏（待决 ${res.pending} 条）`)
+      await loadEvents()
+    } catch (e: any) {
+      toast.error("转插话失败: " + (e?.message || String(e)))
+    }
+  }
+
+  const handleSendMessage = async (
+    e?: React.FormEvent,
+    overrideText?: string,
+    options?: { forceQueue?: boolean }
+  ) => {
     e?.preventDefault()
     const text = (overrideText || inputText).trim()
     if (!text) return
-    // 运行中(sending || runActive)→ 排队而非丢弃;当前任务完成后依次自动发送(引导式续接)
+    setShowCommands(false)
+    setMentionOpen(false)
+    setHistoryCursor(-1)
+    setDraftBeforeHistory("")
+
+    // 本地斜杠命令（/solve 除外）直接分派，避免污染模型对话流
+    if (text.startsWith("/")) {
+      const head = text.split(/\s+/)[0].toLowerCase()
+      if (head !== "/solve" && SLASH_COMMANDS.some((c) => c.cmd === head)) {
+        if (!overrideText) setInputText("")
+        runCommand(text)
+        return
+      }
+    }
+
+    // 运行中(sending || runActive)→ 显式点排队按钮必排队，否则按 followupMode 决定插话或排队
     if ((sending || runActive) && !overrideText) {
+      if (!options?.forceQueue && runActive && sessionId && followupMode === "steer") {
+        await handleSteer(text)
+        return
+      }
       setQueuedMsgs((q) => [...q, text])
       setInputText("")
+      setSessionPrompts((prev) => (prev[prev.length - 1] === text ? prev : [...prev.slice(-49), text]))
       toast.info(`已加入排队：当前任务完成后自动执行 (第 ${queuedMsgs.length + 1} 条)`)
       return
     }
     setInputText("")
     setShowIR(false)
+    setSessionPrompts((prev) => (prev[prev.length - 1] === text ? prev : [...prev.slice(-49), text]))
     setSending(true)
 
     // 乐观插入用户消息（即时反馈；done 后 loadEvents 用后端落盘的真实事件覆盖）
@@ -757,11 +888,15 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     }
     setEvents((prev) => [...prev, fakeEvent])
 
-    // /solve 明确指令走 batch pipeline 批量求解运行（非普通对话）
+    // /solve 明确指令走 batch pipeline 批量求解运行（HTTP /runs 必须走 agent + permissionMode）
     if (text.startsWith("/solve")) {
       try {
-        await api.startRun(text, playbook || "municipal_utility", mode, undefined, permissionMode)
-        await loadEvents()
+        const res = await api.startRun(text, playbook || "municipal_utility", "agent", undefined, permissionMode)
+        if (res?.session_id && res.session_id !== sessionId) {
+          onSessionCreated?.(res.session_id)
+        } else {
+          await loadEvents()
+        }
       } catch (err: any) {
         console.error(err)
         toast.error("任务启动失败: " + err.message)
@@ -780,11 +915,16 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
           playbook: playbook || "municipal_utility",
         })
         effectiveSessionId = created.session_id
+        sessionIdRef.current = effectiveSessionId
         onSessionCreated?.(created.session_id)
       } catch (e: any) {
         console.error("自动建会话失败:", e)
       }
     }
+
+    // 本轮附带的 @refs 消费后即清空，避免污染后续无关对话
+    const outgoingRefs = refs
+    if (outgoingRefs.length > 0) setRefs([])
 
     // 普通对话 → 流式打字机（对齐 Codex/ZCode：思考态 + 逐字正文 + 光标 + 可中断）
     setStreamingMsg({ content: "", reasoning: "" })
@@ -807,23 +947,29 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         },
         ctrl.signal,
         effort,
-        mode,
-        refs
+        chatMode,
+        outgoingRefs
       )
+      if ((sessionIdRef.current || null) !== (effectiveSessionId || null)) {
+        return
+      }
       // done：后端已成对落盘 user+assistant，拉真实事件替换乐观/流式态
       let latestEvs: SessionEvent[] = []
       if (effectiveSessionId) {
         latestEvs = await api.getSessionEvents(effectiveSessionId)
+        if ((sessionIdRef.current || null) !== (effectiveSessionId || null)) {
+          return
+        }
         setEvents(latestEvs)
       } else {
         await loadEvents()
       }
-      if (onAutoSyncCandidate) {
+      if (onAutoSyncCandidate && (sessionIdRef.current || null) === (effectiveSessionId || null)) {
         const lastAssistant = [...latestEvs].reverse().find((e) => e.type === "message" && e.payload?.role === "assistant")?.payload?.content
         const candidateText = streamedReplyText || (typeof lastAssistant === "string" ? lastAssistant : "")
         const extracted = extractMunicipalCandidateFromReply(candidateText)
         if (extracted) {
-          if (!municipalState && mode !== "plan") {
+          if (!municipalState && chatMode !== "plan") {
             void onAutoSyncCandidate(extracted, effectiveSessionId || undefined)
           } else {
             setPendingCandidateImport({ candidate: extracted, sessionId: effectiveSessionId || undefined })
@@ -884,9 +1030,16 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     if (!sessionId) return
     try {
       const res = await api.forkSession(sessionId, undefined, eventId)
-      // 权限重验(Claude 范式):fork 新会话不继承高危 mode,重置为审批
-      setMode("agent")
-      toast.success(`已分叉新会话: ${String(res.session_id || "").slice(0, 8)}（权限重置为审批）`)
+      // 权限重验(Claude 范式):fork 后收紧高危全局默认，但不篡改源会话正在运行中的单次任务权限
+      let resetNote = ""
+      if (!runActive && (globalPermissionMode === "auto" || globalPermissionMode === "turbo")) {
+        userChangedGlobalPermRef.current = true
+        setGlobalPermissionMode("default")
+        writeStored("wb_permission_mode", "default")
+        api.setPermissionMode("default").catch(() => {})
+        resetNote = "（全局默认权限已收紧为标准审批）"
+      }
+      toast.success(`已分叉新会话: ${String(res.session_id || "").slice(0, 8)}${resetNote}`)
     } catch (e: any) {
       toast.error("分叉失败: " + e.message)
     }
@@ -920,10 +1073,17 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     }
   }
 
-  const handleApproval = async (id: string, decision: "approved" | "rejected") => {
+  const handleApproval = async (id: string, decision: "approved" | "rejected", instruction?: string) => {
     setDecidingId(id)
     try {
-      await api.decideApproval(id, decision)
+      const trimmedNote = instruction?.trim() || undefined
+      await api.decideApproval(id, decision, trimmedNote)
+      setApprovalInstructions((prev) => {
+        if (!(id in prev)) return prev
+        const next = { ...prev }
+        delete next[id]
+        return next
+      })
       toast.success(decision === "approved" ? "已批准执行" : "已拒绝执行")
       await loadApprovals()
       await loadEvents()
@@ -997,7 +1157,36 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     return [...items, ...mentionExtra]
   }, [irData, mentionExtra])
 
-  const runCommand = (cmd: string) => {
+  const promptHistory = React.useMemo(() => {
+    const fromEvents = events
+      .filter((ev) => ev.type === "message" && ev.payload?.role === "user" && typeof ev.payload?.content === "string")
+      .map((ev) => String(ev.payload.content).trim())
+      .filter(Boolean)
+    const merged = [...fromEvents]
+    for (const p of sessionPrompts) {
+      if (merged[merged.length - 1] !== p) merged.push(p)
+    }
+    return merged.slice(-50)
+  }, [events, sessionPrompts])
+
+  const filteredCommands = React.useMemo(() => {
+    if (!inputText.startsWith("/")) return []
+    const head = inputText.split(/\s+/)[0].toLowerCase()
+    return SLASH_COMMANDS.filter((c) => inputText === "/" || c.cmd.startsWith(head))
+  }, [inputText])
+
+  const filteredMentions = React.useMemo(
+    () => mentionItems.filter((it) => it.name.toLowerCase().includes(mentionQuery)).slice(0, 12),
+    [mentionItems, mentionQuery]
+  )
+
+  const runCommand = (rawCmd: string) => {
+    const trimmed = rawCmd.trim()
+    if (!trimmed) return
+    const parts = trimmed.split(/\s+/)
+    const cmd = parts[0].toLowerCase()
+    const arg = parts.slice(1).join(" ").trim().toLowerCase()
+
     switch (cmd) {
       case "/clear":
         setInputText("")
@@ -1012,9 +1201,34 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         })
         break
       case "/model":
-      case "/effort":
-        toast.info(`请在输入框下方芯片切换${cmd === "/model" ? "模型" : "思考档位"}`)
+        setSettingsOpen(true)
+        toast.info("请在右上「对话设置」或输入框下方模型选择器中切换模型")
         break
+      case "/effort": {
+        if (arg === "off" || arg === "low" || arg === "medium" || arg === "high" || arg === "max") {
+          setEffort(arg)
+          toast.success(`思考档位已切换为 ${arg}`)
+        } else {
+          setSettingsOpen(true)
+          toast.info("可传入 /effort off|low|medium|high|max，或在右上面板直接选择")
+        }
+        break
+      }
+      case "/mode": {
+        const normalized: LocalPermissionMode | null =
+          arg === "review" || arg === "request_review"
+            ? "request_review"
+            : arg === "default" || arg === "auto" || arg === "turbo"
+              ? (arg as LocalPermissionMode)
+              : null
+        if (normalized) {
+          void handlePermissionModeChange(normalized)
+        } else {
+          setSettingsOpen(true)
+          toast.info("可传入 /mode review|default|auto|turbo，或直接按 Shift+Tab 循环切换")
+        }
+        break
+      }
       case "/ir":
         setShowIR(true)
         break
@@ -1042,17 +1256,52 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         break
       default:
         api
-          .startRun(cmd, playbook || "municipal_utility")
-          .then(() => loadEvents())
+          .startRun(trimmed, playbook || "municipal_utility", "agent", undefined, permissionMode)
+          .then((res) => {
+            if (res?.session_id && res.session_id !== sessionId) {
+              onSessionCreated?.(res.session_id)
+            } else {
+              void loadEvents()
+            }
+          })
           .catch((e) => toast.error("命令执行失败: " + e.message))
         break
     }
   }
 
-  // ⌘P 命令面板派发的命令(类型化事件总线)→ 本地 runCommand 执行
+  const runCommandRef = useRef(runCommand)
   useEffect(() => {
-    return on("wb-command", (detail) => runCommand(String(detail || "")))
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    runCommandRef.current = runCommand
+  })
+
+  const applySlashSelection = (cmd: string, keepEditing = false) => {
+    setShowCommands(false)
+    if (keepEditing || cmd === "/solve" || cmd === "/effort" || cmd === "/mode") {
+      setInputText(`${cmd} `)
+      composerRef.current?.focus()
+      return
+    }
+    setInputText("")
+    runCommand(cmd)
+  }
+
+  const applyMentionSelection = (it: { kind: string; name: string }) => {
+    setRefs((r) => (r.some((x) => x.kind === it.kind && x.name === it.name) ? r : [...r, { kind: it.kind, name: it.name }]))
+    setInputText((t) => t.replace(/@\S*$/, `@${it.name} `))
+    setMentionOpen(false)
+    composerRef.current?.focus()
+  }
+
+  // ⌘P 命令面板派发的命令(类型化事件总线)→ 通过最新 ref 执行，避免陈旧闭包
+  useEffect(() => {
+    return on("wb-command", (detail) => runCommandRef.current(String(detail || "")))
+  }, [])
+
+  // 新建对话 / 空画布讨论入口触发输入框聚焦
+  useEffect(() => {
+    return on("wb-focus-composer", () => {
+      window.requestAnimationFrame(() => composerRef.current?.focus())
+    })
   }, [])
 
   const toggleVoice = () => {
@@ -1768,11 +2017,21 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                   </div>
                 )}
 
+                <input
+                  type="text"
+                  value={approvalInstructions[appr.id] || ""}
+                  onChange={(e) =>
+                    setApprovalInstructions((prev) => ({ ...prev, [appr.id]: e.target.value }))
+                  }
+                  placeholder="可选：附加审批批注或修改要求（批准/拒绝均留痕）..."
+                  className="w-full h-7 px-2 rounded-md border border-border/60 bg-background text-[11px] outline-none focus:border-amber-500"
+                />
+
                 <div className="flex items-center space-x-2 pt-1">
                   <Button
                     size="sm"
                     disabled={decidingId === appr.id}
-                    onClick={() => handleApproval(appr.id, "approved")}
+                    onClick={() => handleApproval(appr.id, "approved", approvalInstructions[appr.id])}
                     className="flex-1 h-7 text-xs bg-emerald-600 hover:bg-emerald-700 text-white gap-1"
                   >
                     <CheckCircle2 className="h-3.5 w-3.5" />
@@ -1782,7 +2041,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                     variant="outline"
                     size="sm"
                     disabled={decidingId === appr.id}
-                    onClick={() => handleApproval(appr.id, "rejected")}
+                    onClick={() => handleApproval(appr.id, "rejected", approvalInstructions[appr.id])}
                     className="h-7 px-3 text-xs text-rose-500 hover:text-rose-600 hover:bg-rose-500/10 gap-1"
                   >
                     <XCircle className="h-3.5 w-3.5" />
@@ -2141,6 +2400,19 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                   >
                     <span className="font-mono text-muted-foreground text-[11px] shrink-0">#{idx + 1}</span>
                     <span className="truncate flex-1 text-foreground">{q}</span>
+                    {runActive && sessionId && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void handlePromoteQueuedToSteer(idx, q)
+                        }}
+                        className="px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 text-[10px] font-medium shrink-0 transition-colors cursor-pointer"
+                        title="提升为立即插话纠偏指令"
+                      >
+                        立即插话
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={(e) => {
@@ -2214,6 +2486,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               value={resumePrompt}
               onChange={(e) => setResumePrompt(e.target.value)}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return
                 if (e.key === "Enter") {
                   e.preventDefault()
                   handleResumeRun()
@@ -2237,58 +2510,182 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         <div className="onyx-composer relative">
           <div className="onyx-composer-card relative p-2.5 space-y-2">
           <textarea
+            ref={composerRef}
             value={inputText}
             onChange={(e) => {
               const v = e.target.value
               setInputText(v)
-              setShowCommands(v.startsWith("/"))
+              setHistoryCursor(-1)
+              const slashOpen = v.startsWith("/") && !/\s/.test(v)
+              setShowCommands(slashOpen)
               const at = v.lastIndexOf("@")
-              if (at >= 0 && !v.slice(at).includes(" ")) {
+              const mentionNowOpen = at >= 0 && !v.slice(at).includes(" ")
+              if (mentionNowOpen) {
                 setMentionOpen(true)
                 setMentionQuery(v.slice(at + 1).toLowerCase())
               } else {
                 setMentionOpen(false)
               }
+              if (slashOpen || mentionNowOpen) setPopupIdx(0)
             }}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+              // 中文输入法组合候选阶段（IME）不拦截 Enter / Esc / Tab / 方向键
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return
+
+              // Claude Code 范式：Shift+Tab 循环切换四档权限（忽略长按重复）
+              if (e.key === "Tab" && e.shiftKey) {
                 e.preventDefault()
-                if (runActive) handleSteer()
-                else handleSendMessage()
+                if (e.repeat) return
+                const nextIdx = (PERMISSION_ORDER.indexOf(permissionMode) + 1) % PERMISSION_ORDER.length
+                void handlePermissionModeChange(PERMISSION_ORDER[nextIdx])
                 return
               }
-              if (e.key === "Enter" && !e.shiftKey) {
+
+              // Smart Esc：先关补全浮层；空输入运行中单按中断；有草稿运行中双按 1.5s 内中断并保留草稿（忽略长按重复）
+              if (e.key === "Escape") {
+                if (e.repeat) return
+                if (showCommands || mentionOpen) {
+                  e.preventDefault()
+                  setShowCommands(false)
+                  setMentionOpen(false)
+                  return
+                }
+                if (busy) {
+                  e.preventDefault()
+                  if (!inputText.trim()) {
+                    void handleStopAll()
+                  } else {
+                    const now = Date.now()
+                    if (now - lastEscAtRef.current <= 1500) {
+                      lastEscAtRef.current = 0
+                      void handleStopAll()
+                    } else {
+                      lastEscAtRef.current = now
+                      toast.info("再按一次 Esc 打断当前任务（已保留草稿）")
+                    }
+                  }
+                }
+                return
+              }
+
+              // / 斜杠命令面板键盘导航
+              if (showCommands && filteredCommands.length > 0) {
+                const safeIdx = Math.min(popupIdx, filteredCommands.length - 1)
+                if (e.key === "ArrowDown") {
+                  e.preventDefault()
+                  setPopupIdx((i) => (i + 1) % filteredCommands.length)
+                  return
+                }
+                if (e.key === "ArrowUp") {
+                  e.preventDefault()
+                  setPopupIdx((i) => (i - 1 + filteredCommands.length) % filteredCommands.length)
+                  return
+                }
+                if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                  e.preventDefault()
+                  applySlashSelection(filteredCommands[safeIdx].cmd, e.key === "Tab")
+                  return
+                }
+              }
+
+              // @mention 面板键盘导航
+              if (mentionOpen && filteredMentions.length > 0) {
+                const safeIdx = Math.min(popupIdx, filteredMentions.length - 1)
+                if (e.key === "ArrowDown") {
+                  e.preventDefault()
+                  setPopupIdx((i) => (i + 1) % filteredMentions.length)
+                  return
+                }
+                if (e.key === "ArrowUp") {
+                  e.preventDefault()
+                  setPopupIdx((i) => (i - 1 + filteredMentions.length) % filteredMentions.length)
+                  return
+                }
+                if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                  e.preventDefault()
+                  applyMentionSelection(filteredMentions[safeIdx])
+                  return
+                }
+              }
+
+              // Prompt 历史回溯 (↑/↓)
+              if (!e.altKey && !e.ctrlKey && !e.metaKey && e.key === "ArrowUp" && !showCommands && !mentionOpen && promptHistory.length > 0) {
+                const atStart = e.currentTarget.selectionStart === 0 && e.currentTarget.selectionEnd === 0
+                if (inputText === "" || historyCursor >= 0 || atStart) {
+                  e.preventDefault()
+                  const nextCursor =
+                    historyCursor === -1 ? promptHistory.length - 1 : Math.max(0, historyCursor - 1)
+                  if (historyCursor === -1) setDraftBeforeHistory(inputText)
+                  setHistoryCursor(nextCursor)
+                  setInputText(promptHistory[nextCursor])
+                  return
+                }
+              }
+              if (!e.altKey && !e.ctrlKey && !e.metaKey && e.key === "ArrowDown" && !showCommands && !mentionOpen && historyCursor >= 0) {
                 e.preventDefault()
-                handleSendMessage()
+                if (historyCursor >= promptHistory.length - 1) {
+                  setHistoryCursor(-1)
+                  setInputText(draftBeforeHistory)
+                } else {
+                  const nextCursor = historyCursor + 1
+                  setHistoryCursor(nextCursor)
+                  setInputText(promptHistory[nextCursor])
+                }
+                return
+              }
+
+              // 发送/跟进快捷键（遵循 GeneralTab 设定的 sendShortcut + followupMode）
+              if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+                e.preventDefault()
+                if (sendShortcut === "cmd_enter") {
+                  void handleSendMessage()
+                } else if (runActive && sessionId) {
+                  void handleSteer()
+                } else {
+                  void handleSendMessage()
+                }
+                return
+              }
+              if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey && sendShortcut === "enter") {
+                e.preventDefault()
+                void handleSendMessage()
               }
             }}
             placeholder={
-              (sending || runActive)
-                ? "运行中：输入要求按 Enter 自动排队 · 右下红点随时打断..."
-                : "描述您的 BIM 建模意图或自愈需求（Shift+Enter 换行）..."
+              busy
+                ? runActive && followupMode === "steer"
+                  ? "运行中：按 " + (sendShortcut === "cmd_enter" ? "⌘/Ctrl+Enter" : "Enter") + " 立即插话纠偏 · 双按 Esc 保留草稿打断..."
+                  : "运行中：按 " + (sendShortcut === "cmd_enter" ? "⌘/Ctrl+Enter" : "Enter") + " 加入排队 · 右下按钮可随时插话..."
+                : sendShortcut === "cmd_enter"
+                  ? "描述您的 BIM 建模意图或自愈需求（⌘/Ctrl+Enter 发送 · Enter 换行 · Shift+Tab 切权限）..."
+                  : "描述您的 BIM 建模意图或自愈需求（Shift+Enter 换行 · Shift+Tab 切权限）..."
             }
             rows={2}
             className="w-full bg-transparent border-none outline-none resize-none text-xs text-foreground placeholder:text-muted-foreground/60 leading-relaxed min-h-[48px]"
           />
 
-          {/* 斜杠命令面板(输入 / 触发,模糊过滤) */}
+          {/* 斜杠命令面板(输入 / 触发,模糊过滤 + ↑↓ Tab Enter) */}
           {showCommands && (
             <div className="absolute left-2 right-2 bottom-full mb-1 rounded-xl border border-border/70 bg-popover shadow-lg z-40 max-h-56 overflow-y-auto p-1 text-xs">
-              {SLASH_COMMANDS.filter((c) => inputText === "/" || c.cmd.startsWith(inputText.split(" ")[0])).map((c) => (
+              {filteredCommands.map((c, idx) => (
                 <button
                   key={c.cmd}
                   type="button"
-                  onClick={() => {
-                    setInputText("")
-                    setShowCommands(false)
-                    runCommand(c.cmd)
-                  }}
-                  className="w-full flex items-center justify-between px-2 py-1.5 rounded-lg hover:bg-muted/60 cursor-pointer text-left"
+                  onMouseEnter={() => setPopupIdx(idx)}
+                  onClick={() => applySlashSelection(c.cmd)}
+                  className={`w-full flex items-center justify-between px-2 py-1.5 rounded-lg cursor-pointer text-left ${
+                    idx === Math.min(popupIdx, Math.max(0, filteredCommands.length - 1))
+                      ? "bg-primary/10 text-primary"
+                      : "hover:bg-muted/60"
+                  }`}
                 >
                   <span className="font-mono text-primary shrink-0">{c.cmd}</span>
                   <span className="text-muted-foreground truncate ml-2">{c.desc}</span>
                 </button>
               ))}
+              {filteredCommands.length === 0 && (
+                <div className="px-2 py-1.5 text-muted-foreground">无匹配命令</div>
+              )}
             </div>
           )}
 
@@ -2313,28 +2710,26 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             </div>
           )}
 
-          {/* @mention 引用面板(@ir/@rule/@file/@memory 模糊搜索) */}
+          {/* @mention 引用面板(@ir/@rule/@file/@memory 模糊搜索 + ↑↓ Tab Enter) */}
           {mentionOpen && (
             <div className="absolute left-2 right-2 bottom-full mb-1 rounded-xl border border-border/70 bg-popover shadow-lg z-40 max-h-56 overflow-y-auto p-1 text-xs">
-              {mentionItems
-                .filter((it) => it.name.toLowerCase().includes(mentionQuery))
-                .slice(0, 12)
-                .map((it) => (
-                  <button
-                    key={`${it.kind}:${it.name}`}
-                    type="button"
-                    onClick={() => {
-                      setRefs((r) => [...r, { kind: it.kind, name: it.name }])
-                      setInputText((t) => t.replace(/@\S*$/, `@${it.name} `))
-                      setMentionOpen(false)
-                    }}
-                    className="w-full flex items-center justify-between px-2 py-1.5 rounded-lg hover:bg-muted/60 cursor-pointer text-left"
-                  >
-                    <span className="font-mono text-primary shrink-0">@{it.kind}</span>
-                    <span className="truncate ml-2 text-foreground">{it.name}</span>
-                  </button>
-                ))}
-              {mentionItems.filter((it) => it.name.toLowerCase().includes(mentionQuery)).length === 0 && (
+              {filteredMentions.map((it, idx) => (
+                <button
+                  key={`${it.kind}:${it.name}`}
+                  type="button"
+                  onMouseEnter={() => setPopupIdx(idx)}
+                  onClick={() => applyMentionSelection(it)}
+                  className={`w-full flex items-center justify-between px-2 py-1.5 rounded-lg cursor-pointer text-left ${
+                    idx === Math.min(popupIdx, Math.max(0, filteredMentions.length - 1))
+                      ? "bg-primary/10 text-primary"
+                      : "hover:bg-muted/60"
+                  }`}
+                >
+                  <span className="font-mono text-primary shrink-0">@{it.kind}</span>
+                  <span className="truncate ml-2 text-foreground">{it.name}</span>
+                </button>
+              ))}
+              {filteredMentions.length === 0 && (
                 <div className="px-2 py-1.5 text-muted-foreground">无匹配引用</div>
               )}
             </div>
@@ -2372,10 +2767,10 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
             {/* 右侧：四档本地权限切换 + 模型选择器 + 发送/停止按钮 */}
             <div className="flex items-center gap-1.5 shrink-0">
-              {/* 四档本地运行权限切换 (Review / Default / Auto / Turbo) */}
+              {/* 四档本地运行权限切换 (Review / Default / Auto / Turbo, Shift+Tab 循环) */}
               <div
                 className="inline-flex items-center rounded-lg border border-border/60 bg-muted/30 p-0.5 text-[10px]"
-                title="本地 Harness 权限档位切换：Review(全程审批) / Default(标准) / Auto(工作区自治) / Turbo(极速)"
+                title="本地 Harness 权限档位切换 (Shift+Tab 循环)：Review(全程审批) / Default(标准) / Auto(工作区自治) / Turbo(极速)"
               >
                 {(
                   [
@@ -2421,59 +2816,77 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                 onOpenSettings={onOpenSettings}
               />
 
-              {/* 运行中输入文字时呈现的快捷「排队」胶囊按钮 */}
+              {/* 运行中输入文字时呈现的「插话纠偏」与「排队」按钮 */}
               {(sending || runActive) && inputText.trim() && (
-                <button
-                  type="button"
-                  onClick={handleSendMessage}
-                  className="px-2.5 py-1 rounded-full bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-medium shadow-xs transition-all cursor-pointer shrink-0 animate-in fade-in"
-                  title="加入消息排队队列 (Enter 亦可自动排队)"
-                >
-                  排队
-                </button>
+                <>
+                  {runActive && sessionId && (
+                    <button
+                      type="button"
+                      onClick={() => void handleSteer()}
+                      className="px-2 py-1 rounded-full border border-amber-500/50 bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 text-xs font-medium shadow-xs transition-all cursor-pointer shrink-0 animate-in fade-in"
+                      title="在不中断当前求解的前提下立即注入纠偏指令 (Ctrl/Cmd+Enter)"
+                    >
+                      插话纠偏
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handleSendMessage(undefined, undefined, { forceQueue: true })}
+                    className="px-2.5 py-1 rounded-full bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-medium shadow-xs transition-all cursor-pointer shrink-0 animate-in fade-in"
+                    title="加入消息排队队列，当前任务完成后自动发送"
+                  >
+                    排队
+                  </button>
+                </>
               )}
 
               {/* 发送/打断停止按钮 + 环形上下文进度条 */}
               <div
                 className="relative w-8 h-8 flex items-center justify-center shrink-0"
-                title={`上下文占用: ${fmtK(usedTokens)} / ${fmtK(contextWindow)} (${ctxPct}%)\n${
-                  (sending || runActive) ? "点击立即打断中止任务" : "按 Enter 发送指令"
-                }`}
+                title={
+                  (showCtxUsage ? `上下文占用: ${fmtK(usedTokens)} / ${fmtK(contextWindow)} (${ctxPct}%)\n` : "") +
+                  ((sending || runActive)
+                    ? "点击立即打断中止任务"
+                    : sendShortcut === "cmd_enter"
+                      ? "点击或按 ⌘/Ctrl+Enter 发送指令"
+                      : "按 Enter 发送指令")
+                }
               >
-                {/* 环形上下文进度条 SVG */}
-                <svg className="absolute inset-0 w-8 h-8 pointer-events-none -rotate-90" viewBox="0 0 32 32">
-                  {/* 背景轨道 */}
-                  <circle
-                    cx="16"
-                    cy="16"
-                    r="13"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    fill="none"
-                    className="text-muted/30 dark:text-zinc-800"
-                  />
-                  {/* 进度动态环 */}
-                  <circle
-                    cx="16"
-                    cy="16"
-                    r="13"
-                    stroke="currentColor"
-                    strokeWidth="2.5"
-                    fill="none"
-                    strokeDasharray={81.68}
-                    strokeDashoffset={81.68 * (1 - ctxRatio)}
-                    strokeLinecap="round"
-                    className={`transition-all duration-500 ${
-                      ctxRatio >= 0.85
-                        ? "text-rose-500"
-                        : ctxRatio >= 0.65
-                        ? "text-amber-500"
-                        : ctxRatio > 0
-                        ? "text-primary"
-                        : "text-transparent"
-                    }`}
-                  />
-                </svg>
+                {showCtxUsage && (
+                  <svg className="absolute inset-0 w-8 h-8 pointer-events-none -rotate-90" viewBox="0 0 32 32">
+                    {/* 背景轨道 */}
+                    <circle
+                      cx="16"
+                      cy="16"
+                      r="13"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      fill="none"
+                      className="text-muted/30 dark:text-zinc-800"
+                    />
+                    {/* 进度动态环 */}
+                    <circle
+                      cx="16"
+                      cy="16"
+                      r="13"
+                      stroke="currentColor"
+                      strokeWidth="2.5"
+                      fill="none"
+                      strokeDasharray={81.68}
+                      strokeDashoffset={81.68 * (1 - ctxRatio)}
+                      strokeLinecap="round"
+                      className={`transition-all duration-500 ${
+                        ctxRatio >= 0.85
+                          ? "text-rose-500"
+                          : ctxRatio >= 0.65
+                          ? "text-amber-500"
+                          : ctxRatio > 0
+                          ? "text-primary"
+                          : "text-transparent"
+                      }`}
+                    />
+                  </svg>
+                )}
 
                 {/* 核心发送 / 打断停止按钮 */}
                 {(sending || runActive) ? (
@@ -2495,7 +2908,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                         ? "onyx-send-active bg-primary text-primary-foreground hover:bg-primary/90 cursor-pointer scale-105"
                         : "bg-muted/70 text-muted-foreground/50 cursor-not-allowed"
                     }`}
-                    title="发送 (Enter)"
+                    title={sendShortcut === "cmd_enter" ? "发送 (⌘/Ctrl+Enter)" : "发送 (Enter)"}
                   >
                     <Send className="h-3 w-3" />
                   </button>

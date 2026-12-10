@@ -255,4 +255,131 @@ describe("municipal editing workflow", () => {
     fireEvent.click(screen.getByRole("button", { name: /同步最新版/ }))
     await waitFor(() => expect(screen.getByLabelText("MH-1 X 坐标 (m)")).toHaveValue(0))
   })
+
+  it("refuses to open export confirmation panel from top bar when version is unconfirmed or session mismatches", async () => {
+    const unconfirmed = { ...saved(), confirmation: null }
+    render(
+      <MunicipalWorkbench
+        sessionId="s"
+        onModelChange={vi.fn()}
+        externalState={unconfirmed}
+        externalLoaded={true}
+        exportHostRequest={{ sessionId: "s", host: "vectorworks", seq: 1 }}
+      />
+    )
+    expect(await screen.findByRole("button", { name: "确认版本 2" })).toBeInTheDocument()
+    await new Promise((r) => setTimeout(r, 20))
+    expect(screen.queryByRole("button", { name: "确认执行" })).not.toBeInTheDocument()
+
+    cleanup()
+    const confirmed = saved()
+    render(
+      <MunicipalWorkbench
+        sessionId="s"
+        onModelChange={vi.fn()}
+        externalState={confirmed}
+        externalLoaded={true}
+        exportHostRequest={{ sessionId: "other-session", host: "vectorworks", seq: 2 }}
+      />
+    )
+    expect(await screen.findByRole("button", { name: "导出至 Vectorworks" })).toBeInTheDocument()
+    await new Promise((r) => setTimeout(r, 20))
+    expect(screen.queryByRole("button", { name: "确认执行" })).not.toBeInTheDocument()
+  })
+
+  it("opens export confirmation panel from top bar when confirmed and preserves request across externalState update", async () => {
+    const confirmed = saved()
+    const { rerender } = render(
+      <MunicipalWorkbench
+        sessionId="s"
+        onModelChange={vi.fn()}
+        externalState={confirmed}
+        externalLoaded={true}
+        exportHostRequest={{ sessionId: "s", host: "vectorworks", seq: 1 }}
+      />
+    )
+    // Simulate a concurrent externalState update in the same tick/turn before the effect timer flushes
+    const nextState = { ...confirmed, candidate_sha256: "digest-2" }
+    rerender(
+      <MunicipalWorkbench
+        sessionId="s"
+        onModelChange={vi.fn()}
+        externalState={nextState}
+        externalLoaded={true}
+        exportHostRequest={{ sessionId: "s", host: "vectorworks", seq: 1 }}
+      />
+    )
+
+    expect(await screen.findByRole("button", { name: "确认执行" })).toBeInTheDocument()
+  })
+
+  it("provides direct create-session CTA in tab empty state and top next-step / delivery cards", async () => {
+    const onCreateSession = vi.fn()
+    render(
+      <MunicipalWorkbench
+        variant="tab"
+        sessionId={null}
+        onModelChange={vi.fn()}
+        onCreateSession={onCreateSession}
+      />
+    )
+    const createBtn = screen.getByRole("button", { name: "新建会话并录入管网条件" })
+    fireEvent.click(createBtn)
+    expect(onCreateSession).toHaveBeenCalledTimes(1)
+
+    cleanup()
+    const readyUnconfirmed: MunicipalState = { ...saved(), confirmation: null }
+    render(
+      <MunicipalWorkbench
+        variant="tab"
+        sessionId="s"
+        onModelChange={vi.fn()}
+        externalState={readyUnconfirmed}
+        externalLoaded={true}
+      />
+    )
+    const nextCard = await screen.findByLabelText("当前流程下一步")
+    expect(nextCard).toHaveTextContent("r2 · 规则校核通过 · 待人工确认")
+    expect(nextCard.querySelector("button")?.textContent).toBe("前往人工确认")
+
+    cleanup()
+    const deliveredPartial: MunicipalState = {
+      ...saved(),
+      delivery: {
+        host: "vectorworks",
+        revision: 2,
+        status: "partial",
+        output_path: "D:/authorized/case.vwx",
+        semantic_verified: true,
+        geometry_status: "verified",
+        receipt: {
+          output_path: "D:/authorized/case.vwx",
+          ifc: {
+            status: "failed",
+            generation: { status: "generated", ifc_path: "D:/authorized/case.ifc" },
+            checks: {},
+          },
+        },
+      },
+    }
+    vi.mocked(api.retryIfc).mockResolvedValue({ state: deliveredPartial })
+    render(
+      <MunicipalWorkbench
+        variant="tab"
+        sessionId="s"
+        onModelChange={vi.fn()}
+        externalState={deliveredPartial}
+        externalLoaded={true}
+      />
+    )
+    const deliveryCard = await screen.findByLabelText("当前交付状态与快捷操作")
+    expect(deliveryCard).toHaveTextContent("r2 · 交付部分完成（Vectorworks）")
+    expect(deliveryCard).toHaveTextContent("D:/authorized/case.vwx")
+    expect(deliveryCard).toHaveTextContent("语义：通过")
+    expect(deliveryCard).toHaveTextContent("IFC：未通过")
+    const retryInCard = deliveryCard.querySelector("button")
+    expect(retryInCard?.textContent).toBe("重试 IFC")
+    if (retryInCard) fireEvent.click(retryInCard)
+    await waitFor(() => expect(api.retryIfc).toHaveBeenCalledWith("s", deliveredPartial))
+  })
 })

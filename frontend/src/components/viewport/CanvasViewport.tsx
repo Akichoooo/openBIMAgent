@@ -42,6 +42,8 @@ export interface CanvasViewportProps {
   /** 对比叠加层不重复显示解析提示与空状态 */
   hideNotices?: boolean
   hideEmptyState?: boolean
+  /** 空画布引导操作区 */
+  emptyActions?: React.ReactNode
 }
 
 type Point2 = [number, number]
@@ -110,6 +112,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   cameraRole = "master",
   hideNotices = false,
   hideEmptyState = false,
+  emptyActions,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const containerRef = useRef<HTMLDivElement | null>(null)
@@ -367,6 +370,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         compactLabels={compactLabels}
         frame={frame}
         rightInset={rightInset}
+        interactive={interactive}
         cameraBridge={cameraBridge}
         cameraRole={cameraRole}
       />
@@ -412,6 +416,18 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         {scene.notices.map((n, i) => <p key={i}>{n}</p>)}
       </div>
     )}
-    {!hasData && !hideEmptyState && <div className="absolute inset-0 flex items-center justify-center pointer-events-none"><div className="max-w-sm px-8 text-center space-y-2"><p className="text-sm font-medium text-foreground">暂无可显示的几何</p><p className="text-xs leading-relaxed text-muted-foreground">选择设计候选或已有会话后显示真实路径与高程。</p></div></div>}
+    {!hasData && !hideEmptyState && (
+      <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+        <div className="max-w-md px-8 text-center space-y-2">
+          <p className="text-sm font-medium text-foreground">暂无可显示的几何</p>
+          <p className="text-xs leading-relaxed text-muted-foreground">选择设计候选或已有会话后显示真实路径与高程。</p>
+          {emptyActions && (
+            <div className="pointer-events-auto pt-2 flex flex-wrap items-center justify-center gap-2">
+              {emptyActions}
+            </div>
+          )}
+        </div>
+      </div>
+    )}
   </div>
 }

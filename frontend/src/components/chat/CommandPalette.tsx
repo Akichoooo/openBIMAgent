@@ -8,9 +8,11 @@ import React, { useEffect, useMemo, useRef, useState } from "react"
 import { Search, Terminal, Compass, MessagesSquare } from "lucide-react"
 
 export interface PaletteItem {
+  id?: string
   group: string
   label: string
   hint?: string
+  keywords?: string
   run: () => void
 }
 
@@ -18,23 +20,30 @@ export const CommandPalette: React.FC<{
   open: boolean
   onClose: () => void
   items: PaletteItem[]
-}> = ({ open, onClose, items }) => {
+  onQueryChange?: (q: string) => void
+}> = ({ open, onClose, items, onQueryChange }) => {
   const [q, setQ] = useState("")
   const [idx, setIdx] = useState(0)
   const inputRef = useRef<HTMLInputElement | null>(null)
 
   useEffect(() => {
     if (open) {
-      setQ("")
-      setIdx(0)
-      setTimeout(() => inputRef.current?.focus(), 30)
+      const t = window.setTimeout(() => {
+        setQ("")
+        setIdx(0)
+        onQueryChange?.("")
+        inputRef.current?.focus()
+      }, 0)
+      return () => window.clearTimeout(t)
     }
-  }, [open])
+  }, [open, onQueryChange])
 
   const filtered = useMemo(
-    () => items.filter((it) => (it.label + (it.hint || "")).toLowerCase().includes(q.toLowerCase())),
+    () => items.filter((it) => (it.label + " " + (it.hint || "") + " " + (it.keywords || "")).toLowerCase().includes(q.toLowerCase())),
     [items, q]
   )
+
+  const safeIdx = Math.min(idx, Math.max(0, filtered.length - 1))
 
   if (!open) return null
   return (
@@ -49,20 +58,26 @@ export const CommandPalette: React.FC<{
             ref={inputRef}
             value={q}
             onChange={(e) => {
-              setQ(e.target.value)
+              const next = e.target.value
+              setQ(next)
               setIdx(0)
+              onQueryChange?.(next)
             }}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return
               if (e.key === "ArrowDown") {
                 e.preventDefault()
-                setIdx((i) => Math.min(filtered.length - 1, i + 1))
+                setIdx((i) => Math.min(Math.max(0, filtered.length - 1), i + 1))
               } else if (e.key === "ArrowUp") {
                 e.preventDefault()
                 setIdx((i) => Math.max(0, i - 1))
               } else if (e.key === "Enter") {
                 e.preventDefault()
-                filtered[idx]?.run()
-                onClose()
+                const picked = filtered[safeIdx]
+                if (picked) {
+                  picked.run()
+                  onClose()
+                }
               } else if (e.key === "Escape") onClose()
             }}
             placeholder="搜索命令 / 视图 / 会话…"
@@ -72,7 +87,7 @@ export const CommandPalette: React.FC<{
         <div className="max-h-[320px] overflow-y-auto p-1">
           {filtered.map((it, i) => (
             <button
-              key={`${it.group}:${it.label}`}
+              key={it.id || `${it.group}:${it.label}:${i}`}
               type="button"
               onClick={() => {
                 it.run()
@@ -80,7 +95,7 @@ export const CommandPalette: React.FC<{
               }}
               onMouseEnter={() => setIdx(i)}
               className={`w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-left text-xs ${
-                i === idx ? "bg-primary/10 text-primary" : "text-foreground hover:bg-muted/60"
+                i === safeIdx ? "bg-primary/10 text-primary" : "text-foreground hover:bg-muted/60"
               }`}
             >
               {it.group === "命令" ? (

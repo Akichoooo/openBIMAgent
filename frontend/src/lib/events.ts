@@ -19,12 +19,16 @@ export interface AppEventMap {
   "workspace-changed": undefined
   /** 斜杠命令派发（ChatThread 执行） */
   "wb-command": string
+  /** 聚焦对话输入框 */
+  "wb-focus-composer": undefined
   /** 工具集预设已变更 */
   "wb-toolset-change": { preset: string }
   /** 工程专业已变更 */
   "wb-discipline-change": { playbook: string }
   /** 模型/供应商配置已变更 */
   "wb-models-change": undefined
+  /** 通用运行与交互设置已变更 */
+  "wb-settings-change": undefined
 }
 
 type Handler<K extends keyof AppEventMap> = (detail: AppEventMap[K]) => void

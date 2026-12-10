@@ -21,8 +21,8 @@ export interface CompareViewportProps {
   afterIr: any
   beforeLabel: string
   afterLabel: string
-  beforeProblems?: number
-  afterProblems?: number
+  beforeProblems?: number | null
+  afterProblems?: number | null
   isDark?: boolean
   rightInset?: number
   gridEnabled?: boolean
@@ -72,7 +72,7 @@ export const CompareViewport: React.FC<CompareViewportProps> = ({
   onDimChange,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null)
-  const bridgeRef = useRef(createCameraBridge())
+  const [cameraBridge] = useState(() => createCameraBridge())
   const [dragging, setDragging] = useState(false)
 
   const beforeScene = useMemo(() => parseSceneGeometry(beforeIr), [beforeIr])
@@ -149,7 +149,7 @@ export const CompareViewport: React.FC<CompareViewportProps> = ({
           {...shared}
           viewMode={dim}
           irData={afterIr}
-          cameraBridge={bridgeRef.current}
+          cameraBridge={cameraBridge}
           cameraRole="master"
         />
       </div>
@@ -168,7 +168,7 @@ export const CompareViewport: React.FC<CompareViewportProps> = ({
             interactive={false}
             hideNotices
             hideEmptyState
-            cameraBridge={bridgeRef.current}
+            cameraBridge={cameraBridge}
             cameraRole="follower"
           />
         </div>

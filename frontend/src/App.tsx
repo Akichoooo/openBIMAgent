@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef, useCallback } from "react"
+import React, { Suspense, useState, useEffect, useMemo, useRef, useCallback } from "react"
 import { api, SessionItem, MunicipalState, eventSuggestsIrUpdate } from "@/services/api"
 import { getSessionTitle } from "@/components/layout/Sidebar"
 import { FloatingTopChrome, type WorkspaceViewMode } from "@/components/layout/FloatingTopChrome"
@@ -10,24 +10,23 @@ import {
   findFocusPointForIds,
   buildPreviewIrFromPatches,
   buildIrFromCandidate,
+  hydrateSnapshotsFromState,
+  diffCandidates,
   type MunicipalProblemItem,
 } from "@/components/viewport/municipalHelpers"
 import type { Point3 } from "@/components/viewport/sceneGeometry"
 import { CanvasViewport } from "@/components/viewport/CanvasViewport"
-import { CompareViewport, type CompareDim } from "@/components/viewport/CompareViewport"
+import type { CompareDim } from "@/components/viewport/CompareViewport"
 import { VersionTrack, type RevisionSnapshot } from "@/components/viewport/VersionTrack"
-import { TraceTimeline } from "@/components/trace/TraceTimeline"
 import { ChatThread } from "@/components/chat/ChatThread"
-import { SettingsDialog } from "@/components/settings/SettingsDialog"
 import { NewTaskDialog } from "@/components/layout/NewTaskDialog"
 import { Toaster } from "@/components/ui/sonner"
 import { toast } from "sonner"
 import { CommandPalette, type PaletteItem } from "@/components/chat/CommandPalette"
 import { ErrorBoundary } from "@/components/chat/ErrorBoundary"
-import { AuditDialog } from "@/components/chat/AuditDialog"
 import { MunicipalWorkbench } from "@/components/viewport/MunicipalWorkbench"
 import { emit, on } from "@/lib/events"
-import { readBool, readNumber, writeStored } from "@/lib/storage"
+import { readBool, readNumber, readStored, writeStored } from "@/lib/storage"
 import {
   applyTheme,
   readThemePreference,
@@ -35,9 +34,21 @@ import {
   setThemePreference,
   subscribeSystemTheme,
   subscribeThemePreference,
-  type ThemePreference,
 } from "@/lib/theme"
 import { hasStructuredWorkbench } from "@/lib/disciplines"
+
+const CompareViewport = React.lazy(() =>
+  import("@/components/viewport/CompareViewport").then((m) => ({ default: m.CompareViewport }))
+)
+const TraceTimeline = React.lazy(() =>
+  import("@/components/trace/TraceTimeline").then((m) => ({ default: m.TraceTimeline }))
+)
+const SettingsDialog = React.lazy(() =>
+  import("@/components/settings/SettingsDialog").then((m) => ({ default: m.SettingsDialog }))
+)
+const AuditDialog = React.lazy(() =>
+  import("@/components/chat/AuditDialog").then((m) => ({ default: m.AuditDialog }))
+)
 
 export default function App() {
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null)
@@ -145,12 +156,15 @@ export default function App() {
     sessionId: null,
     revisions: {},
   })
-  const [beforeRevision, setBeforeRevision] = useState<number | null>(null)
-  const [afterRevision, setAfterRevision] = useState<number | null>(null)
+  const [comparePick, setComparePick] = useState<{ sessionId: string | null; before: number | null; after: number | null }>({
+    sessionId: null,
+    before: null,
+    after: null,
+  })
   const [compareSplit, setCompareSplit] = useState(50)
   const [compareDim, setCompareDim] = useState<CompareDim>("3d")
-  // 导出菜单 → 复核台导出面板（区分 Vectorworks / Blender 两种宿主）
-  const [exportRequest, setExportRequest] = useState<{ host: "vectorworks" | "blender"; seq: number } | null>(null)
+  // 导出菜单 → 复核台导出面板（绑定 sessionId 与确认门禁，区分 Vectorworks / Blender 两种宿主）
+  const [exportRequest, setExportRequest] = useState<{ sessionId: string | null; host: "vectorworks" | "blender"; seq: number; scrollOnly?: boolean } | null>(null)
   const autoImportAttemptedRef = useRef<string | null>(null)
   const viewportContainerRef = useRef<HTMLElement | null>(null)
   const currentSessionIdRef = useRef<string | null>(currentSessionId)
@@ -193,44 +207,73 @@ export default function App() {
   }, [])
   const sessionIr = irSessionId === currentSessionId ? irData : null
   const displayedIr = municipalModel?.sessionId === currentSessionId ? municipalModel.ir : sessionIr
+  const activeMunicipalState = useMemo(
+    () => (municipalState?.session_id === currentSessionId ? municipalState : null),
+    [municipalState, currentSessionId]
+  )
 
-  const problemSummary = useMemo(() => extractMunicipalProblems(municipalState), [municipalState])
+  const problemSummary = useMemo(() => extractMunicipalProblems(activeMunicipalState), [activeMunicipalState])
   const previewIrData = useMemo(() => {
-    if (!previewPatches?.length || !municipalState?.candidate) return null
-    return buildPreviewIrFromPatches(municipalState.candidate, previewPatches, displayedIr)
-  }, [previewPatches, municipalState, displayedIr])
+    if (!previewPatches?.length || !activeMunicipalState?.candidate) return null
+    return buildPreviewIrFromPatches(activeMunicipalState.candidate, previewPatches, displayedIr)
+  }, [previewPatches, activeMunicipalState, displayedIr])
 
-  // 每次市政状态变化都记一份版本快照（深拷贝），供版本轨道与纠偏前后对比使用。
-  // 只记录真实出现过的 revision；跨会话自动清空，绝不拿当前状态冒充历史版本。
-  useEffect(() => {
-    if (!municipalState?.session_id) return
-    const sid = municipalState.session_id
-    const rev = municipalState.revision
+  const recordLiveSnapshot = useCallback((next: MunicipalState | null) => {
+    if (!next?.session_id) return
+    const sid = next.session_id
+    const rev = next.revision
     setSnapshotBook((prev) => {
       const base = prev.sessionId === sid ? prev.revisions : {}
-      if (base[rev]) return prev
-      const last = municipalState.history?.[municipalState.history.length - 1]
+      const matchingHist = [...(next.history || [])].reverse().find((h) => h && Number(h.revision) === rev)
+      const patchList = Array.isArray(matchingHist?.patches)
+        ? matchingHist.patches
+        : Array.isArray(matchingHist?.applied_patches)
+          ? matchingHist.applied_patches
+          : null
       const snapshot: RevisionSnapshot = {
         revision: rev,
-        candidate: structuredClone(municipalState.candidate ?? null),
-        compiled_ir: structuredClone(municipalState.validation?.compiled_ir ?? null),
-        problems: extractMunicipalProblems(municipalState).items.length,
-        executable: !!municipalState.validation?.executable,
-        at: last?.at || new Date().toISOString(),
-        action: last?.action || "",
-        source: last?.source || "",
+        candidate: structuredClone(next.candidate ?? null),
+        compiled_ir: structuredClone(next.validation?.compiled_ir ?? null),
+        problems: extractMunicipalProblems(next).items.length,
+        executable: !!next.validation?.executable,
+        patchCount: patchList ? patchList.length : base[rev]?.patchCount,
+        at: String(matchingHist?.at || new Date().toISOString()),
+        action: String(matchingHist?.action || ""),
+        source: String(matchingHist?.source || ""),
       }
       return { sessionId: sid, revisions: { ...base, [rev]: snapshot } }
     })
-  }, [municipalState])
+  }, [])
 
-  const snapshots = useMemo(
-    () => Object.values(snapshotBook.revisions).sort((a, b) => a.revision - b.revision),
-    [snapshotBook]
+  const snapshots = useMemo(() => {
+    const live = snapshotBook.sessionId === currentSessionId ? snapshotBook.revisions : {}
+    return hydrateSnapshotsFromState(activeMunicipalState, live)
+  }, [activeMunicipalState, snapshotBook, currentSessionId])
+
+  const effectiveAfterRevision = useMemo(() => {
+    if (snapshots.length === 0) return null
+    if (comparePick.sessionId === currentSessionId && comparePick.after !== null && snapshots.some((s) => s.revision === comparePick.after)) {
+      return comparePick.after
+    }
+    return snapshots[snapshots.length - 1].revision
+  }, [snapshots, comparePick, currentSessionId])
+
+  const effectiveBeforeRevision = useMemo(() => {
+    if (snapshots.length < 2) return null
+    if (comparePick.sessionId === currentSessionId && comparePick.before !== null && snapshots.some((s) => s.revision === comparePick.before)) {
+      return comparePick.before
+    }
+    return snapshots[snapshots.length - 2].revision
+  }, [snapshots, comparePick, currentSessionId])
+
+  const beforeSnap = useMemo(
+    () => snapshots.find((s) => s.revision === effectiveBeforeRevision) ?? null,
+    [snapshots, effectiveBeforeRevision]
   )
-
-  const beforeSnap = useMemo(() => snapshots.find((s) => s.revision === beforeRevision) ?? null, [snapshots, beforeRevision])
-  const afterSnap = useMemo(() => snapshots.find((s) => s.revision === afterRevision) ?? null, [snapshots, afterRevision])
+  const afterSnap = useMemo(
+    () => snapshots.find((s) => s.revision === effectiveAfterRevision) ?? null,
+    [snapshots, effectiveAfterRevision]
+  )
 
   const irOfSnapshot = useCallback(
     (snap: RevisionSnapshot | null) => {
@@ -244,28 +287,21 @@ export default function App() {
     [sessionIr]
   )
 
+  const compareDiffs = useMemo(
+    () => (beforeSnap && afterSnap ? diffCandidates(beforeSnap.candidate, afterSnap.candidate) : []),
+    [beforeSnap, afterSnap]
+  )
+
   const beforeIr = useMemo(() => irOfSnapshot(beforeSnap), [irOfSnapshot, beforeSnap])
   const afterIr = useMemo(() => irOfSnapshot(afterSnap), [irOfSnapshot, afterSnap])
-
-  // 进入对比视图时默认「前 = 倒数第二版、后 = 最新版」；只在版本仍存在时沿用用户选择
-  useEffect(() => {
-    if (viewMode !== "compare" || snapshots.length < 2) return
-    const last = snapshots[snapshots.length - 1]
-    const prev = snapshots[snapshots.length - 2]
-    setAfterRevision((cur) => (cur !== null && snapshots.some((s) => s.revision === cur) ? cur : last.revision))
-    setBeforeRevision((cur) => (cur !== null && snapshots.some((s) => s.revision === cur) ? cur : prev.revision))
-  }, [viewMode, snapshots])
-
-  useEffect(() => {
-    setBeforeRevision(null)
-    setAfterRevision(null)
-  }, [currentSessionId])
 
   // 画布右侧被浮动对话卡遮挡的宽度：3D 相机与 2D 画布都按可见区居中，标签不再被盖住
   const canvasInset = isLgScreen && showRightChat && !chatFocusMode ? chatWidth + 24 : 0
 
   const applyExternalMunicipalState = useCallback((next: MunicipalState, broadcast = false) => {
+    if (!next?.session_id || next.session_id !== currentSessionIdRef.current) return
     setMunicipalState(next)
+    recordLiveSnapshot(next)
     setPreviewPatches(null)
     if (next.validation?.compiled_ir) {
       setMunicipalModel({
@@ -276,42 +312,45 @@ export default function App() {
     if (broadcast) {
       emit("municipal-external-state", { sessionId: next.session_id, state: next })
     }
-  }, [])
+  }, [recordLiveSnapshot])
 
   useEffect(() => {
     return on("municipal-updated", (detail) => {
       if (!detail?.state) return
-      if (detail.sessionId === currentSessionId) {
+      if (detail.sessionId === currentSessionId && detail.state.session_id === currentSessionId) {
         setMunicipalState(detail.state)
+        recordLiveSnapshot(detail.state)
         setPreviewPatches(null)
       }
     })
-  }, [currentSessionId])
+  }, [currentSessionId, recordLiveSnapshot])
 
   useEffect(() => {
     let cancelled = false
+    const sid = currentSessionId
     const resetTimer = window.setTimeout(() => {
       if (cancelled) return
       setSelectedObjectId(null)
       setFocusTarget(null)
       setPreviewPatches(null)
-      if (!currentSessionId) {
+      if (!sid) {
         setMunicipalState(null)
         setMunicipalCheckedSession(null)
       }
     }, 0)
-    if (!currentSessionId) {
+    if (!sid) {
       return () => {
         cancelled = true
         window.clearTimeout(resetTimer)
       }
     }
-    api.getMunicipal(currentSessionId)
+    api.getMunicipal(sid)
       .then((res) => {
-        if (cancelled) return
-        setMunicipalCheckedSession(currentSessionId)
+        if (cancelled || currentSessionIdRef.current !== sid) return
+        setMunicipalCheckedSession(sid)
         if (res?.state) {
           setMunicipalState(res.state)
+          recordLiveSnapshot(res.state)
           if (res.state.validation?.compiled_ir) {
             setMunicipalModel({
               sessionId: res.state.session_id,
@@ -323,8 +362,8 @@ export default function App() {
         }
       })
       .catch(() => {
-        if (!cancelled) {
-          setMunicipalCheckedSession(currentSessionId)
+        if (!cancelled && currentSessionIdRef.current === sid) {
+          setMunicipalCheckedSession(sid)
           setMunicipalState(null)
         }
       })
@@ -332,65 +371,71 @@ export default function App() {
       cancelled = true
       window.clearTimeout(resetTimer)
     }
-  }, [currentSessionId])
+  }, [currentSessionId, recordLiveSnapshot])
 
   useEffect(() => {
+    const sid = currentSessionId
     if (
-      !currentSessionId ||
-      municipalCheckedSession !== currentSessionId ||
-      municipalState !== null ||
+      !sid ||
+      municipalCheckedSession !== sid ||
+      activeMunicipalState !== null ||
       !sessionIr?.segments?.length ||
       municipalBusy ||
-      autoImportAttemptedRef.current === currentSessionId
+      autoImportAttemptedRef.current === sid
     ) {
       return
     }
     if (currentSession?.playbook && currentSession.playbook !== "municipal_utility") return
-    autoImportAttemptedRef.current = currentSessionId
-    api.municipalAction(currentSessionId, "import-ir", { base_revision: 0, compiled_ir: sessionIr })
+    autoImportAttemptedRef.current = sid
+    api.municipalAction(sid, "import-ir", { base_revision: 0, compiled_ir: sessionIr })
       .then((res) => {
-        if (res?.state) applyExternalMunicipalState(res.state)
+        if (res?.state && currentSessionIdRef.current === sid) applyExternalMunicipalState(res.state)
       })
       .catch(() => {})
-  }, [currentSessionId, municipalCheckedSession, municipalState, sessionIr, municipalBusy, currentSession?.playbook, applyExternalMunicipalState])
+  }, [currentSessionId, municipalCheckedSession, activeMunicipalState, sessionIr, municipalBusy, currentSession?.playbook, applyExternalMunicipalState])
 
-  const focusObjectOnCanvas = (objectIds: string[]) => {
+  const focusObjectOnCanvas = (objectIds: string[], opts?: { stayInCompare?: boolean }) => {
     const primary = objectIds[0] || null
     setSelectedObjectId(primary)
-    const pt = findFocusPointForIds(displayedIr, municipalState?.candidate, objectIds)
+    const stayInCompare = !!opts?.stayInCompare && viewMode === "compare"
+    const pt = stayInCompare
+      ? findFocusPointForIds(afterIr || beforeIr || displayedIr, afterSnap?.candidate || beforeSnap?.candidate, objectIds)
+      : findFocusPointForIds(displayedIr, activeMunicipalState?.candidate, objectIds)
     if (pt) {
       setFocusTarget(pt)
       setFocusSeq((s) => s + 1)
     }
-    if (viewMode === "review" || viewMode === "trace") {
+    if (!stayInCompare && (viewMode === "review" || viewMode === "trace" || viewMode === "compare")) {
       setViewMode("3d")
     }
   }
 
   const handleSaveMunicipalPatch = async (nextCandidate: Record<string, any>, source = "correction") => {
-    if (!currentSessionId || !municipalState) return
+    const sid = currentSessionId
+    const state = activeMunicipalState
+    if (!sid || !state) return
     setMunicipalBusy("保存并校核")
     try {
-      const res = await api.saveMunicipal(currentSessionId, {
-        base_revision: municipalState.revision,
-        candidate_sha256: municipalState.candidate_sha256,
+      const res = await api.saveMunicipal(sid, {
+        base_revision: state.revision,
+        candidate_sha256: state.candidate_sha256,
         candidate: nextCandidate,
         source,
       })
-      if (res?.state) {
+      if (res?.state && currentSessionIdRef.current === sid) {
         applyExternalMunicipalState(res.state)
         toast.success(res.state.validation?.executable ? "已保存并全部通过合规校验" : "已保存修改并刷新校核")
       }
     } catch (e: any) {
-      toast.error("保存失败: " + e.message)
+      if (currentSessionIdRef.current === sid) toast.error("保存失败: " + e.message)
     } finally {
-      setMunicipalBusy("")
+      if (currentSessionIdRef.current === sid) setMunicipalBusy("")
     }
   }
 
   const handleQuickFixBurial = async (obstacleId: string, burialMethod: "direct_buried" | "conduit") => {
-    if (!municipalState?.candidate) return
-    const next = structuredClone(municipalState.candidate)
+    if (!activeMunicipalState?.candidate) return
+    const next = structuredClone(activeMunicipalState.candidate)
     const obs = next?.collision_context?.obstacles
     if (!Array.isArray(obs)) return
     const idx = obs.findIndex((o: any) => String(o.obstacle_id) === obstacleId)
@@ -400,35 +445,39 @@ export default function App() {
   }
 
   const handleToggleLock = async (path: string, currentlyLocked: boolean) => {
-    if (!currentSessionId || !municipalState) return
+    const sid = currentSessionId
+    const state = activeMunicipalState
+    if (!sid || !state) return
     setMunicipalBusy(currentlyLocked ? "解锁参数" : "锁定参数")
     try {
-      const res = await api.municipalAction(currentSessionId, "lock", {
-        base_revision: municipalState.revision,
-        candidate_sha256: municipalState.candidate_sha256,
+      const res = await api.municipalAction(sid, "lock", {
+        base_revision: state.revision,
+        candidate_sha256: state.candidate_sha256,
         path,
         locked: !currentlyLocked,
       })
-      if (res?.state) {
+      if (res?.state && currentSessionIdRef.current === sid) {
         applyExternalMunicipalState(res.state)
         toast.success(!currentlyLocked ? `已锁定 ${path}` : `已解锁 ${path}`)
       }
     } catch (e: any) {
-      toast.error("锁操作失败: " + e.message)
+      if (currentSessionIdRef.current === sid) toast.error("锁操作失败: " + e.message)
     } finally {
-      setMunicipalBusy("")
+      if (currentSessionIdRef.current === sid) setMunicipalBusy("")
     }
   }
 
   const handleProposePreview = async () => {
-    if (!currentSessionId || !municipalState) return
+    const sid = currentSessionId
+    const state = activeMunicipalState
+    if (!sid || !state) return
     setMunicipalBusy("生成方案预览")
     try {
-      const res = await api.municipalAction(currentSessionId, "propose", {
-        base_revision: municipalState.revision,
-        candidate_sha256: municipalState.candidate_sha256,
+      const res = await api.municipalAction(sid, "propose", {
+        base_revision: state.revision,
+        candidate_sha256: state.candidate_sha256,
       })
-      if (res?.state) {
+      if (res?.state && currentSessionIdRef.current === sid) {
         applyExternalMunicipalState(res.state)
         const patches = res.state.proposal?.patches || []
         if (patches.length > 0) {
@@ -439,42 +488,46 @@ export default function App() {
         }
       }
     } catch (e: any) {
-      toast.error("生成预览失败: " + e.message)
+      if (currentSessionIdRef.current === sid) toast.error("生成预览失败: " + e.message)
     } finally {
-      setMunicipalBusy("")
+      if (currentSessionIdRef.current === sid) setMunicipalBusy("")
     }
   }
 
   const handleApplyPreview = async () => {
-    if (!currentSessionId || !municipalState?.proposal?.proposal_id) return
+    const sid = currentSessionId
+    const state = activeMunicipalState
+    if (!sid || !state?.proposal?.proposal_id) return
     setMunicipalBusy("应用修复")
     try {
-      const res = await api.municipalAction(currentSessionId, "apply", {
-        base_revision: municipalState.revision,
-        candidate_sha256: municipalState.candidate_sha256,
-        proposal_id: municipalState.proposal.proposal_id,
+      const res = await api.municipalAction(sid, "apply", {
+        base_revision: state.revision,
+        candidate_sha256: state.candidate_sha256,
+        proposal_id: state.proposal.proposal_id,
       })
-      if (res?.state) {
+      if (res?.state && currentSessionIdRef.current === sid) {
         applyExternalMunicipalState(res.state)
         toast.success("已应用修复方案并完成确定性复核")
       }
     } catch (e: any) {
-      toast.error("应用修复失败: " + e.message)
+      if (currentSessionIdRef.current === sid) toast.error("应用修复失败: " + e.message)
     } finally {
-      setMunicipalBusy("")
+      if (currentSessionIdRef.current === sid) setMunicipalBusy("")
     }
   }
 
   const handleAutoRefine = async () => {
-    if (!currentSessionId || !municipalState || autoRefining) return
+    const sid = currentSessionId
+    const state = activeMunicipalState
+    if (!sid || !state || autoRefining) return
     setAutoRefining(true)
     try {
-      const res = await api.autoRefineMunicipal(currentSessionId, {
-        base_revision: municipalState.revision,
-        candidate_sha256: municipalState.candidate_sha256,
+      const res = await api.autoRefineMunicipal(sid, {
+        base_revision: state.revision,
+        candidate_sha256: state.candidate_sha256,
         reason: "floating_auto_refine",
       })
-      if (res?.state) {
+      if (res?.state && currentSessionIdRef.current === sid) {
         applyExternalMunicipalState(res.state)
         const ar = res.auto_refine
         const appliedCount = Array.isArray(ar?.applied_patches) ? ar.applied_patches.length : 0
@@ -496,15 +549,17 @@ export default function App() {
         }
       }
     } catch (e: any) {
-      toast.error("CEGIS 自愈失败: " + e.message)
+      if (currentSessionIdRef.current === sid) toast.error("CEGIS 自愈失败: " + e.message)
     } finally {
       setAutoRefining(false)
     }
   }
 
   const handleQuickExportVectorworks = async (opts?: { retryOf?: string }) => {
-    if (!currentSessionId || !municipalState) return
-    if (!municipalState.confirmation) {
+    const sid = currentSessionId
+    const state = activeMunicipalState
+    if (!sid || !state) return
+    if (!state.confirmation) {
       toast.info("请先在「复核与导出」核对未检查范围与视觉结果，并完成人工确认")
       setChatFocusMode(false)
       setViewMode("review")
@@ -512,14 +567,14 @@ export default function App() {
     }
     setMunicipalBusy("导出至 Vectorworks")
     try {
-      const exp = await api.municipalAction(currentSessionId, "export", {
-        base_revision: municipalState.revision,
-        candidate_sha256: municipalState.candidate_sha256,
+      const exp = await api.municipalAction(sid, "export", {
+        base_revision: state.revision,
+        candidate_sha256: state.candidate_sha256,
         host: "vectorworks",
         confirm: true,
         ...(opts?.retryOf ? { retry_of: opts.retryOf } : {}),
       })
-      if (exp?.state) {
+      if (exp?.state && currentSessionIdRef.current === sid) {
         applyExternalMunicipalState(exp.state)
         const st = exp.state.delivery?.status
         if (st === "completed") {
@@ -531,9 +586,9 @@ export default function App() {
         }
       }
     } catch (e: any) {
-      toast.error("导出失败: " + e.message)
+      if (currentSessionIdRef.current === sid) toast.error("导出失败: " + e.message)
     } finally {
-      setMunicipalBusy("")
+      if (currentSessionIdRef.current === sid) setMunicipalBusy("")
     }
   }
 
@@ -557,19 +612,45 @@ export default function App() {
     }
   }
   const [paletteOpen, setPaletteOpen] = useState(false)
+  const [paletteQuery, setPaletteQuery] = useState("")
   const [auditOpen, setAuditOpen] = useState(false)
   // Context 预算(ChatThread 上报 → Header 预算条;pi-mono 范式)
   const [ctxUsage, setCtxUsage] = useState({ used: 0, ctx: 0 })
+  const handleUsageChange = useCallback((used: number, ctx: number) => {
+    setCtxUsage((prev) => (prev.used === used && prev.ctx === ctx ? prev : { used, ctx }))
+  }, [])
+  const handleStatusChange = useCallback(
+    (next: { running: boolean; currentModel: string; pendingApprovals: number }) => {
+      setAgentStatus((prev) =>
+        prev.running === next.running &&
+        prev.currentModel === next.currentModel &&
+        prev.pendingApprovals === next.pendingApprovals
+          ? prev
+          : next
+      )
+    },
+    []
+  )
+  const handleEventsChange = useCallback((evs: any[]) => {
+    setSessionEvents((prev) => (prev === evs ? prev : evs))
+  }, [])
+  const [showCtxUsage, setShowCtxUsage] = useState<boolean>(() => readBool("wb_show_ctx_usage", true))
   const [paletteSessions, setPaletteSessions] = useState<SessionItem[]>([])
 
-  // Theme —— 单一来源 lib/theme.ts（App 顶栏开关与「设置 → 外观」共用）
-  const [themePref, setThemePrefState] = useState<ThemePreference>(() => readThemePreference())
+  useEffect(() => {
+    return on("wb-settings-change", () => {
+      setShowCtxUsage(readBool("wb_show_ctx_usage", true))
+    })
+  }, [])
+
+  // Theme —— 单一来源 lib/theme.ts（App 顶栏开关与「设置 → 外观」共用），同时启动恢复字号偏好
   const [isDark, setIsDark] = useState<boolean>(() => resolveIsDark(readThemePreference()))
 
   useEffect(() => {
-    setIsDark(applyTheme(themePref))
+    applyTheme(readThemePreference())
+    const savedFontSize = readStored("openbim_font_size")
+    if (savedFontSize) document.body.style.fontSize = savedFontSize
     const offPref = subscribeThemePreference((pref) => {
-      setThemePrefState(pref)
       setIsDark(applyTheme(pref))
     })
     const offSystem = subscribeSystemTheme(() => {
@@ -579,7 +660,7 @@ export default function App() {
       offPref()
       offSystem()
     }
-  }, [themePref])
+  }, [])
 
   const toggleTheme = () => {
     setThemePreference(isDark ? "light" : "dark")
@@ -623,12 +704,25 @@ export default function App() {
     })
   }, [currentSessionId, refreshTrigger])
 
-  // 创建纯净空白新对话（支持指定 workspace 或 playbook）
-  const handleNewChat = async (param?: string | { playbook?: string; workspace?: string }) => {
+  // 创建纯净空白新对话（支持指定 workspace / playbook 及交互入口动作）
+  const handleNewChat = async (
+    param?:
+      | string
+      | {
+          playbook?: string
+          workspace?: string
+          openChat?: boolean
+          focusComposer?: boolean
+          switchToReview?: boolean
+        }
+  ) => {
     try {
       const ws = await api.listWorkspaces().catch(() => ({ current: null, items: [] }))
       let targetPlaybook = currentSession?.playbook || "municipal_utility"
       let targetWorkspace = ws.current || (ws.items && ws.items.length > 0 ? ws.items[0].id : undefined)
+      let openChat = true
+      let focusComposer = true
+      let switchToReview = false
 
       if (typeof param === "string") {
         const isKnownWs = ws.items?.some((it) => it.id === param)
@@ -640,6 +734,9 @@ export default function App() {
       } else if (param && typeof param === "object") {
         if (param.playbook) targetPlaybook = param.playbook
         if (param.workspace) targetWorkspace = param.workspace
+        if (param.openChat !== undefined) openChat = param.openChat
+        if (param.focusComposer !== undefined) focusComposer = param.focusComposer
+        if (param.switchToReview !== undefined) switchToReview = param.switchToReview
       }
 
       if (targetWorkspace && ws.current !== targetWorkspace) {
@@ -653,6 +750,7 @@ export default function App() {
         workspace: targetWorkspace,
       })
       setCurrentSessionId(newSess.session_id)
+      currentSessionIdRef.current = newSess.session_id
       setCurrentSession({
         session_id: newSess.session_id,
         title: newSess.title,
@@ -664,9 +762,32 @@ export default function App() {
       })
       setIrData(null)
       setRefreshTrigger((c) => c + 1)
+      if (switchToReview) {
+        setChatFocusMode(false)
+        setViewMode("review")
+      }
+      if (openChat) {
+        setShowRightChat(true)
+        writeStored("openbim_panel_right", "true")
+        if (focusComposer) emit("wb-focus-composer")
+      }
       toast.success("已创建新对话")
     } catch (err: any) {
       toast.error("新建对话失败: " + err.message)
+    }
+  }
+
+  const handleManualEntry = async () => {
+    setChatFocusMode(false)
+    if (!currentSessionIdRef.current) {
+      await handleNewChat({
+        playbook: "municipal_utility",
+        openChat: false,
+        focusComposer: false,
+        switchToReview: true,
+      })
+    } else {
+      setViewMode("review")
     }
   }
 
@@ -763,13 +884,16 @@ export default function App() {
 
   const handleSelectSession = async (sessionId: string) => {
     setCurrentSessionId(sessionId)
+    currentSessionIdRef.current = sessionId
     try {
       const list = await api.listSessions()
+      if (currentSessionIdRef.current !== sessionId) return
       const found = list.find((s) => s.session_id === sessionId)
       if (found) {
         setCurrentSession(found)
         if (found.workspace) {
           const ws = await api.listWorkspaces().catch(() => ({ current: null, items: [] }))
+          if (currentSessionIdRef.current !== sessionId) return
           if (ws.current !== found.workspace) {
             await api.setCurrentWorkspace(found.workspace).catch(() => {})
             emit("workspace-changed")
@@ -784,17 +908,60 @@ export default function App() {
     setRefreshTrigger((c) => c + 1)
   }
 
-  // ⌘P 打开时加载会话列表(会话组条目)
+  // ⌘P 打开时加载会话列表；输入 ≥2 字符时触发后端全文检索 GET /api/v1/sessions/search 并按 session_id 去重合并标题
   useEffect(() => {
-    if (paletteOpen)
+    if (!paletteOpen) return
+    let cancelled = false
+    const q = paletteQuery.trim()
+    if (q.length < 2) {
       api
         .listSessions()
-        .then((s) => setPaletteSessions(s.filter((x) => !x.archived).slice(0, 8)))
+        .then((s) => {
+          if (!cancelled) setPaletteSessions(s.filter((x) => !x.archived).slice(0, 8))
+        })
         .catch(() => {})
-  }, [paletteOpen])
+      return () => {
+        cancelled = true
+      }
+    }
+    const timer = window.setTimeout(() => {
+      Promise.all([
+        api.searchSessions(q, 12),
+        api.listSessions().catch(() => [] as SessionItem[]),
+      ])
+        .then(([hits, allSessions]) => {
+          if (cancelled) return
+          const byId = new Map(allSessions.map((s) => [s.session_id, s]))
+          const deduped = new Map<string, any>()
+          for (const h of hits) {
+            const sid = String(h.session_id || h.id || "")
+            if (!sid || deduped.has(sid)) continue
+            const base = byId.get(sid)
+            if (base?.archived) continue
+            deduped.set(sid, {
+              session_id: sid,
+              title: base?.title || h.title,
+              playbook: base?.playbook || h.playbook || "municipal_utility",
+              created_at: base?.created_at || h.created_at || "",
+              last_active: base?.last_active || h.ts || "",
+              event_count: base?.event_count || 0,
+              workspace: base?.workspace || h.workspace,
+              snippet: h.snippet || "",
+            })
+            if (deduped.size >= 8) break
+          }
+          setPaletteSessions(Array.from(deduped.values()))
+        })
+        .catch(() => {})
+    }, 180)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [paletteOpen, paletteQuery])
 
   const paletteItems: PaletteItem[] = [
-    ...["/compact", "/reflect", "/render", "/scad", "/vision", "/solve", "/ir", "/evidence"].map((c) => ({
+    ...["/compact", "/reflect", "/render", "/scad", "/vision", "/solve", "/ir", "/evidence", "/mode", "/effort"].map((c) => ({
       group: "命令",
       label: c,
       hint: "斜杠命令",
@@ -810,11 +977,13 @@ export default function App() {
     ].map((x) => ({ group: "导航", label: x.l, hint: "切换视图", run: () => { setChatFocusMode(false); setViewMode(x.v) } }))),
     { group: "导航", label: "打开设置", hint: "⌘,", run: () => handleOpenSettings("appearance") },
     { group: "导航", label: "新建工程任务", hint: "⌘K", run: () => setNewTaskOpen(true) },
-    ...paletteSessions.map((s) => ({
+    ...paletteSessions.map((s: any) => ({
+      id: `session:${s.session_id}`,
       group: "会话",
       label: getSessionTitle(s),
-      hint: "跳转会话",
-      run: () => setCurrentSessionId(s.session_id),
+      hint: s.snippet ? String(s.snippet).slice(0, 36) : "跳转会话",
+      keywords: [s.session_id, s.snippet, s.title].filter(Boolean).join(" "),
+      run: () => handleSelectSession(s.session_id),
     })),
   ]
 
@@ -835,11 +1004,31 @@ export default function App() {
         }}
         problemCount={problemSummary.items.length}
         snapshotCount={snapshots.length}
-        isExecutable={!!municipalState?.validation?.executable}
+        isExecutable={!!activeMunicipalState?.validation?.executable}
+        isConfirmed={!!activeMunicipalState?.confirmation}
+        deliveryStatus={
+          activeMunicipalState?.delivery?.status &&
+          (activeMunicipalState.delivery.revision == null ||
+            activeMunicipalState.delivery.revision === activeMunicipalState.revision)
+            ? activeMunicipalState.delivery.status
+            : ""
+        }
         onRequestExport={(host) => {
-          // 顶栏导出 → 切到复核台并打开对应宿主的导出确认面板（Vectorworks / Blender 行为区分）
+          // 顶栏导出 → 切到复核台；仅在已确认且可执行的当前会话解锁导出面板，否则定位到确认门禁
+          setChatFocusMode(false)
           setViewMode("review")
-          setExportRequest((prev) => ({ host, seq: (prev?.seq ?? 0) + 1 }))
+          const confirmed = !!activeMunicipalState?.confirmation && !!activeMunicipalState?.validation?.executable
+          if (!confirmed) {
+            toast.info("导出前需先在复核台确认当前合规版本", {
+              description: "已为您定位至复核与版本确认区",
+            })
+          }
+          setExportRequest((prev) => ({
+            sessionId: currentSessionId,
+            host,
+            seq: (prev?.seq ?? 0) + 1,
+            scrollOnly: !confirmed,
+          }))
         }}
         isDark={isDark}
         onToggleTheme={toggleTheme}
@@ -849,19 +1038,19 @@ export default function App() {
         onToggleRightChat={toggleRightChat}
         chatFocusMode={chatFocusMode}
         onToggleChatFocus={toggleChatFocus}
-        usedTokens={ctxUsage.used}
-        contextWindow={ctxUsage.ctx}
-        onAutoRefine={municipalState ? handleAutoRefine : undefined}
+        usedTokens={showCtxUsage ? ctxUsage.used : 0}
+        contextWindow={showCtxUsage ? ctxUsage.ctx : 0}
+        onAutoRefine={activeMunicipalState ? handleAutoRefine : undefined}
         autoRefining={autoRefining}
         agentRunning={agentStatus.running}
         pendingApprovals={agentStatus.pendingApprovals}
         currentModel={agentStatus.currentModel}
       />
 
-      {/* 视口工具浮层：只对空间视图有意义，贴在画布右下角并避让右侧对话卡 */}
-      {!chatFocusMode && (viewMode === "3d" || viewMode === "plan" || viewMode === "prof") && (
+      {/* 视口工具浮层：只对空间视图（含对比模式）有意义，贴在画布右下角并避让右侧对话卡 */}
+      {!chatFocusMode && (viewMode === "3d" || viewMode === "plan" || viewMode === "prof" || viewMode === "compare") && (
         <ViewportToolsOverlay
-          viewMode={viewMode}
+          viewMode={viewMode === "compare" ? compareDim : viewMode}
           rightInset={canvasInset}
           gridEnabled={gridEnabled}
           onToggleGrid={() => setGridEnabled((v) => !v)}
@@ -893,46 +1082,56 @@ export default function App() {
                   style={isLgScreen && showRightChat ? { paddingRight: chatWidth + 24 } : undefined}
                   className="h-full w-full pt-28 lg:pt-16 overflow-y-auto px-4 pb-64 transition-[padding] duration-150"
                 >
-                  <TraceTimeline sessionId={currentSessionId} eventsVersion={sessionEvents.length} />
+                  <Suspense fallback={<div className="p-6 text-xs text-muted-foreground">正在加载证据轨迹...</div>}>
+                    <TraceTimeline sessionId={currentSessionId} eventsVersion={sessionEvents.length} />
+                  </Suspense>
                 </div>
               ) : viewMode === "compare" ? (
                 <div className="h-full w-full relative">
                   {snapshots.length >= 2 && beforeSnap && afterSnap ? (
                     <>
-                      <CompareViewport
-                        beforeIr={beforeIr}
-                        afterIr={afterIr}
-                        beforeLabel={`r${beforeSnap.revision}`}
-                        afterLabel={`r${afterSnap.revision}`}
-                        beforeProblems={beforeSnap.problems}
-                        afterProblems={afterSnap.problems}
-                        isDark={isDark}
-                        rightInset={canvasInset}
-                        gridEnabled={gridEnabled}
-                        exagEnabled={exagEnabled}
-                        spinEnabled={spinEnabled}
-                        compactLabels={compactLabels}
-                        cameraResetKey={cameraResetKey}
-                        onResetCamera={() => {
-                          setFocusTarget(null)
-                          setCameraResetKey((k) => k + 1)
-                        }}
-                        selectedId={selectedObjectId}
-                        onSelectObject={setSelectedObjectId}
-                        focusTarget={focusTarget}
-                        focusSeq={focusSeq}
-                        split={compareSplit}
-                        onSplitChange={setCompareSplit}
-                        dim={compareDim}
-                        onDimChange={setCompareDim}
-                      />
+                      <Suspense fallback={<div className="h-full w-full flex items-center justify-center text-xs text-muted-foreground">正在加载对比视口...</div>}>
+                        <CompareViewport
+                          beforeIr={beforeIr}
+                          afterIr={afterIr}
+                          beforeLabel={`r${beforeSnap.revision}`}
+                          afterLabel={`r${afterSnap.revision}`}
+                          beforeProblems={beforeSnap.problems}
+                          afterProblems={afterSnap.problems}
+                          isDark={isDark}
+                          rightInset={canvasInset}
+                          gridEnabled={gridEnabled}
+                          exagEnabled={exagEnabled}
+                          spinEnabled={spinEnabled}
+                          compactLabels={compactLabels}
+                          cameraResetKey={cameraResetKey}
+                          onResetCamera={() => {
+                            setFocusTarget(null)
+                            setCameraResetKey((k) => k + 1)
+                          }}
+                          selectedId={selectedObjectId}
+                          onSelectObject={setSelectedObjectId}
+                          focusTarget={focusTarget}
+                          focusSeq={focusSeq}
+                          split={compareSplit}
+                          onSplitChange={setCompareSplit}
+                          dim={compareDim}
+                          onDimChange={setCompareDim}
+                        />
+                      </Suspense>
                       <VersionTrack
                         snapshots={snapshots}
-                        beforeRevision={beforeRevision}
-                        afterRevision={afterRevision}
+                        beforeRevision={effectiveBeforeRevision}
+                        afterRevision={effectiveAfterRevision}
+                        diffs={compareDiffs}
+                        selectedObjectId={selectedObjectId}
+                        onFocusObject={(id) => focusObjectOnCanvas([id], { stayInCompare: true })}
                         onPick={(slot, rev) => {
-                          if (slot === "before") setBeforeRevision(rev)
-                          else setAfterRevision(rev)
+                          setComparePick((prev) => ({
+                            sessionId: currentSessionId,
+                            before: slot === "before" ? rev : (prev.sessionId === currentSessionId ? prev.before : effectiveBeforeRevision),
+                            after: slot === "after" ? rev : (prev.sessionId === currentSessionId ? prev.after : effectiveAfterRevision),
+                          }))
                         }}
                         onClose={() => setViewMode("3d")}
                       />
@@ -997,6 +1196,35 @@ export default function App() {
                       setFocusTarget(null)
                       setCameraResetKey((k) => k + 1)
                     }}
+                    emptyActions={
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowRightChat(true)
+                            writeStored("openbim_panel_right", "true")
+                            emit("wb-focus-composer")
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-medium hover:opacity-90 shadow-xs cursor-pointer"
+                        >
+                          讨论方案（打开对话）
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setNewTaskOpen(true)}
+                          className="px-3 py-1.5 rounded-lg border border-border bg-background/95 text-xs font-medium hover:bg-muted cursor-pointer"
+                        >
+                          启动求解（新建任务 ⌘K）
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleManualEntry()}
+                          className="px-3 py-1.5 rounded-lg border border-border bg-background/95 text-xs hover:bg-muted cursor-pointer"
+                        >
+                          手动录入管网条件
+                        </button>
+                      </>
+                    }
                   />
                 </div>
               )}
@@ -1012,9 +1240,10 @@ export default function App() {
                     variant="tab"
                     sessionId={currentSessionId}
                     sourceIr={sessionIr}
-                    externalState={municipalState}
+                    externalState={activeMunicipalState}
                     externalLoaded={municipalCheckedSession === currentSessionId}
                     exportHostRequest={exportRequest}
+                    onCreateSession={() => void handleManualEntry()}
                     onStateChange={(next) => applyExternalMunicipalState(next, false)}
                     onLocateObject={(objId) => focusObjectOnCanvas([objId])}
                     onModelChange={(ir) => {
@@ -1063,7 +1292,7 @@ export default function App() {
             running={agentStatus.running}
             sessionTitle={getSessionTitle(currentSession)}
             problems={problemSummary.items}
-            isExecutable={!!municipalState?.validation?.executable}
+            isExecutable={!!activeMunicipalState?.validation?.executable}
             onFocusProblem={(prob: MunicipalProblemItem) => focusObjectOnCanvas(prob.objectIds)}
             onQuickFixBurial={handleQuickFixBurial}
             onOpenReviewTab={() => setViewMode("review")}
@@ -1075,7 +1304,7 @@ export default function App() {
         {!chatFocusMode && (viewMode === "3d" || viewMode === "plan" || viewMode === "prof") && (
           <ContextualConflictCard
             selectedId={selectedObjectId}
-            municipalState={municipalState}
+            municipalState={activeMunicipalState}
             problems={problemSummary.items}
             onClose={() => {
               setSelectedObjectId(null)
@@ -1127,9 +1356,9 @@ export default function App() {
               playbook={currentSession?.playbook || "municipal_utility"}
               irData={displayedIr}
               onOpenSettings={handleOpenSettings}
-              onUsageChange={(used, ctx) => setCtxUsage({ used, ctx })}
-              onEventsChange={setSessionEvents}
-              onStatusChange={setAgentStatus}
+              onUsageChange={handleUsageChange}
+              onEventsChange={handleEventsChange}
+              onStatusChange={handleStatusChange}
               onSessionCreated={(newId) => {
                 setCurrentSessionId(newId)
                 setRefreshTrigger((c) => c + 1)
@@ -1137,7 +1366,7 @@ export default function App() {
               isExpanded={chatFocusMode}
               onToggleExpand={toggleChatFocus}
               onCollapseChat={toggleRightChat}
-              municipalState={municipalState}
+              municipalState={activeMunicipalState}
               onAutoSyncCandidate={handleAutoSyncCandidateFromChat}
               onJumpToView={(m) => {
                 setChatFocusMode(false)
@@ -1156,22 +1385,26 @@ export default function App() {
       </ErrorBoundary>
 
       {/* 现代双栏设置弹层 (对标 Cursor / OpenDesign 范式) */}
-      <SettingsDialog
-        open={settingsOpen}
-        onOpenChange={(open) => {
-          setSettingsOpen(open)
-          if (!open) {
-            setSettingsModel(undefined)
-          }
-        }}
-        initialTab={settingsTab}
-        initialModelEdit={settingsModel}
-        onClearInitialModelEdit={() => setSettingsModel(undefined)}
-        onSelectSession={(sid) => {
-          setCurrentSessionId(sid)
-          setRefreshTrigger((c) => c + 1)
-        }}
-      />
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <SettingsDialog
+            open={settingsOpen}
+            onOpenChange={(open) => {
+              setSettingsOpen(open)
+              if (!open) {
+                setSettingsModel(undefined)
+              }
+            }}
+            initialTab={settingsTab}
+            initialModelEdit={settingsModel}
+            onClearInitialModelEdit={() => setSettingsModel(undefined)}
+            onSelectSession={(sid) => {
+              setCurrentSessionId(sid)
+              setRefreshTrigger((c) => c + 1)
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* 新建工程任务弹层 (⌘K) */}
       <NewTaskDialog
@@ -1181,10 +1414,19 @@ export default function App() {
       />
 
       {/* ⌘P 全局命令面板(命令/导航/会话三组) */}
-      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} items={paletteItems} />
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        items={paletteItems}
+        onQueryChange={setPaletteQuery}
+      />
 
       {/* 审计日志弹层(安全操作留痕) */}
-      <AuditDialog open={auditOpen} onOpenChange={setAuditOpen} />
+      {auditOpen && (
+        <Suspense fallback={null}>
+          <AuditDialog open={auditOpen} onOpenChange={setAuditOpen} />
+        </Suspense>
+      )}
 
       {/* 全局 toast 通知（sonner）：审批/上传/发送失败等反馈的唯一出口 */}
       <Toaster theme={isDark ? "dark" : "light"} />

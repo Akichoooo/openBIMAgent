@@ -1,5 +1,6 @@
 import type { MunicipalState, MunicipalVisualIssue } from "@/services/api"
 import type { Point3 } from "./sceneGeometry"
+import type { RevisionSnapshot } from "./VersionTrack"
 
 export interface MunicipalProblemItem {
   id: string
@@ -452,4 +453,232 @@ export function extractMunicipalCandidateFromReply(text: string): Record<string,
     }
   }
   return latestValid
+}
+
+/**
+ * 从当前会话的 MunicipalState.history 与内存实时快照合并生成版本轨道列表。
+ * 绝不跨会话复用快照，也绝不为 history 未记录合规结论的版本伪造问题数/可执行状态。
+ */
+export function hydrateSnapshotsFromState(
+  state: MunicipalState | null,
+  liveRevisions: Record<number, RevisionSnapshot> = {}
+): RevisionSnapshot[] {
+  if (!state?.session_id) return []
+  const byRev = new Map<number, RevisionSnapshot>()
+
+  const history = Array.isArray(state.history) ? state.history : []
+  for (const entry of history) {
+    if (!entry || typeof entry.revision !== "number" || !Number.isFinite(entry.revision)) continue
+    if (!entry.candidate || typeof entry.candidate !== "object") continue
+    const rev = Number(entry.revision)
+    const patchList = Array.isArray(entry.patches)
+      ? entry.patches
+      : Array.isArray(entry.applied_patches)
+        ? entry.applied_patches
+        : null
+    byRev.set(rev, {
+      revision: rev,
+      candidate: entry.candidate,
+      compiled_ir: null,
+      problems: Array.isArray(entry.after_failures) ? entry.after_failures.length : null,
+      executable: null,
+      patchCount: patchList ? patchList.length : undefined,
+      at: String(entry.at || ""),
+      action: String(entry.action || ""),
+      source: String(entry.source || ""),
+    })
+  }
+
+  for (const [revKey, liveSnap] of Object.entries(liveRevisions)) {
+    const rev = Number(revKey)
+    if (!Number.isFinite(rev) || !liveSnap) continue
+    const histSnap = byRev.get(rev)
+    byRev.set(rev, {
+      ...liveSnap,
+      patchCount: liveSnap.patchCount ?? histSnap?.patchCount,
+    })
+  }
+
+  const currentRev = Number(state.revision)
+  if (Number.isFinite(currentRev) && state.candidate) {
+    const matchingHist = [...history].reverse().find((h) => h && Number(h.revision) === currentRev)
+    const patchList = Array.isArray(matchingHist?.patches)
+      ? matchingHist.patches
+      : Array.isArray(matchingHist?.applied_patches)
+        ? matchingHist.applied_patches
+        : null
+    const existing = byRev.get(currentRev)
+    byRev.set(currentRev, {
+      revision: currentRev,
+      candidate: state.candidate,
+      compiled_ir: state.validation?.compiled_ir ?? existing?.compiled_ir ?? null,
+      problems: extractMunicipalProblems(state).items.length,
+      executable: !!state.validation?.executable,
+      patchCount: existing?.patchCount ?? (patchList ? patchList.length : undefined),
+      at: String(matchingHist?.at || existing?.at || ""),
+      action: String(matchingHist?.action || existing?.action || ""),
+      source: String(matchingHist?.source || existing?.source || ""),
+    })
+  }
+
+  return Array.from(byRev.values()).sort((a, b) => a.revision - b.revision)
+}
+
+export interface CandidateParamDiff {
+  id: string
+  objectId: string
+  objectKind: "node" | "segment" | "obstacle"
+  field: string
+  fieldLabel: string
+  before: string
+  after: string
+}
+
+const ENUM_DIFF_LABELS: Record<string, Record<string, string>> = {
+  node_type: { manhole: "检查井", junction: "汇流节点", outlet: "出口", inlet: "入口", terminal: "末端" },
+  surface_context: { driveway: "车行道", sidewalk: "人行道" },
+  burial_method: { direct_buried: "直埋", conduit: "套管" },
+  material: { concrete: "混凝土", hdpe: "HDPE", ductile_iron: "球墨铸铁" },
+}
+
+function formatDiffValue(field: string, val: unknown, unit = ""): string {
+  if (val === null || val === undefined || val === "") return "未填"
+  const enumMap = ENUM_DIFF_LABELS[field]
+  if (enumMap && typeof val === "string" && enumMap[val]) return enumMap[val]
+  if (typeof val === "number" && Number.isFinite(val)) {
+    const clean = String(Number(val.toFixed(6)))
+    return unit ? `${clean} ${unit}` : clean
+  }
+  const text = String(val)
+  return unit ? `${text} ${unit}` : text
+}
+
+function valuesEqualForDiff(a: unknown, b: unknown): boolean {
+  if ((a === null || a === undefined || a === "") && (b === null || b === undefined || b === "")) return true
+  if (typeof a === "number" && typeof b === "number" && Number.isFinite(a) && Number.isFinite(b)) {
+    return Math.abs(a - b) < 1e-9
+  }
+  return a === b
+}
+
+function collectObjectFieldDiffs(
+  out: CandidateParamDiff[],
+  objectKind: "node" | "segment" | "obstacle",
+  objectId: string,
+  beforeObj: any,
+  afterObj: any,
+  fields: ReadonlyArray<readonly [string, string, string]>
+) {
+  for (const [field, fieldLabel, unit] of fields) {
+    const a = beforeObj?.[field]
+    const b = afterObj?.[field]
+    if (valuesEqualForDiff(a, b)) continue
+    out.push({
+      id: `${objectKind}:${objectId}:${field}`,
+      objectId,
+      objectKind,
+      field,
+      fieldLabel,
+      before: formatDiffValue(field, a, unit),
+      after: formatDiffValue(field, b, unit),
+    })
+  }
+}
+
+/** 对比两个版本的 candidate，生成「构件 · 字段 · 旧值 → 新值」差异列表（空值如实显示为未填）。 */
+export function diffCandidates(beforeCandidate: any, afterCandidate: any): CandidateParamDiff[] {
+  if (!beforeCandidate && !afterCandidate) return []
+  const out: CandidateParamDiff[] = []
+
+  const nodeFields = [
+    ["node_type", "节点类型", ""],
+    ["x_m", "X 坐标", "m"],
+    ["y_m", "Y 坐标", "m"],
+    ["ground_elevation_m", "地面标高", "m"],
+    ["invert_anchor_m", "管底标高", "m"],
+    ["connection_radius_m", "连接半径", "m"],
+  ] as const
+
+  const segFields = [
+    ["start_node_id", "上游节点", ""],
+    ["end_node_id", "下游节点", ""],
+    ["design_slope", "坡度", "m/m"],
+    ["inner_diameter_mm", "实际内径", "mm"],
+    ["outer_diameter_mm", "实际外径", "mm"],
+    ["diameter_mm", "名义管径", "mm"],
+    ["surface_context", "地表条件", ""],
+    ["material", "管材", ""],
+  ] as const
+
+  const obsFields = [
+    ["burial_method", "埋设方式", ""],
+    ["category", "障碍物类别", ""],
+  ] as const
+
+  const diffGroup = (
+    objectKind: "node" | "segment" | "obstacle",
+    beforeList: any[],
+    afterList: any[],
+    idKey: string,
+    fields: ReadonlyArray<readonly [string, string, string]>,
+    extra?: (id: string, a: any, b: any) => void
+  ) => {
+    const bMap = new Map<string, any>()
+    for (const item of Array.isArray(beforeList) ? beforeList : []) {
+      const id = item?.[idKey] ? String(item[idKey]) : ""
+      if (id) bMap.set(id, item)
+    }
+    const aMap = new Map<string, any>()
+    for (const item of Array.isArray(afterList) ? afterList : []) {
+      const id = item?.[idKey] ? String(item[idKey]) : ""
+      if (id) aMap.set(id, item)
+    }
+    const orderedIds = Array.from(new Set([...aMap.keys(), ...bMap.keys()]))
+    for (const id of orderedIds) {
+      const a = bMap.get(id)
+      const b = aMap.get(id)
+      if (!a && b) {
+        out.push({ id: `${objectKind}:${id}:__added`, objectId: id, objectKind, field: "__added", fieldLabel: "构件状态", before: "无", after: "新增" })
+        continue
+      }
+      if (a && !b) {
+        out.push({ id: `${objectKind}:${id}:__removed`, objectId: id, objectKind, field: "__removed", fieldLabel: "构件状态", before: "存在", after: "已删除" })
+        continue
+      }
+      if (a && b) {
+        collectObjectFieldDiffs(out, objectKind, id, a, b, fields)
+        extra?.(id, a, b)
+      }
+    }
+  }
+
+  diffGroup("node", beforeCandidate?.nodes, afterCandidate?.nodes, "node_id", nodeFields)
+  diffGroup("segment", beforeCandidate?.segments, afterCandidate?.segments, "segment_id", segFields)
+  diffGroup(
+    "obstacle",
+    beforeCandidate?.collision_context?.obstacles,
+    afterCandidate?.collision_context?.obstacles,
+    "obstacle_id",
+    obsFields,
+    (id, a, b) => {
+      for (const [corner, cornerLabel] of [["min_corner", "最小"], ["max_corner", "最大"]] as const) {
+        for (const axis of ["x_m", "y_m", "z_m"] as const) {
+          const av = a?.[corner]?.[axis]
+          const bv = b?.[corner]?.[axis]
+          if (valuesEqualForDiff(av, bv)) continue
+          out.push({
+            id: `obstacle:${id}:${corner}.${axis}`,
+            objectId: id,
+            objectKind: "obstacle",
+            field: `${corner}.${axis}`,
+            fieldLabel: `${cornerLabel} ${axis[0].toUpperCase()}`,
+            before: formatDiffValue(axis, av, "m"),
+            after: formatDiffValue(axis, bv, "m"),
+          })
+        }
+      }
+    }
+  )
+
+  return out
 }

@@ -222,3 +222,58 @@ def test_stream_openai_responses_dialect_from_custom_provider(
     kinds = [e for e, _ in events]
     assert "delta" in kinds and kinds[-1] == "done"
     assert "".join(d["text"] for e, d in events if e == "delta") == "OpenAI Responses OK"
+
+
+def test_stream_injects_refs_into_system_prompt(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_baseline(tmp_path)
+    sid = _make_session(tmp_path)
+    state_file = tmp_path / "sessions" / "municipal" / sid / "state.json"
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.write_text(
+        json.dumps(
+            {
+                "session_id": sid,
+                "revision": 1,
+                "candidate": {
+                    "nodes": [{"node_id": "MH-1", "x_m": 12.5, "y_m": 4.0, "ground_elevation_m": 10.0}],
+                    "segments": [],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    captured_messages: list[list[dict[str, Any]]] = []
+
+    import openbimagent.server.chat as chat_mod
+
+    def fake_capture(*args: Any, **kwargs: Any):
+        captured_messages.append(list(kwargs.get("messages") or []))
+        yield {"type": "delta", "text": "已参考引用上下文。"}
+        yield {"type": "usage", "usage": {"prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17}}
+
+    monkeypatch.setattr(chat_mod, "stream_openai_completions", fake_capture)
+
+    resp = client.post(
+        "/api/v1/chat/stream",
+        json={
+            "message": "按引用规范核对净距",
+            "session_id": sid,
+            "refs": [
+                {"kind": "ir", "name": "MH-1"},
+                {"kind": "rule", "name": "GB 50289-2016"},
+                {"kind": "file", "name": "C:\\secret\\drawing.dwg"},
+                {"kind": "file", "name": ".."},
+            ],
+        },
+    )
+    assert resp.status_code == 200
+    assert captured_messages
+    sys_msg = captured_messages[0][0]["content"]
+    assert "[用户显式引用上下文]" in sys_msg
+    assert "@ir:MH-1 -> 节点 MH-1 (x_m=12.5, y_m=4.0, ground_elevation_m=10.0)" in sys_msg
+    assert "@rule:GB 50289-2016" in sys_msg
+    assert "@file:drawing.dwg" in sys_msg
+    assert "@file:.." not in sys_msg
+    assert "C:\\secret" not in sys_msg

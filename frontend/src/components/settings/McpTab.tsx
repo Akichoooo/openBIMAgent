@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react"
+import React, { useEffect, useRef, useState } from "react"
 import { api } from "@/services/api"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -25,7 +25,7 @@ interface McpServerItem {
   env?: Record<string, string>
 }
 
-// 官方内置预设服务（包含 DCC 宿主与原生 IfcOpenShell 算子）
+// 官方内置预设服务（仅含 BIM / CAD / Playwright 工具预设）
 const DEFAULT_BUILTIN_SERVERS: McpServerItem[] = [
   {
     name: "blender-bim-mcp",
@@ -58,35 +58,6 @@ const DEFAULT_BUILTIN_SERVERS: McpServerItem[] = [
     description: "IfcOpenShell 原生 IFC4 拓扑检索、几何重构与空间碰撞检测",
   },
   {
-    name: "box-agent-web-extract",
-    isBuiltin: true,
-    toolCount: 1,
-    type: "STDIO",
-    disabled: false,
-    command: "python",
-    args: ["-m", "openbimagent.mcp.web_extract"],
-    description: "Office Raccoon web extract and parser",
-  },
-  {
-    name: "browser-gateway",
-    isBuiltin: true,
-    toolCount: 13,
-    type: "STDIO",
-    disabled: false,
-    command: "node",
-    args: ["dist/browser_gateway.js"],
-    description: "Headless browser DOM inspector & action gateway",
-  },
-  {
-    name: "mcp-server-askecho-search-infinity",
-    isBuiltin: true,
-    toolCount: 1,
-    type: "URL",
-    disabled: false,
-    url: "https://xiaohuanxiong.com/api/web/mcp/web_search/v1/mcp",
-    description: "Office Raccoon hosted web search",
-  },
-  {
     name: "playwright",
     isBuiltin: true,
     toolCount: 21,
@@ -99,10 +70,18 @@ const DEFAULT_BUILTIN_SERVERS: McpServerItem[] = [
 ]
 
 export const McpTab: React.FC = () => {
-  const [loading, setLoading] = useState(false)
+  const [loadState, setLoadState] = useState<"loading" | "ready" | "error">("loading")
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const loadSeqRef = useRef(0)
   const [saving, setSaving] = useState(false)
   const [servers, setServers] = useState<McpServerItem[]>([])
-  const [configPath, setConfigPath] = useState("C:\\Users\\92586\\.box-agent\\config\\mcp.json")
+  const [configPath, setConfigPath] = useState("")
+  const [mcpHealth, setMcpHealth] = useState<{
+    declared_hosts: string[]
+    live_probe_endpoint: string
+    loop_mcp_governance: string
+    tools: string[]
+  } | null>(null)
   const [rawJson, setRawJson] = useState("")
   const [jsonError, setJsonError] = useState<string | null>(null)
 
@@ -143,9 +122,16 @@ export const McpTab: React.FC = () => {
   }
 
   const loadSettings = async () => {
-    setLoading(true)
+    const seq = ++loadSeqRef.current
+    setLoadState("loading")
+    setLoadError(null)
     try {
-      const res = await api.getMcpSettings()
+      const [res, healthRes] = await Promise.all([
+        api.getMcpSettings(),
+        api.getMcpHealth().catch(() => null),
+      ])
+      if (seq !== loadSeqRef.current) return
+      if (healthRes) setMcpHealth(healthRes)
       const rawCfg = (res?.config || {}) as Record<string, any>
       if (res?.path) {
         setConfigPath(res.path)
@@ -170,10 +156,20 @@ export const McpTab: React.FC = () => {
         })
       }
 
-      // 内置 server 如果在 rawCfg 中有被禁用状态，同步其状态
+      // 合并内置 server：保留用户在 rawCfg 中覆盖的 command/args/url/env/description/disabled 字段
       const builtins = DEFAULT_BUILTIN_SERVERS.map((b) => {
-        if (rawCfg[b.name]) {
-          return { ...b, disabled: !!rawCfg[b.name].disabled }
+        const override = rawCfg[b.name]
+        if (override && typeof override === "object") {
+          return {
+            ...b,
+            type: override.url ? ("URL" as const) : ("STDIO" as const),
+            disabled: !!override.disabled,
+            command: typeof override.command === "string" ? override.command : b.command,
+            args: Array.isArray(override.args) ? override.args : b.args,
+            url: typeof override.url === "string" ? override.url : b.url,
+            description: typeof override.description === "string" ? override.description : b.description,
+            env: override.env && typeof override.env === "object" ? override.env : b.env,
+          }
         }
         return b
       })
@@ -181,22 +177,25 @@ export const McpTab: React.FC = () => {
       const combined = [...builtins, ...customList]
       setServers(combined)
       syncListToJson(combined)
+      setLoadState("ready")
     } catch (e: any) {
+      if (seq !== loadSeqRef.current) return
       console.error(e)
-      // 回退使用默认预设
-      setServers(DEFAULT_BUILTIN_SERVERS)
-      syncListToJson(DEFAULT_BUILTIN_SERVERS)
-    } finally {
-      setLoading(false)
+      setLoadError(e?.message || "读取 MCP 配置失败")
+      setLoadState("error")
     }
   }
 
   useEffect(() => {
-    loadSettings()
+    const timer = window.setTimeout(() => {
+      void loadSettings()
+    }, 0)
+    return () => window.clearTimeout(timer)
   }, [])
 
   // 切换开关
   const handleToggle = (name: string, checked: boolean) => {
+    if (loadState !== "ready") return
     const updated = servers.map((s) => {
       if (s.name === name) {
         return { ...s, disabled: !checked }
@@ -209,6 +208,7 @@ export const McpTab: React.FC = () => {
 
   // 保存 MCP
   const handleSaveMcp = async () => {
+    if (loadState !== "ready") return
     let parsed: Record<string, any>
     try {
       parsed = JSON.parse(rawJson || "{}")
@@ -416,8 +416,8 @@ export const McpTab: React.FC = () => {
 
       {/* 副操作栏: 配置文件路径 + 恢复默认 / 保存 MCP 按钮 */}
       <div className="flex items-center justify-between pt-1">
-        <span className="font-mono text-[11px] text-neutral-400 max-w-[50%] truncate" title={configPath}>
-          {configPath}
+        <span className="font-mono text-[11px] text-neutral-400 max-w-[50%] truncate" title={configPath || undefined}>
+          {configPath || "正在读取后端 MCP 配置文件路径..."}
         </span>
         <div className="flex items-center space-x-2">
           <Button
@@ -431,13 +431,43 @@ export const McpTab: React.FC = () => {
           <Button
             size="sm"
             onClick={handleSaveMcp}
-            disabled={saving}
+            disabled={saving || loadState !== "ready"}
             className="h-8 px-4 text-xs font-medium bg-violet-600 hover:bg-violet-700 text-white rounded-lg shadow-sm transition-all"
           >
             {saving ? "保存中..." : "保存 MCP"}
           </Button>
         </div>
       </div>
+
+      {loadState === "error" && (
+        <div
+          role="alert"
+          className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-600 dark:text-rose-400 flex items-center justify-between gap-2"
+        >
+          <span>{loadError || "读取 MCP 配置失败"}；为避免覆盖磁盘配置，已禁用写入。</span>
+          <Button variant="outline" size="sm" onClick={() => void loadSettings()} className="h-7 px-2.5 text-xs shrink-0">
+            重试读取
+          </Button>
+        </div>
+      )}
+
+      {/* MCP 健康状态条（真实 GET /api/v1/mcp/health） */}
+      {mcpHealth && (
+        <div className="rounded-xl border border-neutral-200/80 dark:border-neutral-800 bg-neutral-50/70 dark:bg-neutral-900/60 px-4 py-2.5 text-[11px] flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-neutral-600 dark:text-neutral-300">
+            <span>
+              声明宿主: <strong className="font-mono">{mcpHealth.declared_hosts?.join(", ") || "无"}</strong>
+            </span>
+            <span>
+              Loop 工具面: <strong className="font-mono">{mcpHealth.tools?.length ?? 0}</strong> 项
+            </span>
+            <span className="text-neutral-400 font-mono">
+              治理: {mcpHealth.loop_mcp_governance}
+            </span>
+          </div>
+          <span className="text-neutral-400 font-mono">{mcpHealth.live_probe_endpoint}</span>
+        </div>
+      )}
 
       {/* MCP Servers 表格区 (1:1 复刻截图) */}
       <div className="space-y-3">
@@ -449,7 +479,7 @@ export const McpTab: React.FC = () => {
               variant="outline"
               size="sm"
               onClick={loadSettings}
-              disabled={loading}
+              disabled={loadState === "loading"}
               className="h-7 px-2.5 text-xs text-neutral-600 dark:text-neutral-300 border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800"
             >
               刷新状态
@@ -458,6 +488,7 @@ export const McpTab: React.FC = () => {
               variant="outline"
               size="sm"
               onClick={handleOpenAdd}
+              disabled={loadState !== "ready"}
               className="h-7 px-3 text-xs text-neutral-600 dark:text-neutral-300 border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800"
             >
               新增
@@ -512,6 +543,7 @@ export const McpTab: React.FC = () => {
                     />
                     <Switch
                       checked={isEnabled}
+                      disabled={loadState !== "ready"}
                       onCheckedChange={(val) => handleToggle(s.name, val)}
                       className="data-[state=checked]:bg-violet-600 data-[state=unchecked]:bg-neutral-200 dark:data-[state=unchecked]:bg-neutral-700 h-5 w-9"
                     />
@@ -563,6 +595,7 @@ export const McpTab: React.FC = () => {
         <div className="rounded-xl border border-neutral-200/80 dark:border-neutral-800 bg-[#fbfbfd] dark:bg-neutral-900/80 p-4 shadow-2xs">
           <textarea
             value={rawJson}
+            readOnly={loadState !== "ready"}
             onChange={(e) => {
               setRawJson(e.target.value)
               try {
