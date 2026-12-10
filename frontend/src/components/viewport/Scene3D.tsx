@@ -1,8 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from "react"
-import { Canvas, useThree } from "@react-three/fiber"
+import { Canvas, useFrame, useThree } from "@react-three/fiber"
 import { OrbitControls, Grid, Html, Line } from "@react-three/drei"
 import * as THREE from "three"
-import { parseSceneGeometry, pipeLabel, type Point3, type ScenePipe } from "./sceneGeometry"
+import { parseSceneGeometry, pipeLabel, type Point3, type SceneFrame, type ScenePipe } from "./sceneGeometry"
 
 export interface Scene3DProps {
   irData?: any
@@ -20,6 +20,65 @@ export interface Scene3DProps {
   warningIds?: Set<string>
   lockedIds?: Set<string>
   compactLabels?: boolean
+  /** 共享取景：纠偏前后对比时两个 Canvas 必须用同一 origin/radius，否则分割线两侧不是同一相机 */
+  frame?: SceneFrame | null
+  /** 右侧被浮动对话卡遮挡的宽度（px）：把模型中心移到可见区中心 */
+  rightInset?: number
+  /** 相机同步桥：master 发布、follower 跟随（对比模式下上层 Canvas 不接收指针事件，无反馈环） */
+  cameraBridge?: CameraBridge | null
+  cameraRole?: "master" | "follower"
+}
+
+export interface CameraBridge {
+  position: THREE.Vector3
+  target: THREE.Vector3
+  ready: boolean
+}
+
+export function createCameraBridge(): CameraBridge {
+  return { position: new THREE.Vector3(), target: new THREE.Vector3(), ready: false }
+}
+
+function ViewOffset({ inset }: { inset: number }) {
+  const camera = useThree((s) => s.camera)
+  const size = useThree((s) => s.size)
+  useEffect(() => {
+    if (!(camera instanceof THREE.PerspectiveCamera)) return
+    if (inset > 0) camera.setViewOffset(size.width, size.height, inset / 2, 0, size.width, size.height)
+    else camera.clearViewOffset()
+    camera.updateProjectionMatrix()
+  }, [camera, size.width, size.height, inset])
+  return null
+}
+
+function CameraSync({
+  bridge,
+  role,
+  controlsRef,
+}: {
+  bridge: CameraBridge
+  role: "master" | "follower"
+  controlsRef: React.MutableRefObject<any>
+}) {
+  const camera = useThree((s) => s.camera)
+  useFrame(() => {
+    const controls = controlsRef.current
+    if (role === "master") {
+      bridge.position.copy(camera.position)
+      if (controls) bridge.target.copy(controls.target)
+      bridge.ready = true
+      return
+    }
+    if (!bridge.ready) return
+    camera.position.copy(bridge.position)
+    if (controls) {
+      controls.target.copy(bridge.target)
+      controls.update()
+    } else {
+      camera.lookAt(bridge.target)
+    }
+  })
+  return null
 }
 
 /** Three uses Y up; only the display origin changes, never the source elevations. */
@@ -229,6 +288,10 @@ export const Scene3D: React.FC<Scene3DProps> = ({
   warningIds,
   lockedIds,
   compactLabels = true,
+  frame = null,
+  rightInset = 0,
+  cameraBridge = null,
+  cameraRole = "master",
 }) => {
   const scene = useMemo(() => parseSceneGeometry(irData), [irData])
   const previewScene = useMemo(() => (previewIrData ? parseSceneGeometry(previewIrData) : null), [previewIrData])
@@ -241,13 +304,14 @@ export const Scene3D: React.FC<Scene3DProps> = ({
     }
   }, [])
 
-  const origin = scene.bounds.center
   const vscale = verticalExag ? 3 : 1
-  const size = scene.bounds.max.map((v, i) => (v - scene.bounds.min[i]) * (i === 2 ? vscale : 1))
-  const radius = Math.max(0.75, Math.hypot(...size) / 2)
-  const resetKey = `${JSON.stringify(scene.bounds)}:${vscale}:${cameraResetKey}`
-  const gridSize = Math.max(10, scene.bounds.span * 2)
-  const gridElevation = (scene.bounds.min[2] - origin[2]) * vscale
+  const bounds = frame?.bounds ?? scene.bounds
+  const origin = frame?.origin ?? scene.bounds.center
+  const radius = frame ? frame.radius : Math.max(0.75, Math.hypot(...scene.bounds.max.map((v, i) => (v - scene.bounds.min[i]) * (i === 2 ? vscale : 1))) / 2)
+  const resetKey = `${JSON.stringify(bounds)}:${vscale}:${cameraResetKey}`
+  const gridSize = Math.max(10, bounds.span * 2)
+  const gridElevation = (bounds.min[2] - origin[2]) * vscale
+  const gridSpan = bounds.span
 
   return (
     <Canvas
@@ -258,6 +322,8 @@ export const Scene3D: React.FC<Scene3DProps> = ({
       <color attach="background" args={[isDark ? "#0b1220" : "#f8fafc"]} />
       <ambientLight intensity={0.9} />
       <directionalLight position={[radius, radius * 2, radius]} intensity={1.5} />
+      <ViewOffset inset={rightInset} />
+      {cameraBridge && <CameraSync bridge={cameraBridge} role={cameraRole} controlsRef={controlsRef} />}
       <CameraRig
         radius={radius}
         resetKey={resetKey}
@@ -271,8 +337,8 @@ export const Scene3D: React.FC<Scene3DProps> = ({
         <Grid
           position={[0, gridElevation, 0]}
           args={[gridSize, gridSize]}
-          cellSize={Math.max(1, 10 ** Math.floor(Math.log10(scene.bounds.span / 10)))}
-          sectionSize={Math.max(5, 10 ** Math.floor(Math.log10(scene.bounds.span / 2)))}
+          cellSize={Math.max(1, 10 ** Math.floor(Math.log10(gridSpan / 10)))}
+          sectionSize={Math.max(5, 10 ** Math.floor(Math.log10(gridSpan / 2)))}
           cellColor={isDark ? "#1e293b" : "#cbd5e1"}
           sectionColor={isDark ? "#334155" : "#94a3b8"}
           fadeDistance={gridSize * 2}

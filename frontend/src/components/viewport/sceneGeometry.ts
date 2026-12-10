@@ -109,6 +109,42 @@ export function parseSceneGeometry(ir: any): SceneGeometry {
   return { nodes, pipes, obstacles, notices, bounds: { min, max, center, span: Math.max(...max.map((v, i) => v - min[i]), 1) } }
 }
 
+/**
+ * Shared framing so two viewports (纠偏前/纠偏后) project onto the same frame:
+ * both must use the same origin/radius/span, otherwise the split line compares
+ * two different cameras.
+ */
+export interface SceneFrame {
+  origin: Point3
+  radius: number
+  span: number
+  minZ: number
+  maxZ: number
+  bounds: SceneGeometry["bounds"]
+}
+
+export function mergeBounds(
+  a: SceneGeometry["bounds"],
+  b: SceneGeometry["bounds"]
+): SceneGeometry["bounds"] {
+  const min = [0, 1, 2].map((i) => Math.min(a.min[i], b.min[i])) as Point3
+  const max = [0, 1, 2].map((i) => Math.max(a.max[i], b.max[i])) as Point3
+  const center = min.map((v, i) => (v + max[i]) / 2) as Point3
+  return { min, max, center, span: Math.max(...max.map((v, i) => v - min[i]), 1) }
+}
+
+export function frameFromBounds(bounds: SceneGeometry["bounds"], vscale = 1): SceneFrame {
+  const size = bounds.max.map((v, i) => (v - bounds.min[i]) * (i === 2 ? vscale : 1))
+  return {
+    origin: bounds.center,
+    radius: Math.max(0.75, Math.hypot(...size) / 2),
+    span: bounds.span,
+    minZ: bounds.min[2],
+    maxZ: bounds.max[2],
+    bounds,
+  }
+}
+
 export function pipeReferenceLabel(pipe: ScenePipe): string {
   return pipe.axis ? "轴线" : pipe.reference === "invert" ? "内底参考线" : pipe.reference === "legacy_invert" ? "旧版内底参考线" : "参考线（语义未确认）"
 }

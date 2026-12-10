@@ -185,6 +185,21 @@ export function buildPreviewIrFromPatches(
   try {
     const draft = structuredClone(candidate)
     for (const p of patches) setByPointer(draft, p.path, p.value)
+    return buildIrFromCandidate(draft, baseIr, candidate)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 由候选（candidate）推导可绘制的 IR，只使用候选里真实存在的字段：
+ * 内/外径缺失时退化为参考线，绝不把 DN 当外径，也绝不补造高程。
+ * originalCandidate 用于判定哪些管段被补丁改动（预览只画改动段）。
+ */
+export function buildIrFromCandidate(candidate: any, baseIr?: any, originalCandidate?: any): any | null {
+  if (!candidate) return null
+  try {
+    const draft = candidate
     const nodesList: any[] = Array.isArray(draft.nodes) ? draft.nodes : []
     const segsList: any[] = Array.isArray(draft.segments) ? draft.segments : []
 
@@ -230,11 +245,12 @@ export function buildPreviewIrFromPatches(
     }
 
     const origNodeById = new Map<string, any>()
-    for (const on of Array.isArray(candidate.nodes) ? candidate.nodes : []) {
+    const origSource = originalCandidate ?? candidate
+    for (const on of Array.isArray(origSource.nodes) ? origSource.nodes : []) {
       origNodeById.set(String(on.node_id), on)
     }
     const origSegById = new Map<string, any>()
-    for (const os of Array.isArray(candidate.segments) ? candidate.segments : []) {
+    for (const os of Array.isArray(origSource.segments) ? origSource.segments : []) {
       origSegById.set(String(os.segment_id), os)
     }
 
@@ -307,6 +323,76 @@ function isMunicipalCandidateObject(parsed: any): parsed is Record<string, any> 
       parsed.nodes.length > 0 &&
       parsed.segments.length > 0
   )
+}
+
+export interface ProblemHint {
+  title: string
+  action: string
+}
+
+const FIELD_HINT: Record<string, ProblemHint> = {
+  surface_context: {
+    title: "地面附着类型缺失或非法",
+    action: "后端只接受「车行道 driveway」或「人行道 sidewalk」，请在管段就地处置卡的「地表条件」下拉中选择",
+  },
+  burial_method: {
+    title: "敷设方式缺失或非法",
+    action: "可选「直埋 direct_buried」或「穿管/管沟 conduit」，可在问题卡一键补充",
+  },
+  inner_diameter_mm: {
+    title: "缺少真实内径",
+    action: "DN 只是公称值，必须提供真实内径（IR 1.1），不能把 DN 当外径",
+  },
+  outer_diameter_mm: {
+    title: "缺少真实外径",
+    action: "需提供外径，或「内径 + 壁厚」；DN 不能代替外径",
+  },
+  wall_thickness_mm: {
+    title: "缺少壁厚",
+    action: "需提供壁厚，或直接给出内外径",
+  },
+  design_slope: {
+    title: "设计坡度缺失或非法",
+    action: "请在管段就地处置卡填写有限数值（重力管需为正坡）",
+  },
+  ground_elevation_m: {
+    title: "缺少地面标高",
+    action: "请在检查井就地处置卡填写地面标高（m）",
+  },
+  invert_anchor_m: {
+    title: "缺少管底锚点",
+    action: "可填写管底锚点，或留空由设计坡度顺坡推算",
+  },
+}
+
+/**
+ * 后端契约报错（INPUT-CONTRACT / NETWORK-CONTRACT）原文是英文 Pydantic 文案，
+ * 这里给出中文可操作提示；原文仍保留为次要行，不做伪造翻译。
+ */
+export function problemHint(prob: MunicipalProblemItem): ProblemHint | null {
+  const path = prob.parameterPaths[0] || ""
+  const field = path.split("/").filter(Boolean).pop() || ""
+  if (prob.ruleId === "INPUT-CONTRACT" || prob.ruleId === "NETWORK-CONTRACT") {
+    const known = FIELD_HINT[field]
+    if (known) return known
+    if (/field required/i.test(prob.detail)) {
+      return {
+        title: `必填字段缺失：${field || "未知字段"}`,
+        action: `请补齐 ${path || "该字段"} 后重新校核`,
+      }
+    }
+    return {
+      title: `字段取值不合法：${field || "未知字段"}`,
+      action: "请按候选契约修正该字段；后端英文原文见下方次要行",
+    }
+  }
+  if (prob.ruleId === "MU-DRAIN-004") {
+    return {
+      title: "设计坡度不满足规范下限",
+      action: "请调大设计坡度至规范允许的最小值以上",
+    }
+  }
+  return null
 }
 
 /** Detect if an assistant text response contains a raw municipal JSON candidate. */

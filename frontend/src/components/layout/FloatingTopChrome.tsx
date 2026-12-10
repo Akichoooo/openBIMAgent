@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from "react"
 import { api } from "@/services/api"
 import { Sidebar } from "./Sidebar"
+import { emit, on } from "@/lib/events"
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import {
@@ -12,12 +14,6 @@ import {
   Compass,
   Hammer,
   MessageSquare,
-  ShieldCheck,
-  Grid,
-  ArrowUpDown,
-  RotateCw,
-  Target,
-  Tag,
   Download,
   FileText,
   Sun,
@@ -27,33 +23,28 @@ import {
   Layers,
   Boxes,
   Sparkles,
-  Maximize2,
-  Minimize2,
   Loader2,
   AlertTriangle,
+  GitCompareArrows,
 } from "lucide-react"
 import { toast } from "sonner"
 
-export type WorkspaceViewMode = "3d" | "plan" | "prof" | "trace" | "review"
+export type WorkspaceViewMode = "3d" | "plan" | "prof" | "compare" | "trace" | "review"
 
-const DISCIPLINE_MAP: Record<string, { label: string; code: string }> = {
-  municipal_utility: { label: "市政给排水", code: "GB 50289" },
-  residential_building: { label: "住宅洋房", code: "GB 50016" },
-  industrial_steel: { label: "工业钢结构", code: "GB 50017" },
-  district_planning: { label: "园区规划", code: "GB 50180" },
-}
+/** 工具集预设（全局设置，非权限模式）：与后端 /api/v1/toolset 的三个取值一致 */
+const TOOLSET_MODES = [
+  { id: "minimal" as const, label: "极简交付", desc: "只保留浏览与导出所需工具", icon: MessageSquare },
+  { id: "modeling" as const, label: "建模自愈", desc: "几何生成 + 纠偏自愈工具", icon: Compass },
+  { id: "full" as const, label: "全量工具", desc: "含规范检索、审图与全部工具", icon: Hammer },
+]
 
 export interface FloatingTopChromeProps {
   currentSessionId: string | null
   activeSessionTitle: string
-  currentPlaybook?: string | null
-  currentMode?: string | null
   onSelectSession: (sid: string) => void
   onNewChat: (param?: any) => void
   refreshTrigger: number
   runningSessionId?: string | null
-  onDisciplineChange: (playbook: string) => void
-  onModeChange: (mode: string) => void
   viewMode: WorkspaceViewMode
   onViewModeChange: (mode: WorkspaceViewMode) => void
   problemCount: number
@@ -62,42 +53,29 @@ export interface FloatingTopChromeProps {
   onToggleTheme: () => void
   onOpenSettings: (tab?: string) => void
   onOpenAudit: () => void
+  onRequestExport: (host: "vectorworks" | "blender") => void
   showRightChat: boolean
   onToggleRightChat: () => void
   chatFocusMode: boolean
   onToggleChatFocus: () => void
   usedTokens: number
   contextWindow: number
-  // Viewport controls (3D/Plan/Prof)
-  gridEnabled: boolean
-  onToggleGrid: () => void
-  exagEnabled: boolean
-  onToggleExag: () => void
-  spinEnabled: boolean
-  onToggleSpin: () => void
-  onResetCamera: () => void
-  compactLabels: boolean
-  onToggleCompactLabels: () => void
-  isFullscreen?: boolean
-  onToggleFullscreen?: () => void
   onAutoRefine?: () => void
   autoRefining?: boolean
   agentRunning?: boolean
   pendingApprovals?: number
   currentModel?: string
+  /** 可对比的版本快照数量：为 0 时对比页签给出不可对比的如实提示 */
+  snapshotCount?: number
 }
 
 export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
   currentSessionId,
   activeSessionTitle,
-  currentPlaybook,
-  currentMode,
   onSelectSession,
   onNewChat,
   refreshTrigger,
   runningSessionId,
-  onDisciplineChange,
-  onModeChange,
   viewMode,
   onViewModeChange,
   problemCount,
@@ -106,28 +84,19 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
   onToggleTheme,
   onOpenSettings,
   onOpenAudit,
+  onRequestExport,
   showRightChat,
   onToggleRightChat,
   chatFocusMode,
   onToggleChatFocus,
   usedTokens,
   contextWindow,
-  gridEnabled,
-  onToggleGrid,
-  exagEnabled,
-  onToggleExag,
-  spinEnabled,
-  onToggleSpin,
-  onResetCamera,
-  compactLabels,
-  onToggleCompactLabels,
-  isFullscreen = false,
-  onToggleFullscreen,
   onAutoRefine,
   autoRefining = false,
   agentRunning = false,
   pendingApprovals = 0,
   currentModel = "",
+  snapshotCount = 0,
 }) => {
   const [sessionMenuOpen, setSessionMenuOpen] = useState(false)
   const [toolsetPreset, setToolsetPreset] = useState<string>("modeling")
@@ -139,8 +108,7 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
       }).catch(() => {})
     }
     refreshToolset()
-    window.addEventListener("wb-toolset-change", refreshToolset)
-    return () => window.removeEventListener("wb-toolset-change", refreshToolset)
+    return on("wb-toolset-change", refreshToolset)
   }, [])
 
   // Close session popover when selecting a session
@@ -149,10 +117,10 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
     onSelectSession(sid)
   }
 
-  const activeMode = currentMode || toolsetPreset || "full"
-  const currentDiscipline = (currentPlaybook && DISCIPLINE_MAP[currentPlaybook]) || DISCIPLINE_MAP.municipal_utility
+  // 模式只有一个来源：后端全局工具集预设（不再读会话 mode 字段，避免与权限模式混淆）
+  const activeMode = toolsetPreset || "modeling"
+  const activeModeDef = TOOLSET_MODES.find((m) => m.id === activeMode) || TOOLSET_MODES[1]
   const ctxRatio = contextWindow > 0 ? usedTokens / contextWindow : 0
-  const isSpatialView = viewMode === "3d" || viewMode === "plan" || viewMode === "prof"
 
   const handleExportTraining = async (fmt: "sft" | "dpo") => {
     try {
@@ -180,6 +148,7 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
     { id: "3d", label: "3D 视口" },
     { id: "plan", label: "2D 平面" },
     { id: "prof", label: "纵断面" },
+    { id: "compare", label: "纠偏对比" },
     { id: "trace", label: "证据轨迹" },
     { id: "review", label: "复核与导出" },
   ]
@@ -207,52 +176,33 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
 
             <span className="h-3.5 w-px bg-border hidden sm:block" />
 
-            {/* Mode Selector */}
+            {/* 工具集预设（全局） */}
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <button
                   type="button"
                   className="hidden sm:flex items-center gap-1 px-2 py-0.5 rounded-full bg-primary/10 text-primary text-[11px] font-medium hover:bg-primary/15 transition-colors"
-                  title="切换工作交互模式"
+                  title="切换工具集预设（全局生效，非权限模式）"
                 >
-                  {activeMode === "minimal" ? (
-                    <>
-                      <MessageSquare className="h-3 w-3" />
-                      <span>Ask 答疑</span>
-                    </>
-                  ) : activeMode === "modeling" ? (
-                    <>
-                      <Compass className="h-3 w-3" />
-                      <span>Plan 规划</span>
-                    </>
-                  ) : (
-                    <>
-                      <Hammer className="h-3 w-3" />
-                      <span>Build 建模</span>
-                    </>
-                  )}
+                  <activeModeDef.icon className="h-3 w-3" />
+                  <span>{activeModeDef.label}</span>
                 </button>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="start" className="w-52 p-1 text-xs">
-                {[
-                  { id: "minimal", label: "Ask 方案答疑", desc: "只读分析、查规范与审图", icon: MessageSquare },
-                  { id: "modeling", label: "Plan 规划与追问", desc: "方案推演、主动追问缺项", icon: Compass },
-                  { id: "full", label: "Build 直接建模", desc: "放样推演、碰撞自愈与导出", icon: Hammer },
-                ].map((m) => (
+              <DropdownMenuContent align="start" className="w-56 p-1 text-xs">
+                {TOOLSET_MODES.map((m) => (
                   <DropdownMenuItem
                     key={m.id}
                     onClick={() => {
                       const prevPreset = toolsetPreset
                       setToolsetPreset(m.id)
-                      onModeChange(m.id)
-                      api.setToolset(m.id as any)
+                      api.setToolset(m.id)
                         .then(() => {
-                          window.dispatchEvent(new CustomEvent("wb-toolset-change", { detail: { preset: m.id } }))
-                          toast.success(`已切换模式：${m.label}`)
+                          emit("wb-toolset-change", { preset: m.id })
+                          toast.success(`已切换工具集：${m.label}`)
                         })
                         .catch((err: any) => {
                           setToolsetPreset(prevPreset)
-                          toast.error(`切换模式失败: ${err?.message || "未知错误"}`)
+                          toast.error(`切换工具集失败: ${err?.message || "未知错误"}`)
                         })
                     }}
                     className="gap-2 cursor-pointer"
@@ -264,41 +214,9 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
                     </div>
                   </DropdownMenuItem>
                 ))}
-              </DropdownMenuContent>
-            </DropdownMenu>
-
-            {/* Discipline Selector */}
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <button
-                  type="button"
-                  className="hidden md:flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] text-sky-600 dark:text-sky-400 hover:bg-muted transition-colors"
-                  title="切换工程专业与国标规范"
-                >
-                  <ShieldCheck className="h-3 w-3" />
-                  <span>{currentDiscipline.label}</span>
-                </button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="start" className="w-56 p-1 text-xs">
-                {Object.entries(DISCIPLINE_MAP).map(([key, disc]) => {
-                  const isActiveDisc = (currentPlaybook || "municipal_utility") === key
-                  return (
-                    <DropdownMenuItem
-                      key={key}
-                      onClick={() => {
-                        onDisciplineChange(key)
-                        window.dispatchEvent(new CustomEvent("wb-discipline-change", { detail: { playbook: key } }))
-                        toast.success(`已切换专业领域：${disc.label}`)
-                      }}
-                      className="cursor-pointer justify-between"
-                    >
-                      <span className={isActiveDisc ? "font-semibold text-primary" : ""}>{disc.label}</span>
-                      <span className="font-mono text-[10px] text-muted-foreground">
-                        {isActiveDisc ? `${disc.code} · 当前` : disc.code}
-                      </span>
-                    </DropdownMenuItem>
-                  )
-                })}
+                <div className="px-2 py-1 text-[10px] text-muted-foreground border-t border-border/60 mt-1">
+                  工具集为全局设置，对所有会话生效；只读/审批权限由会话的权限模式单独控制。
+                </div>
               </DropdownMenuContent>
             </DropdownMenu>
           </div>
@@ -307,7 +225,7 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
           {sessionMenuOpen && (
             <>
               <div className="pointer-events-auto fixed inset-0 z-20" onClick={() => setSessionMenuOpen(false)} />
-              <div className="pointer-events-auto absolute top-full left-0 mt-2 z-30 h-[min(560px,calc(100vh-80px))] w-[300px] rounded-2xl border border-border/80 bg-background/95 backdrop-blur-md shadow-xl overflow-hidden flex flex-col">
+              <div className="pointer-events-auto absolute top-full left-0 mt-2 z-30 max-h-[min(520px,calc(100vh-260px))] w-[300px] rounded-2xl border border-border/80 bg-background/95 backdrop-blur-md shadow-xl overflow-hidden flex flex-col">
                 <Sidebar
                   currentSessionId={currentSessionId}
                   onSelectSession={handlePickSession}
@@ -315,8 +233,6 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
                   onOpenNewTask={() => { setSessionMenuOpen(false); onNewChat() }}
                   onNewChat={(param) => { setSessionMenuOpen(false); onNewChat(param) }}
                   refreshTrigger={refreshTrigger}
-                  isDark={isDark}
-                  onToggleTheme={onToggleTheme}
                   width={300}
                   runningSessionId={runningSessionId}
                 />
@@ -337,13 +253,24 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
                   if (chatFocusMode) onToggleChatFocus()
                   onViewModeChange(tab.id)
                 }}
+                title={tab.id === "compare" ? (snapshotCount >= 2 ? `对比本会话 ${snapshotCount} 个版本快照` : "本会话暂无可对比的两个版本") : undefined}
                 className={`px-2 xl:px-2.5 py-1 rounded-full font-medium transition-colors flex items-center gap-1 ${
                   active
                     ? "bg-primary text-primary-foreground shadow-sm"
                     : "text-muted-foreground hover:text-foreground hover:bg-muted/60"
                 }`}
               >
+                {tab.id === "compare" && <GitCompareArrows className="h-3 w-3" />}
                 <span>{tab.label}</span>
+                {tab.id === "compare" && snapshotCount > 0 && (
+                  <span
+                    className={`px-1.5 py-0.5 rounded-full text-[10px] leading-none font-mono tabular-nums ${
+                      active ? "bg-white/20 text-white" : "bg-muted text-muted-foreground"
+                    }`}
+                  >
+                    {snapshotCount}
+                  </span>
+                )}
                 {tab.id === "review" && (
                   <span
                     className={`px-1.5 py-0.5 rounded-full text-[10px] leading-none font-mono tabular-nums ${
@@ -364,91 +291,8 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
           })}
         </div>
 
-        {/* TOP-RIGHT FLOATING CAPSULES (Viewport tools + Auto-Refine + Export + Theme + Settings) */}
+        {/* TOP-RIGHT FLOATING CAPSULES (Auto-Refine + 导出与审计 + Theme + 对话卡 + Settings) */}
         <div className="pointer-events-auto flex items-center gap-1.5 text-xs shrink-0 whitespace-nowrap">
-          {isSpatialView && !chatFocusMode && (
-            <div className={`hidden lg:flex items-center px-1.5 py-1 gap-0.5 ${capsuleBase}`}>
-              <button
-                type="button"
-                onClick={onToggleGrid}
-                className={`px-1.5 2xl:px-2 py-0.5 rounded-full transition-colors flex items-center gap-1 ${
-                  gridEnabled ? "bg-primary/10 text-primary" : "text-muted-foreground hover:text-foreground"
-                }`}
-                title="切换参考网格"
-                aria-label="切换参考网格"
-                aria-pressed={gridEnabled}
-              >
-                <Grid className="h-3.5 w-3.5" />
-                <span className="hidden 2xl:inline">网格</span>
-              </button>
-              {viewMode !== "plan" && (
-                <button
-                  type="button"
-                  onClick={onToggleExag}
-                  className={`px-1.5 2xl:px-2 py-0.5 rounded-full transition-colors flex items-center gap-1 tabular-nums ${
-                    exagEnabled ? "bg-primary/10 text-primary" : "text-muted-foreground hover:text-foreground"
-                  }`}
-                  title={`切换垂直比例（当前 ×${exagEnabled ? 3 : 1}）`}
-                  aria-label="切换垂直比例"
-                  aria-pressed={exagEnabled}
-                >
-                  <ArrowUpDown className="h-3.5 w-3.5" />
-                  <span className="hidden 2xl:inline">垂直×{exagEnabled ? 3 : 1}</span>
-                </button>
-              )}
-              {viewMode === "3d" && (
-                <button
-                  type="button"
-                  onClick={onToggleSpin}
-                  className={`px-1.5 py-0.5 rounded-full transition-colors ${
-                    spinEnabled ? "bg-primary/10 text-primary" : "text-muted-foreground hover:text-foreground"
-                  }`}
-                  title="自动环绕旋转"
-                  aria-label="自动环绕旋转"
-                  aria-pressed={spinEnabled}
-                >
-                  <RotateCw className="h-3.5 w-3.5" />
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={onToggleCompactLabels}
-                className={`px-1.5 2xl:px-2 py-0.5 rounded-full transition-colors flex items-center gap-1 ${
-                  !compactLabels ? "bg-primary/10 text-primary" : "text-muted-foreground hover:text-foreground"
-                }`}
-                title={compactLabels ? "当前为紧凑简标，点击展开全标" : "当前为展开全标，点击切换简标"}
-                aria-label="切换简标与全标"
-                aria-pressed={!compactLabels}
-              >
-                <Tag className="h-3.5 w-3.5" />
-                <span className="hidden 2xl:inline">{compactLabels ? "简标" : "全标"}</span>
-              </button>
-              {viewMode === "3d" && (
-                <button
-                  type="button"
-                  onClick={onResetCamera}
-                  className="px-1.5 2xl:px-2 py-0.5 rounded-full text-muted-foreground hover:text-foreground transition-colors flex items-center gap-1"
-                  title="适配全局几何"
-                  aria-label="适配全局几何"
-                >
-                  <Target className="h-3.5 w-3.5" />
-                  <span className="hidden 2xl:inline">适配</span>
-                </button>
-              )}
-              {onToggleFullscreen && (
-                <button
-                  type="button"
-                  onClick={onToggleFullscreen}
-                  className="px-1.5 py-0.5 rounded-full text-muted-foreground hover:text-foreground transition-colors"
-                  title={isFullscreen ? "退出全屏" : "全屏视口"}
-                  aria-label={isFullscreen ? "退出全屏" : "全屏视口"}
-                >
-                  {isFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-                </button>
-              )}
-            </div>
-          )}
-
           {onAutoRefine && currentSessionId && (
             <button
               type="button"
@@ -486,9 +330,9 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
             {contextWindow > 0 && usedTokens > 0 && (
               <button
                 type="button"
-                onClick={() => window.dispatchEvent(new CustomEvent("wb-command", { detail: "/compact" }))}
-                className="hidden 2xl:flex items-center gap-1 px-2 py-0.5 rounded-full hover:bg-muted text-[10px] font-mono text-muted-foreground"
-                title={`上下文占用 ${usedTokens}/${contextWindow}${currentModel ? ` · 模型 ${currentModel}` : ""}`}
+                onClick={() => emit("wb-command", "/compact")}
+                className="hidden xl:flex items-center gap-1 px-2 py-0.5 rounded-full hover:bg-muted text-[10px] font-mono text-muted-foreground"
+                title={`上下文占用 ${usedTokens}/${contextWindow}${currentModel ? ` · 模型 ${currentModel}` : ""}（点击压缩上下文）`}
               >
                 <span>{Math.round(ctxRatio * 100)}%</span>
               </button>
@@ -496,18 +340,24 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
 
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <button type="button" className="p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-muted" title="导出工件与轨迹">
+                <button type="button" className="p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-muted" title="导出工件与审计日志">
                   <Download className="h-3.5 w-3.5" />
                 </button>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-48 text-xs">
-                <DropdownMenuItem onClick={() => onViewModeChange("review")} className="cursor-pointer">
+              <DropdownMenuContent align="end" className="w-56 text-xs">
+                <DropdownMenuItem onClick={() => onRequestExport("vectorworks")} className="cursor-pointer">
                   <Layers className="h-3.5 w-3.5 mr-2 text-sky-500" />
-                  Vectorworks / IFC4X3 交付
+                  <div>
+                    <div>Vectorworks / IFC4X3 交付</div>
+                    <div className="text-[10px] text-muted-foreground">打开复核台并进入 Vectorworks 导出确认</div>
+                  </div>
                 </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => onViewModeChange("review")} className="cursor-pointer">
+                <DropdownMenuItem onClick={() => onRequestExport("blender")} className="cursor-pointer">
                   <Boxes className="h-3.5 w-3.5 mr-2 text-amber-500" />
-                  Blender 真机导出
+                  <div>
+                    <div>Blender 真机导出</div>
+                    <div className="text-[10px] text-muted-foreground">打开复核台并进入 Blender 导出确认</div>
+                  </div>
                 </DropdownMenuItem>
                 <DropdownMenuItem onClick={() => handleExportTraining("sft")} className="cursor-pointer">
                   <FileText className="h-3.5 w-3.5 mr-2 text-emerald-500" />
@@ -517,12 +367,13 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
                   <FileText className="h-3.5 w-3.5 mr-2 text-violet-500" />
                   导出 DPO 偏好对
                 </DropdownMenuItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem onClick={onOpenAudit} className="cursor-pointer">
+                  <FileText className="h-3.5 w-3.5 mr-2 text-muted-foreground" />
+                  审计日志
+                </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
-
-            <button type="button" onClick={onOpenAudit} className="p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-muted" title="审计日志">
-              <FileText className="h-3.5 w-3.5" />
-            </button>
 
             <button type="button" onClick={onToggleTheme} className="p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-muted" title="切换浅色/深色主题">
               {isDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}

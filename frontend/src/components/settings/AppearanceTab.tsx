@@ -1,31 +1,25 @@
 import React, { useState, useEffect } from "react"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Check, Moon, Sun, Laptop } from "lucide-react"
+import { readStored, writeStored } from "@/lib/storage"
+import { readThemePreference, setThemePreference, subscribeThemePreference, type ThemePreference } from "@/lib/theme"
 
 export function AppearanceTab() {
-  const [theme, setTheme] = useState<"dark" | "light" | "system">(() => {
-    return (localStorage.getItem("wb_theme") as any) || "dark"
-  })
+  // 主题与 App 顶栏开关共用 lib/theme 单一来源，写入即同步到 DOM 与另一处开关
+  const [theme, setTheme] = useState<ThemePreference>(() => readThemePreference())
   const [fontSize, setFontSize] = useState(() => {
-    return localStorage.getItem("wb_font_size") || "13px"
+    return readStored("openbim_font_size") || "13px"
   })
 
-  useEffect(() => {
-    localStorage.setItem("wb_theme", theme)
-    const root = document.documentElement
-    if (theme === "dark") {
-      root.classList.add("dark")
-    } else if (theme === "light") {
-      root.classList.remove("dark")
-    } else {
-      const isDark = window.matchMedia("(prefers-color-scheme: dark)").matches
-      if (isDark) root.classList.add("dark")
-      else root.classList.remove("dark")
-    }
-  }, [theme])
+  useEffect(() => subscribeThemePreference(setTheme), [])
+
+  const pickTheme = (next: ThemePreference) => {
+    setTheme(next)
+    setThemePreference(next)
+  }
 
   useEffect(() => {
-    localStorage.setItem("wb_font_size", fontSize)
+    writeStored("openbim_font_size", fontSize)
     document.body.style.fontSize = fontSize
   }, [fontSize])
 
@@ -40,7 +34,7 @@ export function AppearanceTab() {
           <div className="grid grid-cols-3 gap-4">
             {/* Dark Theme */}
             <div
-              onClick={() => setTheme("dark")}
+              onClick={() => pickTheme("dark")}
               className={`group relative cursor-pointer rounded-xl border p-4 transition-all hover:border-primary ${
                 theme === "dark" ? "border-primary ring-2 ring-primary/20 bg-accent/40" : "border-border/60 bg-card"
               }`}
@@ -65,7 +59,7 @@ export function AppearanceTab() {
 
             {/* Light Theme */}
             <div
-              onClick={() => setTheme("light")}
+              onClick={() => pickTheme("light")}
               className={`group relative cursor-pointer rounded-xl border p-4 transition-all hover:border-primary ${
                 theme === "light" ? "border-primary ring-2 ring-primary/20 bg-accent/40" : "border-border/60 bg-card"
               }`}
@@ -90,7 +84,7 @@ export function AppearanceTab() {
 
             {/* System */}
             <div
-              onClick={() => setTheme("system")}
+              onClick={() => pickTheme("system")}
               className={`group relative cursor-pointer rounded-xl border p-4 transition-all hover:border-primary ${
                 theme === "system" ? "border-primary ring-2 ring-primary/20 bg-accent/40" : "border-border/60 bg-card"
               }`}

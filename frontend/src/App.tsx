@@ -2,16 +2,20 @@ import React, { useState, useEffect, useMemo, useRef, useCallback } from "react"
 import { api, SessionItem, MunicipalState, eventSuggestsIrUpdate } from "@/services/api"
 import { getSessionTitle } from "@/components/layout/Sidebar"
 import { FloatingTopChrome, type WorkspaceViewMode } from "@/components/layout/FloatingTopChrome"
+import { ViewportToolsOverlay } from "@/components/layout/ViewportToolsOverlay"
 import { FloatingOutputCard } from "@/components/layout/FloatingOutputCard"
 import { ContextualConflictCard } from "@/components/viewport/ContextualConflictCard"
 import {
   extractMunicipalProblems,
   findFocusPointForIds,
   buildPreviewIrFromPatches,
+  buildIrFromCandidate,
   type MunicipalProblemItem,
 } from "@/components/viewport/municipalHelpers"
 import type { Point3 } from "@/components/viewport/sceneGeometry"
 import { CanvasViewport } from "@/components/viewport/CanvasViewport"
+import { CompareViewport, type CompareDim } from "@/components/viewport/CompareViewport"
+import { VersionTrack, type RevisionSnapshot } from "@/components/viewport/VersionTrack"
 import { TraceTimeline } from "@/components/trace/TraceTimeline"
 import { ChatThread } from "@/components/chat/ChatThread"
 import { SettingsDialog } from "@/components/settings/SettingsDialog"
@@ -22,6 +26,18 @@ import { CommandPalette, type PaletteItem } from "@/components/chat/CommandPalet
 import { ErrorBoundary } from "@/components/chat/ErrorBoundary"
 import { AuditDialog } from "@/components/chat/AuditDialog"
 import { MunicipalWorkbench } from "@/components/viewport/MunicipalWorkbench"
+import { emit, on } from "@/lib/events"
+import { readBool, readNumber, writeStored } from "@/lib/storage"
+import {
+  applyTheme,
+  readThemePreference,
+  resolveIsDark,
+  setThemePreference,
+  subscribeSystemTheme,
+  subscribeThemePreference,
+  type ThemePreference,
+} from "@/lib/theme"
+import { hasStructuredWorkbench } from "@/lib/disciplines"
 
 export default function App() {
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null)
@@ -39,20 +55,15 @@ export default function App() {
   })
 
   // 右侧浮动对话卡片折叠与全宽对话聚焦切换
-  const [showRightChat, setShowRightChat] = useState<boolean>(() => {
-    const saved = localStorage.getItem("wb_panel_right")
-    return saved !== null ? saved === "true" : true
-  })
+  // 默认收起：画布为王（D 方案），对话按需展开；已保存的偏好优先
+  const [showRightChat, setShowRightChat] = useState<boolean>(() => readBool("openbim_panel_right", false))
   // 全宽对话工坊焦点模式 (与 D 画布为王一键互切)
-  const [chatFocusMode, setChatFocusMode] = useState<boolean>(() => {
-    const saved = localStorage.getItem("wb_chat_focus")
-    return saved === "true"
-  })
+  const [chatFocusMode, setChatFocusMode] = useState<boolean>(() => readBool("openbim_chat_focus", false))
 
   const toggleChatFocus = () => {
     setChatFocusMode((prev) => {
       const next = !prev
-      localStorage.setItem("wb_chat_focus", String(next))
+      writeStored("openbim_chat_focus", String(next))
       return next
     })
   }
@@ -61,43 +72,47 @@ export default function App() {
   const toggleRightChat = () => {
     setShowRightChat((prev) => {
       const next = !prev
-      localStorage.setItem("wb_panel_right", String(next))
+      writeStored("openbim_panel_right", String(next))
       return next
     })
   }
 
   // 右侧浮动对话卡片宽度持久化与左侧边缘拖拽调整
-  const [chatWidth, setChatWidth] = useState<number>(() => {
-    const saved = localStorage.getItem("wb_chat_width")
-    return saved ? Math.max(340, Math.min(680, parseInt(saved, 10))) : 388
-  })
+  const [chatWidth, setChatWidth] = useState<number>(() => readNumber("openbim_chat_width", 388, 340, 680))
 
   useEffect(() => {
-    localStorage.setItem("wb_chat_width", String(chatWidth))
+    writeStored("openbim_chat_width", String(chatWidth))
   }, [chatWidth])
 
-  const startDraggingRight = (e: React.MouseEvent) => {
+  const startDraggingRight = (e: React.PointerEvent) => {
     e.preventDefault()
+    const target = e.currentTarget as HTMLElement
     const startX = e.clientX
     const startW = chatWidth
-
-    const onMouseMove = (moveEvent: MouseEvent) => {
-      const delta = startX - moveEvent.clientX
-      const newW = Math.max(340, Math.min(680, startW + delta))
-      setChatWidth(newW)
+    try {
+      target.setPointerCapture(e.pointerId)
+    } catch {
+      // 某些环境不支持指针捕获，退化为 window 监听
     }
 
-    const onMouseUp = () => {
-      window.removeEventListener("mousemove", onMouseMove)
-      window.removeEventListener("mouseup", onMouseUp)
+    const onMove = (moveEvent: PointerEvent) => {
+      const delta = startX - moveEvent.clientX
+      setChatWidth(Math.max(340, Math.min(680, startW + delta)))
+    }
+
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove)
+      window.removeEventListener("pointerup", onUp)
+      window.removeEventListener("pointercancel", onUp)
       document.body.style.removeProperty("cursor")
       document.body.style.removeProperty("user-select")
     }
 
     document.body.style.cursor = "col-resize"
     document.body.style.userSelect = "none"
-    window.addEventListener("mousemove", onMouseMove)
-    window.addEventListener("mouseup", onMouseUp)
+    window.addEventListener("pointermove", onMove)
+    window.addEventListener("pointerup", onUp)
+    window.addEventListener("pointercancel", onUp)
   }
 
   const handleOpenSettings = (tab = "appearance", modelId?: string) => {
@@ -125,6 +140,17 @@ export default function App() {
   const [compactLabels, setCompactLabels] = useState(true)
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [isLgScreen, setIsLgScreen] = useState(() => (typeof window !== "undefined" ? window.innerWidth >= 1024 : true))
+  // 版本快照：只记录本会话真实出现过的 revision，用于纠偏前后对比
+  const [snapshotBook, setSnapshotBook] = useState<{ sessionId: string | null; revisions: Record<number, RevisionSnapshot> }>({
+    sessionId: null,
+    revisions: {},
+  })
+  const [beforeRevision, setBeforeRevision] = useState<number | null>(null)
+  const [afterRevision, setAfterRevision] = useState<number | null>(null)
+  const [compareSplit, setCompareSplit] = useState(50)
+  const [compareDim, setCompareDim] = useState<CompareDim>("3d")
+  // 导出菜单 → 复核台导出面板（区分 Vectorworks / Blender 两种宿主）
+  const [exportRequest, setExportRequest] = useState<{ host: "vectorworks" | "blender"; seq: number } | null>(null)
   const autoImportAttemptedRef = useRef<string | null>(null)
   const viewportContainerRef = useRef<HTMLElement | null>(null)
   const currentSessionIdRef = useRef<string | null>(currentSessionId)
@@ -156,6 +182,9 @@ export default function App() {
       setIsLgScreen(!narrow.matches)
       if (narrow.matches) {
         setShowRightChat(false)
+      } else {
+        // 窄屏收起后回到宽屏时恢复用户上次的选择（不能永久吃掉偏好）
+        setShowRightChat(readBool("openbim_panel_right", false))
       }
     }
     adapt()
@@ -171,6 +200,70 @@ export default function App() {
     return buildPreviewIrFromPatches(municipalState.candidate, previewPatches, displayedIr)
   }, [previewPatches, municipalState, displayedIr])
 
+  // 每次市政状态变化都记一份版本快照（深拷贝），供版本轨道与纠偏前后对比使用。
+  // 只记录真实出现过的 revision；跨会话自动清空，绝不拿当前状态冒充历史版本。
+  useEffect(() => {
+    if (!municipalState?.session_id) return
+    const sid = municipalState.session_id
+    const rev = municipalState.revision
+    setSnapshotBook((prev) => {
+      const base = prev.sessionId === sid ? prev.revisions : {}
+      if (base[rev]) return prev
+      const last = municipalState.history?.[municipalState.history.length - 1]
+      const snapshot: RevisionSnapshot = {
+        revision: rev,
+        candidate: structuredClone(municipalState.candidate ?? null),
+        compiled_ir: structuredClone(municipalState.validation?.compiled_ir ?? null),
+        problems: extractMunicipalProblems(municipalState).items.length,
+        executable: !!municipalState.validation?.executable,
+        at: last?.at || new Date().toISOString(),
+        action: last?.action || "",
+        source: last?.source || "",
+      }
+      return { sessionId: sid, revisions: { ...base, [rev]: snapshot } }
+    })
+  }, [municipalState])
+
+  const snapshots = useMemo(
+    () => Object.values(snapshotBook.revisions).sort((a, b) => a.revision - b.revision),
+    [snapshotBook]
+  )
+
+  const beforeSnap = useMemo(() => snapshots.find((s) => s.revision === beforeRevision) ?? null, [snapshots, beforeRevision])
+  const afterSnap = useMemo(() => snapshots.find((s) => s.revision === afterRevision) ?? null, [snapshots, afterRevision])
+
+  const irOfSnapshot = useCallback(
+    (snap: RevisionSnapshot | null) => {
+      if (!snap) return null
+      if (snap.compiled_ir) {
+        return { ...snap.compiled_ir, preview_collision_context: snap.candidate?.collision_context }
+      }
+      // 校核未通过时没有 compiled_ir：按候选真实字段推导几何（不伪造物理尺寸）
+      return buildIrFromCandidate(snap.candidate, sessionIr)
+    },
+    [sessionIr]
+  )
+
+  const beforeIr = useMemo(() => irOfSnapshot(beforeSnap), [irOfSnapshot, beforeSnap])
+  const afterIr = useMemo(() => irOfSnapshot(afterSnap), [irOfSnapshot, afterSnap])
+
+  // 进入对比视图时默认「前 = 倒数第二版、后 = 最新版」；只在版本仍存在时沿用用户选择
+  useEffect(() => {
+    if (viewMode !== "compare" || snapshots.length < 2) return
+    const last = snapshots[snapshots.length - 1]
+    const prev = snapshots[snapshots.length - 2]
+    setAfterRevision((cur) => (cur !== null && snapshots.some((s) => s.revision === cur) ? cur : last.revision))
+    setBeforeRevision((cur) => (cur !== null && snapshots.some((s) => s.revision === cur) ? cur : prev.revision))
+  }, [viewMode, snapshots])
+
+  useEffect(() => {
+    setBeforeRevision(null)
+    setAfterRevision(null)
+  }, [currentSessionId])
+
+  // 画布右侧被浮动对话卡遮挡的宽度：3D 相机与 2D 画布都按可见区居中，标签不再被盖住
+  const canvasInset = isLgScreen && showRightChat && !chatFocusMode ? chatWidth + 24 : 0
+
   const applyExternalMunicipalState = useCallback((next: MunicipalState, broadcast = false) => {
     setMunicipalState(next)
     setPreviewPatches(null)
@@ -181,21 +274,18 @@ export default function App() {
       })
     }
     if (broadcast) {
-      window.dispatchEvent(new CustomEvent("municipal-external-state", { detail: { sessionId: next.session_id, state: next } }))
+      emit("municipal-external-state", { sessionId: next.session_id, state: next })
     }
   }, [])
 
   useEffect(() => {
-    const onUpdated = (e: Event) => {
-      const detail = (e as CustomEvent)?.detail
+    return on("municipal-updated", (detail) => {
       if (!detail?.state) return
       if (detail.sessionId === currentSessionId) {
         setMunicipalState(detail.state)
         setPreviewPatches(null)
       }
-    }
-    window.addEventListener("municipal-updated", onUpdated)
-    return () => window.removeEventListener("municipal-updated", onUpdated)
+    })
   }, [currentSessionId])
 
   useEffect(() => {
@@ -472,27 +562,27 @@ export default function App() {
   const [ctxUsage, setCtxUsage] = useState({ used: 0, ctx: 0 })
   const [paletteSessions, setPaletteSessions] = useState<SessionItem[]>([])
 
-  // Theme management —— 设计宪法：明亮主题为默认（不再跟随系统偏好）
-  const [isDark, setIsDark] = useState<boolean>(() => {
-    const saved = localStorage.getItem("wb_theme")
-    if (saved) return saved === "dark"
-    return false
-  })
+  // Theme —— 单一来源 lib/theme.ts（App 顶栏开关与「设置 → 外观」共用）
+  const [themePref, setThemePrefState] = useState<ThemePreference>(() => readThemePreference())
+  const [isDark, setIsDark] = useState<boolean>(() => resolveIsDark(readThemePreference()))
 
   useEffect(() => {
-    if (isDark) {
-      document.documentElement.classList.add("dark")
-      document.documentElement.setAttribute("data-theme", "dark")
-      localStorage.setItem("wb_theme", "dark")
-    } else {
-      document.documentElement.classList.remove("dark")
-      document.documentElement.setAttribute("data-theme", "light")
-      localStorage.setItem("wb_theme", "light")
+    setIsDark(applyTheme(themePref))
+    const offPref = subscribeThemePreference((pref) => {
+      setThemePrefState(pref)
+      setIsDark(applyTheme(pref))
+    })
+    const offSystem = subscribeSystemTheme(() => {
+      if (readThemePreference() === "system") setIsDark(applyTheme("system"))
+    })
+    return () => {
+      offPref()
+      offSystem()
     }
-  }, [isDark])
+  }, [themePref])
 
   const toggleTheme = () => {
-    setIsDark((prev) => !prev)
+    setThemePreference(isDark ? "light" : "dark")
   }
 
   // 容错:网络断开/恢复提示(离线时 agent 调用可能失败)
@@ -554,7 +644,7 @@ export default function App() {
 
       if (targetWorkspace && ws.current !== targetWorkspace) {
         await api.setCurrentWorkspace(targetWorkspace).catch(() => {})
-        window.dispatchEvent(new CustomEvent("workspace-changed"))
+        emit("workspace-changed")
       }
 
       const newSess = await api.createSession({
@@ -608,7 +698,7 @@ export default function App() {
         setIrData(null)
       })
     return () => { cancelled = true }
-  }, [currentSessionId, refreshTrigger, sessionEvents.length, agentStatus.running])
+  }, [currentSessionId, refreshTrigger, agentStatus.running])
 
   // 运行中 IR 产物实时投影：事件流出现 compiled_utility_ir 新建/更新信号时合并触发 refreshTrigger，
   // 3D 视口无需手动切换会话即可跟进（窗口内多次命中只刷新一次，间隔 ≥2.5s）
@@ -626,17 +716,13 @@ export default function App() {
     }, 2500)
   }, [sessionEvents])
 
-  const handleNewChatRef = useRef(handleNewChat)
-  useEffect(() => {
-    handleNewChatRef.current = handleNewChat
-  })
 
-  // Global keyboard shortcuts (⌘K for new chat, ⌘, for settings)
+  // Global keyboard shortcuts (⌘K 新建工程任务, ⌘P 命令面板, ⌘, 设置)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault()
-        void handleNewChatRef.current()
+        setNewTaskOpen(true)
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "p") {
         e.preventDefault()
         setPaletteOpen((o) => !o)
@@ -650,13 +736,11 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    const openMunicipal = () => {
+    return on("municipal-open", () => {
       setChatFocusMode(false)
       setViewMode("review")
-      window.setTimeout(() => window.dispatchEvent(new CustomEvent("municipal-expand")), 0)
-    }
-    window.addEventListener("municipal-open", openMunicipal)
-    return () => window.removeEventListener("municipal-open", openMunicipal)
+      window.setTimeout(() => emit("municipal-expand"), 0)
+    })
   }, [])
 
   // 工作区切换：刷新数据；若当前会话不属于新工作区则自动切到可见会话
@@ -674,8 +758,7 @@ export default function App() {
         }
       } catch {}
     }
-    window.addEventListener("workspace-changed", handler)
-    return () => window.removeEventListener("workspace-changed", handler)
+    return on("workspace-changed", handler)
   }, [currentSessionId])
 
   const handleSelectSession = async (sessionId: string) => {
@@ -689,7 +772,7 @@ export default function App() {
           const ws = await api.listWorkspaces().catch(() => ({ current: null, items: [] }))
           if (ws.current !== found.workspace) {
             await api.setCurrentWorkspace(found.workspace).catch(() => {})
-            window.dispatchEvent(new CustomEvent("workspace-changed"))
+            emit("workspace-changed")
           }
         }
       }
@@ -715,12 +798,13 @@ export default function App() {
       group: "命令",
       label: c,
       hint: "斜杠命令",
-      run: () => window.dispatchEvent(new CustomEvent("wb-command", { detail: c })),
+      run: () => emit("wb-command", c),
     })),
     ...([
       { v: "3d" as const, l: "视图:3D 视口" },
       { v: "plan" as const, l: "视图:2D 平面" },
       { v: "prof" as const, l: "视图:纵断面" },
+      { v: "compare" as const, l: "视图:纠偏前后对比" },
       { v: "trace" as const, l: "视图:证据轨迹" },
       { v: "review" as const, l: "视图:复核与导出" },
     ].map((x) => ({ group: "导航", label: x.l, hint: "切换视图", run: () => { setChatFocusMode(false); setViewMode(x.v) } }))),
@@ -736,43 +820,27 @@ export default function App() {
 
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-background text-foreground">
-      {/* 顶部三组浮动胶囊（左上会话/模式/专业 · 中央五段式视图 · 右上视口工具与设置） */}
+      {/* 顶部三组浮动胶囊（左上会话/工具集 · 中央五段式视图 · 右上自愈/导出/主题/设置） */}
       <FloatingTopChrome
         currentSessionId={currentSessionId}
         activeSessionTitle={getSessionTitle(currentSession)}
-        currentPlaybook={currentSession?.playbook}
-        currentMode={currentSession?.mode}
         onSelectSession={handleSelectSession}
         onNewChat={handleNewChat}
         refreshTrigger={refreshTrigger}
         runningSessionId={agentStatus.running ? currentSessionId : null}
-        onDisciplineChange={(newPlaybook) => {
-          if (currentSession) {
-            setCurrentSession({ ...currentSession, playbook: newPlaybook })
-          }
-          if (currentSessionId) {
-            api.updateSession(currentSessionId, { playbook: newPlaybook }).then(() => {
-              setRefreshTrigger((prev) => prev + 1)
-            }).catch(() => {})
-          }
-        }}
-        onModeChange={(newMode) => {
-          if (currentSession) {
-            setCurrentSession({ ...currentSession, mode: newMode })
-          }
-          if (currentSessionId) {
-            api.updateSession(currentSessionId, { mode: newMode }).then(() => {
-              setRefreshTrigger((prev) => prev + 1)
-            }).catch(() => {})
-          }
-        }}
         viewMode={viewMode}
         onViewModeChange={(m) => {
           setChatFocusMode(false)
           setViewMode(m)
         }}
         problemCount={problemSummary.items.length}
+        snapshotCount={snapshots.length}
         isExecutable={!!municipalState?.validation?.executable}
+        onRequestExport={(host) => {
+          // 顶栏导出 → 切到复核台并打开对应宿主的导出确认面板（Vectorworks / Blender 行为区分）
+          setViewMode("review")
+          setExportRequest((prev) => ({ host, seq: (prev?.seq ?? 0) + 1 }))
+        }}
         isDark={isDark}
         onToggleTheme={toggleTheme}
         onOpenSettings={(tab) => handleOpenSettings(tab || "appearance")}
@@ -783,29 +851,37 @@ export default function App() {
         onToggleChatFocus={toggleChatFocus}
         usedTokens={ctxUsage.used}
         contextWindow={ctxUsage.ctx}
-        gridEnabled={gridEnabled}
-        onToggleGrid={() => setGridEnabled((v) => !v)}
-        exagEnabled={exagEnabled}
-        onToggleExag={() => {
-          setFocusTarget(null)
-          setExagEnabled((v) => !v)
-        }}
-        spinEnabled={spinEnabled}
-        onToggleSpin={() => setSpinEnabled((v) => !v)}
-        onResetCamera={() => {
-          setFocusTarget(null)
-          setCameraResetKey((k) => k + 1)
-        }}
-        compactLabels={compactLabels}
-        onToggleCompactLabels={() => setCompactLabels((v) => !v)}
-        isFullscreen={isFullscreen}
-        onToggleFullscreen={toggleViewportFullscreen}
         onAutoRefine={municipalState ? handleAutoRefine : undefined}
         autoRefining={autoRefining}
         agentRunning={agentStatus.running}
         pendingApprovals={agentStatus.pendingApprovals}
         currentModel={agentStatus.currentModel}
       />
+
+      {/* 视口工具浮层：只对空间视图有意义，贴在画布右下角并避让右侧对话卡 */}
+      {!chatFocusMode && (viewMode === "3d" || viewMode === "plan" || viewMode === "prof") && (
+        <ViewportToolsOverlay
+          viewMode={viewMode}
+          rightInset={canvasInset}
+          gridEnabled={gridEnabled}
+          onToggleGrid={() => setGridEnabled((v) => !v)}
+          exagEnabled={exagEnabled}
+          onToggleExag={() => {
+            setFocusTarget(null)
+            setExagEnabled((v) => !v)
+          }}
+          spinEnabled={spinEnabled}
+          onToggleSpin={() => setSpinEnabled((v) => !v)}
+          compactLabels={compactLabels}
+          onToggleCompactLabels={() => setCompactLabels((v) => !v)}
+          onResetCamera={() => {
+            setFocusTarget(null)
+            setCameraResetKey((k) => k + 1)
+          }}
+          isFullscreen={isFullscreen}
+          onToggleFullscreen={toggleViewportFullscreen}
+        />
+      )}
 
       {/* 主画布铺满视口 (ErrorBoundary 容错隔离) */}
       <ErrorBoundary>
@@ -819,6 +895,75 @@ export default function App() {
                 >
                   <TraceTimeline sessionId={currentSessionId} eventsVersion={sessionEvents.length} />
                 </div>
+              ) : viewMode === "compare" ? (
+                <div className="h-full w-full relative">
+                  {snapshots.length >= 2 && beforeSnap && afterSnap ? (
+                    <>
+                      <CompareViewport
+                        beforeIr={beforeIr}
+                        afterIr={afterIr}
+                        beforeLabel={`r${beforeSnap.revision}`}
+                        afterLabel={`r${afterSnap.revision}`}
+                        beforeProblems={beforeSnap.problems}
+                        afterProblems={afterSnap.problems}
+                        isDark={isDark}
+                        rightInset={canvasInset}
+                        gridEnabled={gridEnabled}
+                        exagEnabled={exagEnabled}
+                        spinEnabled={spinEnabled}
+                        compactLabels={compactLabels}
+                        cameraResetKey={cameraResetKey}
+                        onResetCamera={() => {
+                          setFocusTarget(null)
+                          setCameraResetKey((k) => k + 1)
+                        }}
+                        selectedId={selectedObjectId}
+                        onSelectObject={setSelectedObjectId}
+                        focusTarget={focusTarget}
+                        focusSeq={focusSeq}
+                        split={compareSplit}
+                        onSplitChange={setCompareSplit}
+                        dim={compareDim}
+                        onDimChange={setCompareDim}
+                      />
+                      <VersionTrack
+                        snapshots={snapshots}
+                        beforeRevision={beforeRevision}
+                        afterRevision={afterRevision}
+                        onPick={(slot, rev) => {
+                          if (slot === "before") setBeforeRevision(rev)
+                          else setAfterRevision(rev)
+                        }}
+                        onClose={() => setViewMode("3d")}
+                      />
+                    </>
+                  ) : (
+                    <div className="h-full w-full flex items-center justify-center p-6">
+                      <div className="max-w-md rounded-2xl border border-border bg-card/80 p-6 text-center space-y-3 shadow-sm">
+                        <h2 className="text-sm font-semibold text-foreground">本会话暂无可对比的两个版本</h2>
+                        <p className="text-xs text-muted-foreground leading-relaxed">
+                          版本轨道只记录本会话内真实出现过的版本快照（当前 {snapshots.length} 个）。先完成一次纠偏、锁参数、应用修复或 CEGIS 自愈，产生新版本后即可对比纠偏前后。
+                        </p>
+                        <div className="flex items-center justify-center gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => setViewMode("3d")}
+                            className="px-3 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-medium hover:opacity-90"
+                          >
+                            返回 3D 视口
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setViewMode("review")}
+                            className="px-3 py-1.5 rounded-lg border border-border text-xs hover:bg-muted"
+                          >
+                            去复核台产生新版本
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
               ) : (
                 <div className={viewMode === "review" ? "hidden" : "h-full w-full"}>
                   <CanvasViewport
@@ -829,6 +974,7 @@ export default function App() {
                     irData={displayedIr}
                     previewIrData={previewIrData}
                     isDark={isDark}
+                    rightInset={canvasInset}
                     selectedId={selectedObjectId}
                     onSelectObject={setSelectedObjectId}
                     focusTarget={focusTarget}
@@ -856,7 +1002,7 @@ export default function App() {
               )}
 
               {/* 第五 Tab：Master-Detail 复核与导出控制台 */}
-              {(!currentSession?.playbook || currentSession.playbook === "municipal_utility") ? (
+              {(!currentSession?.playbook || hasStructuredWorkbench(currentSession.playbook)) ? (
                 <div
                   style={viewMode === "review" && isLgScreen && showRightChat ? { paddingRight: chatWidth + 20 } : undefined}
                   className={viewMode === "review" ? "absolute inset-0 z-10 bg-background flex flex-col min-h-0 transition-[padding] duration-150" : "hidden"}
@@ -868,6 +1014,7 @@ export default function App() {
                     sourceIr={sessionIr}
                     externalState={municipalState}
                     externalLoaded={municipalCheckedSession === currentSessionId}
+                    exportHostRequest={exportRequest}
                     onStateChange={(next) => applyExternalMunicipalState(next, false)}
                     onLocateObject={(objId) => focusObjectOnCanvas([objId])}
                     onModelChange={(ir) => {
@@ -966,9 +1113,9 @@ export default function App() {
         >
           {!chatFocusMode && showRightChat && (
             <div
-              onMouseDown={startDraggingRight}
+              onPointerDown={startDraggingRight}
               onDoubleClick={() => setChatWidth(388)}
-              className="hidden lg:block w-1.5 -ml-1.5 cursor-col-resize hover:bg-primary/40 rounded-l-full transition-colors shrink-0"
+              className="hidden lg:block w-1.5 -ml-1.5 cursor-col-resize hover:bg-primary/40 rounded-l-full transition-colors shrink-0 touch-none"
               title="拖拽调整对话卡片宽度，双击复位"
             />
           )}

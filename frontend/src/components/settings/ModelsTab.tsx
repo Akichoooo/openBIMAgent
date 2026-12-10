@@ -5,6 +5,7 @@ import { Badge } from "@/components/ui/badge"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription } from "@/components/ui/dialog"
 import { api, ProviderItem, ProviderModel, ModelsSettingsData } from "@/services/api"
+import { emit } from "@/lib/events"
 import {
   Eye,
   EyeOff,
@@ -126,7 +127,7 @@ export function ModelsTab({ initialEditModel, onClearInitialEditModel }: ModelsT
     try {
       await api.saveModelsSettings(newData)
       // 广播给 ChatThread/Header 重拉,避免其持有的 modelsData 快照陈旧
-      window.dispatchEvent(new CustomEvent("wb-models-change"))
+      emit("wb-models-change")
       if (showToast) {
         toast.success("配置已保存")
       }
@@ -141,7 +142,7 @@ export function ModelsTab({ initialEditModel, onClearInitialEditModel }: ModelsT
     setData(newData)
     try {
       await api.saveModelsSettings(newData)
-      window.dispatchEvent(new CustomEvent("wb-models-change"))
+      emit("wb-models-change")
       toast.success(`已将 ${modelId} 设为全局默认模型`)
     } catch (e: any) {
       toast.error("设置默认模型失败: " + e.message)
@@ -181,7 +182,7 @@ export function ModelsTab({ initialEditModel, onClearInitialEditModel }: ModelsT
       await api.deleteProvider(providerId)
       toast.success("供应商已删除")
       await loadModels()
-      window.dispatchEvent(new CustomEvent("wb-models-change"))
+      emit("wb-models-change")
       if (selectedProvId === providerId) {
         setSelectedProvId(data?.providers.find((p) => p.id !== providerId)?.id || "")
       }
@@ -263,7 +264,7 @@ export function ModelsTab({ initialEditModel, onClearInitialEditModel }: ModelsT
 
     try {
       await api.saveModelsSettings(newData)
-      window.dispatchEvent(new CustomEvent("wb-models-change"))
+      emit("wb-models-change")
       toast.success(`成功添加供应商: ${newProv.name}`)
     } catch (e: any) {
       toast.error("创建失败: " + e.message)

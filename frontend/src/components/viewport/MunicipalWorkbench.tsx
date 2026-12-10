@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react"
 import { api, type MunicipalState, type MunicipalVisionConfig, type MunicipalVisualIssue, type MunicipalVisualReport } from "@/services/api"
+import { emit as emitEvent, on } from "@/lib/events"
 import { Button } from "@/components/ui/button"
 import { LockKeyhole, UnlockKeyhole, Plus, Trash2, ChevronDown, ChevronUp } from "lucide-react"
 
@@ -196,6 +197,7 @@ export function MunicipalWorkbench({
   externalState,
   externalLoaded,
   onStateChange,
+  exportHostRequest,
 }: {
   sessionId: string | null
   sourceIr?: any
@@ -205,6 +207,8 @@ export function MunicipalWorkbench({
   externalState?: MunicipalState | null
   externalLoaded?: boolean
   onStateChange?: (state: MunicipalState) => void
+  /** 顶栏导出菜单请求：直接打开对应宿主的导出确认面板（区分 Vectorworks / Blender） */
+  exportHostRequest?: { host: "vectorworks" | "blender"; seq: number } | null
 }) {
   const controlled = externalState !== undefined
   const [state, setState] = useState<MunicipalState | null>(() => (controlled ? externalState : null))
@@ -235,7 +239,7 @@ export function MunicipalWorkbench({
     dirtyRef.current = dirty
   })
 
-  const accept = useCallback((next: MunicipalState, emit = true) => {
+  const accept = useCallback((next: MunicipalState, emitChange = true) => {
     setState(next)
     setDraft(structuredClone(next.candidate))
     setPendingExternalState(null)
@@ -248,11 +252,11 @@ export function MunicipalWorkbench({
         ? { ...next.validation.compiled_ir, preview_collision_context: next.candidate.collision_context }
         : null
     )
-    if (emit) {
+    if (emitChange) {
       if (stateChangeCallback.current) {
         stateChangeCallback.current(next)
       } else {
-        window.dispatchEvent(new CustomEvent("municipal-updated", { detail: { sessionId: next.session_id, state: next } }))
+        emitEvent("municipal-updated", { sessionId: next.session_id, state: next })
       }
     }
   }, [])
@@ -335,11 +339,25 @@ export function MunicipalWorkbench({
     return () => { active = false }
   }, [])
 
+  // 顶栏导出菜单 → 打开对应宿主的导出确认面板（seq 变化即视为一次新请求）
+  const exportPanelRef = useRef<HTMLDivElement | null>(null)
+  const pendingExportScroll = useRef(false)
   useEffect(() => {
-    const expand = () => setOpen(true)
-    const onExternalState = (e: Event) => {
+    if (!exportHostRequest) return
+    pendingExportScroll.current = true
+    setExportHost(exportHostRequest.host)
+  }, [exportHostRequest])
+  // 面板位于长表单底部：打开后滚到可见位置，避免「点了菜单没反应」
+  useEffect(() => {
+    if (!exportHost || !pendingExportScroll.current) return
+    pendingExportScroll.current = false
+    exportPanelRef.current?.scrollIntoView({ behavior: "smooth", block: "center" })
+  }, [exportHost])
+
+  useEffect(() => {
+    const offExpand = on("municipal-expand", () => setOpen(true))
+    const offExternal = on("municipal-external-state", (detail) => {
       if (controlled) return
-      const detail = (e as CustomEvent)?.detail
       if (!detail?.state) return
       if (!detail.sessionId || detail.sessionId === currentSession.current) {
         if (dirtyRef.current) {
@@ -348,12 +366,10 @@ export function MunicipalWorkbench({
           accept(detail.state, false)
         }
       }
-    }
-    window.addEventListener("municipal-expand", expand)
-    window.addEventListener("municipal-external-state", onExternalState)
+    })
     return () => {
-      window.removeEventListener("municipal-expand", expand)
-      window.removeEventListener("municipal-external-state", onExternalState)
+      offExpand()
+      offExternal()
     }
   }, [controlled, accept])
 
@@ -457,6 +473,9 @@ export function MunicipalWorkbench({
       <div role="status" className="rounded-md border border-amber-500/60 bg-amber-500/10 p-3 space-y-2 text-xs">
         <p className="font-medium text-amber-800 dark:text-amber-200">
           外部视图已将管网更新至版本 {pendingExternalState.revision}，你在表单中仍有未保存的草稿。
+        </p>
+        <p className="text-muted-foreground">
+          此时画布与版本轨道显示的已是版本 {pendingExternalState.revision}，本页表单仍停留在你未保存的草稿；两者不一致时以「同步最新版」为准。
         </p>
         <div className="flex flex-wrap gap-2">
           <Button size="sm" variant="outline" onClick={() => accept(pendingExternalState, false)}>
@@ -583,7 +602,7 @@ export function MunicipalWorkbench({
               <Button variant="outline" disabled={dirty || !state.confirmation || !!busy} onClick={() => setExportHost("vectorworks")}>导出至 Vectorworks</Button>
               <Button variant="ghost" disabled={dirty || !state.confirmation || !!busy} onClick={() => setExportHost("blender")}>导出至 Blender</Button></div>
             {!ready && <p className="text-xs text-muted-foreground">先保存修改并解决硬约束问题，才能确认和导出。</p>}
-            {exportHost && <div className="rounded-md border border-border p-3 space-y-2">
+            {exportHost && <div ref={exportPanelRef} className="rounded-md border border-border p-3 space-y-2">
               <p>将当前确认的版本 {state.revision} 交给 {exportHost === "vectorworks" ? "Vectorworks" : "Blender"}。已完成的同版本宿主请求会返回原回执；新执行使用独立文件名。</p>
               <p className="text-xs text-muted-foreground">{exportHost === "vectorworks"
                 ? "本轮 Vectorworks 仅支持直管内外表面网格实体（外壁、内壁、两端环面）；节点/检查井仍是示意对象，不支持弯头或三通实体。几何读回按实测网格顶点核对尺寸；闭合性（面数/重复面/朝向/流形边）无法在 Vectorworks 上读回验证。执行前需：Vectorworks 已运行并加载 runner、当前为未命名空白文档、文档单位为米、输出在授权根内。"

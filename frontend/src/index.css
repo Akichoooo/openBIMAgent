@@ -126,66 +126,109 @@
   background: rgba(140, 140, 140, 0.45);
 }
 
-/* ============ Onyx 明亮材质层（设计宪法，仅明亮主题） ============ */
+/* ============ Onyx 材质层（token 三层：primitive → semantic → component） ============
+   明亮/暗色共用同一套组件类，差异只落在语义 token 上；
+   修掉「onyx-* 全部锁在 :root:not(.dark) 下、暗色完全不生效」的问题。 */
+
+:root {
+  --onyx-frame-bg: rgba(250, 250, 250, 0.9);
+  --onyx-nav-bg: #fafafa;
+  --onyx-composer-bg: #f9f9f9;
+  --onyx-composer-ring: rgba(250, 250, 250, 0.9);
+  --onyx-composer-edge: rgba(10, 10, 12, 0.06);
+  --onyx-composer-edge-focus: rgba(10, 10, 12, 0.1);
+  --onyx-composer-shadow: 0 18px 40px -12px rgba(20, 20, 35, 0.14), 0 3px 8px -2px rgba(20, 20, 35, 0.06);
+  --onyx-composer-shadow-focus: 0 22px 48px -12px rgba(20, 20, 35, 0.22), 0 4px 10px -2px rgba(20, 20, 35, 0.08);
+  --onyx-card-bg: #ffffff;
+  --onyx-card-inset: inset 0 1px 0 rgba(255, 255, 255, 0.9), inset 0 0 0 0.5px rgba(10, 10, 12, 0.05);
+  --onyx-session-active-bg: #ffffff;
+  --onyx-session-active-fg: #171717;
+  --onyx-session-active-border: rgba(10, 10, 12, 0.06);
+  --onyx-session-active-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+  --onyx-send-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), inset 0 -1px 0 rgba(0, 0, 0, 0.12),
+    0 2px 6px rgba(124, 58, 237, 0.4);
+  --onyx-viewport-bg: radial-gradient(600px 300px at 50% -80px, rgba(124, 58, 237, 0.05), transparent 70%), #fdfdfd;
+}
+
+.dark {
+  --onyx-frame-bg: rgba(13, 18, 32, 0.82);
+  --onyx-nav-bg: #0d1220;
+  --onyx-composer-bg: #111827;
+  --onyx-composer-ring: rgba(13, 18, 32, 0.9);
+  --onyx-composer-edge: rgba(255, 255, 255, 0.08);
+  --onyx-composer-edge-focus: rgba(255, 255, 255, 0.16);
+  --onyx-composer-shadow: 0 18px 40px -12px rgba(0, 0, 0, 0.55), 0 3px 8px -2px rgba(0, 0, 0, 0.4);
+  --onyx-composer-shadow-focus: 0 22px 48px -12px rgba(0, 0, 0, 0.7), 0 4px 10px -2px rgba(0, 0, 0, 0.5);
+  --onyx-card-bg: #0f172a;
+  --onyx-card-inset: inset 0 1px 0 rgba(255, 255, 255, 0.06), inset 0 0 0 0.5px rgba(255, 255, 255, 0.06);
+  --onyx-session-active-bg: #1e293b;
+  --onyx-session-active-fg: #f1f5f9;
+  --onyx-session-active-border: rgba(255, 255, 255, 0.1);
+  --onyx-session-active-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --onyx-send-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), inset 0 -1px 0 rgba(0, 0, 0, 0.3),
+    0 2px 6px rgba(37, 99, 235, 0.45);
+  --onyx-viewport-bg: radial-gradient(600px 300px at 50% -80px, rgba(59, 130, 246, 0.08), transparent 70%), #0b1220;
+}
 
 /* 框架层：顶栏 / 状态栏 —— 毛玻璃 */
-:root:not(.dark) .onyx-frame {
-  background: rgba(250, 250, 250, 0.9);
+.onyx-frame {
+  background: var(--onyx-frame-bg);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
 }
 
 /* 导航层：左 / 右栏 —— 实色，同层同色 */
-:root:not(.dark) .onyx-nav {
-  background: #FAFAFA;
+.onyx-nav {
+  background: var(--onyx-nav-bg);
 }
 
 /* 视觉主角：双层输入框（外框 21px + 内容卡 20px，1px 层次间隔） */
-:root:not(.dark) .onyx-composer {
+.onyx-composer {
   border-radius: 21px;
-  background: #F9F9F9;
+  background: var(--onyx-composer-bg);
   padding: 1px;
-  box-shadow:
-    0 0 0 4px rgba(250, 250, 250, 0.9),
-    0 0 0 5px rgba(10, 10, 12, 0.06),
-    0 18px 40px -12px rgba(20, 20, 35, 0.14),
-    0 3px 8px -2px rgba(20, 20, 35, 0.06);
+  box-shadow: 0 0 0 4px var(--onyx-composer-ring), 0 0 0 5px var(--onyx-composer-edge),
+    var(--onyx-composer-shadow);
   transition: box-shadow 0.2s ease;
 }
-:root:not(.dark) .onyx-composer:focus-within {
+.onyx-composer:focus-within {
   /* 聚焦：阴影加深，不变蓝框 */
-  box-shadow:
-    0 0 0 4px rgba(250, 250, 250, 0.9),
-    0 0 0 5px rgba(10, 10, 12, 0.1),
-    0 22px 48px -12px rgba(20, 20, 35, 0.22),
-    0 4px 10px -2px rgba(20, 20, 35, 0.08);
+  box-shadow: 0 0 0 4px var(--onyx-composer-ring), 0 0 0 5px var(--onyx-composer-edge-focus),
+    var(--onyx-composer-shadow-focus);
 }
-:root:not(.dark) .onyx-composer-card {
+.onyx-composer-card {
   border-radius: 20px;
-  background: #fff;
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.9),
-    inset 0 0 0 0.5px rgba(10, 10, 12, 0.05);
+  background: var(--onyx-card-bg);
+  box-shadow: var(--onyx-card-inset);
 }
 
 /* 会话选中：白卡浮起（非灰填充） */
-:root:not(.dark) .onyx-session-active {
-  background: #fff;
-  color: #171717;
+.onyx-session-active {
+  background: var(--onyx-session-active-bg);
+  color: var(--onyx-session-active-fg);
   font-weight: 500;
-  border: 1px solid rgba(10, 10, 12, 0.06);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+  border: 1px solid var(--onyx-session-active-border);
+  box-shadow: var(--onyx-session-active-shadow);
 }
 
-/* 发送按钮：violet 立体（顶部高光 + 底部暗边 + 外投影） */
-:root:not(.dark) .onyx-send-active {
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.28),
-    inset 0 -1px 0 rgba(0, 0, 0, 0.12),
-    0 2px 6px rgba(124, 58, 237, 0.4);
+/* 发送按钮：立体（顶部高光 + 底部暗边 + 外投影） */
+.onyx-send-active {
+  box-shadow: var(--onyx-send-shadow);
 }
 
-/* 中央视口：内容层最亮 + 顶部光晕 + 32px 网格 */
-:root:not(.dark) .onyx-viewport {
-  background: radial-gradient(600px 300px at 50% -80px, rgba(124, 58, 237, 0.05), transparent 70%), #FDFDFD;
+/* 中央视口：内容层最亮 + 顶部光晕 */
+.onyx-viewport {
+  background: var(--onyx-viewport-bg);
+}
+
+/* 动效可访问性：尊重系统的「减少动态效果」设置 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

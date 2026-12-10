@@ -1,6 +1,8 @@
-import React, { useMemo, useState } from "react"
+import React, { useEffect, useMemo, useRef, useState } from "react"
 import type { MunicipalProblemItem } from "@/components/viewport/municipalHelpers"
+import { ProblemDetail } from "@/components/viewport/ProblemDetail"
 import { BottomTerminalPanel } from "./BottomTerminalPanel"
+import { readBool, writeStored } from "@/lib/storage"
 import { AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, Crosshair, Maximize2, Minimize2, Wrench } from "lucide-react"
 
 export interface FloatingOutputCardProps {
@@ -28,10 +30,21 @@ export const FloatingOutputCard: React.FC<FloatingOutputCardProps> = ({
   onOpenReviewTab,
   busyFix = false,
 }) => {
-  const [collapsed, setCollapsed] = useState(false)
+  // 默认收起成胶囊：问题列表与「复核与导出」页签同源，日常不必常驻占位；展开状态按用户选择记忆
+  const [collapsed, setCollapsed] = useState(() => readBool("openbim_output_collapsed", true))
   const [expanded, setExpanded] = useState(false)
+  useEffect(() => {
+    writeStored("openbim_output_collapsed", String(collapsed))
+  }, [collapsed])
   const [selectedTab, setSelectedTab] = useState<"problems" | "terminal" | null>(null)
   const activeTab: "problems" | "terminal" = selectedTab ?? (problems.length > 0 ? "problems" : "terminal")
+  // 手动选中页签后不再自动切换是已知痛点：只在「问题数增加」时回到自动页签，
+  // 保证新出现的冲突不会被终端页签挡住。
+  const prevProblemCount = useRef(problems.length)
+  useEffect(() => {
+    if (problems.length > prevProblemCount.current) setSelectedTab(null)
+    prevProblemCount.current = problems.length
+  }, [problems.length])
 
   const recentOutputs = useMemo(() => {
     const out: { ts: string; tag: string; text: string; tone: "ok" | "warn" | "err" | "muted" }[] = []
@@ -189,9 +202,9 @@ export const FloatingOutputCard: React.FC<FloatingOutputCardProps> = ({
                       />
                       <span className="truncate group-hover:text-primary">{prob.title}</span>
                     </div>
-                    <p className="text-[11px] text-muted-foreground line-clamp-2 mt-0.5 leading-snug">
-                      {prob.detail}
-                    </p>
+                    <div className="mt-0.5">
+                      <ProblemDetail prob={prob} clamp />
+                    </div>
                   </button>
                   <button
                     type="button"

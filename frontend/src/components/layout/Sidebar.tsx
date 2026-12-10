@@ -37,6 +37,14 @@ import {
   Moon,
 } from "lucide-react"
 import { toast } from "sonner"
+import { on } from "@/lib/events"
+import {
+  readThemePreference,
+  resolveIsDark,
+  setThemePreference,
+  subscribeSystemTheme,
+  subscribeThemePreference,
+} from "@/lib/theme"
 
 interface SidebarProps {
   currentSessionId: string | null
@@ -45,8 +53,6 @@ interface SidebarProps {
   onOpenNewTask: () => void
   onNewChat?: (workspaceOrPlaybook?: string) => void
   refreshTrigger?: number
-  isDark?: boolean
-  onToggleTheme?: () => void
   width?: number
   style?: React.CSSProperties
   runningSessionId?: string | null
@@ -91,8 +97,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenNewTask,
   onNewChat,
   refreshTrigger,
-  isDark,
-  onToggleTheme,
   width,
   style,
   runningSessionId,
@@ -102,6 +106,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [pinnedIds, setPinnedIds] = useState<string[]>([])
   const [currentWorkspaceId, setCurrentWorkspaceId] = useState<string | null>(null)
   const [workspaces, setWorkspaces] = useState<WorkspaceItem[]>([])
+
+  // 底部主题开关与顶栏、外观页共用 lib/theme 单一来源：三处永远同步，不会互相覆盖
+  const [isDark, setIsDark] = useState(() => resolveIsDark(readThemePreference()))
+  useEffect(() => {
+    const sync = () => setIsDark(resolveIsDark(readThemePreference()))
+    const offPref = subscribeThemePreference(sync)
+    const offSystem = subscribeSystemTheme(sync)
+    return () => {
+      offPref()
+      offSystem()
+    }
+  }, [])
+  const toggleTheme = () => setThemePreference(isDark ? "light" : "dark")
 
   // 折叠目录状态 (对齐图二: 点击目录折叠/展开)
   const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>(() => {
@@ -194,12 +211,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
   // 工作区切换：重取当前工作区并刷新会话
   useEffect(() => {
     loadWorkspace()
-    const handler = () => {
+    return on("workspace-changed", () => {
       loadWorkspace()
       loadSessions()
-    }
-    window.addEventListener("workspace-changed", handler)
-    return () => window.removeEventListener("workspace-changed", handler)
+    })
   }, [])
 
   const togglePin = (sessionId: string, e?: React.MouseEvent) => {
@@ -613,7 +628,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         )}
       </div>
 
-      {/* 底部：设置入口与暗黑/明亮主题切换 */}
+      {/* 底部：设置入口与暗黑/明亮主题切换（与顶栏、外观页共用同一主题来源） */}
       <div className="border-t border-neutral-200/80 dark:border-neutral-800 shrink-0 p-2 bg-neutral-50/50 dark:bg-neutral-950/50 flex items-center gap-1">
         <button
           onClick={() => onOpenSettings("appearance")}
@@ -630,15 +645,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         </button>
 
-        {onToggleTheme && (
-          <button
-            onClick={onToggleTheme}
-            className="h-8 w-8 rounded-lg flex items-center justify-center text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100 hover:bg-neutral-200/60 dark:hover:bg-neutral-800/60 transition-colors cursor-pointer shrink-0"
-            title={isDark ? "切换为明亮浅色主题" : "切换为暗黑主题"}
-          >
-            {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-          </button>
-        )}
+        <button
+          onClick={toggleTheme}
+          className="h-8 w-8 rounded-lg flex items-center justify-center text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100 hover:bg-neutral-200/60 dark:hover:bg-neutral-800/60 transition-colors cursor-pointer shrink-0"
+          title={isDark ? "切换为明亮浅色主题" : "切换为暗黑主题"}
+        >
+          {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+        </button>
       </div>
 
       {/* 重命名会话弹窗 */}

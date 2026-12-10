@@ -1,6 +1,7 @@
 import React, { useState } from "react"
 import type { MunicipalState } from "@/services/api"
 import type { MunicipalProblemItem } from "./municipalHelpers"
+import { ProblemDetail } from "./ProblemDetail"
 import { AlertTriangle, Eye, LockKeyhole, Sparkles, UnlockKeyhole, X } from "lucide-react"
 
 export interface ContextualConflictCardProps {
@@ -168,7 +169,7 @@ const EntityEditorBody: React.FC<EntityEditorBodyProps> = ({
                 <AlertTriangle className="h-3 w-3 shrink-0" />
                 <span>{p.ruleId}</span>
               </div>
-              <p className="text-[11px] text-muted-foreground leading-snug">{p.detail}</p>
+              <ProblemDetail prob={p} />
             </div>
           ))}
         </div>

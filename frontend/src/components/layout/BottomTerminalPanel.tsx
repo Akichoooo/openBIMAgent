@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react"
+import { emit } from "@/lib/events"
 import {
   Terminal as TermIcon,
   Trash2,
@@ -200,7 +201,7 @@ export const BottomTerminalPanel: React.FC<BottomTerminalPanelProps> = ({
 
     // 斜杠命令分发
     if (cmd.startsWith("/")) {
-      window.dispatchEvent(new CustomEvent("wb-command", { detail: cmd }))
+      emit("wb-command", cmd)
       setTerminalEntries((prev) => [
         ...prev,
         { ts: now, type: "stdout", text: `[系统] 已触发斜杠命令: ${cmd}` },

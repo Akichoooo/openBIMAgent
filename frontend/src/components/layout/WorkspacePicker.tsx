@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react"
 import { api, WorkspaceItem } from "@/services/api"
+import { emit, on } from "@/lib/events"
 import {
   Popover,
   PopoverContent,
@@ -121,13 +122,11 @@ export const WorkspacePicker: React.FC<WorkspacePickerProps> = ({ onChanged, onW
 
   useEffect(() => {
     load()
-    const handler = () => load()
-    window.addEventListener("workspace-changed", handler)
-    return () => window.removeEventListener("workspace-changed", handler)
+    return on("workspace-changed", () => load())
   }, [])
 
   const notifyChanged = () => {
-    window.dispatchEvent(new CustomEvent("workspace-changed"))
+    emit("workspace-changed")
     onChanged?.()
   }
 

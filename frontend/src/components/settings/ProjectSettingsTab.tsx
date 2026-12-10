@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from "react"
 import { api, WorkspaceItem } from "@/services/api"
+import { emit } from "@/lib/events"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import {
@@ -69,7 +70,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
       await api.updateWorkspace(workspace.id, updates)
       toast.success("项目配置已保存")
       onUpdated?.()
-      window.dispatchEvent(new CustomEvent("workspace-changed"))
+      emit("workspace-changed")
     } catch (e: any) {
       toast.error("保存失败: " + e.message)
     } finally {
@@ -128,7 +129,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
     try {
       await api.deleteWorkspace(workspace.id)
       toast.success(`已移除工程: ${workspace.name}`)
-      window.dispatchEvent(new CustomEvent("workspace-changed"))
+      emit("workspace-changed")
       onUpdated?.()
     } catch (e: any) {
       toast.error("移除失败: " + e.message)

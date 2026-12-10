@@ -1,7 +1,7 @@
 import React, { useRef, useEffect, useState, useMemo, useCallback } from "react"
 import { Button } from "@/components/ui/button"
-import { Scene3D } from "./Scene3D"
-import { parseSceneGeometry, pipeLabel, pipeReferenceLabel, type Point3 } from "./sceneGeometry"
+import { Scene3D, type CameraBridge } from "./Scene3D"
+import { parseSceneGeometry, pipeLabel, pipeReferenceLabel, type Point3, type SceneFrame } from "./sceneGeometry"
 import { Grid, ArrowUpDown, RotateCw, Maximize2, Minimize2, Target } from "lucide-react"
 import * as THREE from "three"
 
@@ -30,6 +30,18 @@ export interface CanvasViewportProps {
   onResetCamera?: () => void
   hideTopChrome?: boolean
   hideRightControls?: boolean
+  /** 右侧被浮动对话卡遮挡的宽度（px）：2D 画布与 3D 相机都按可见区居中 */
+  rightInset?: number
+  /** 共享取景（纠偏前后对比用）：强制使用同一 bounds，避免两侧各自 fit 造成错位 */
+  frame?: SceneFrame | null
+  /** 对比模式下上层画布不接收指针事件，交互全部落到下层 */
+  interactive?: boolean
+  /** 相机同步桥（仅 3D 有效）：master 发布、follower 跟随 */
+  cameraBridge?: CameraBridge | null
+  cameraRole?: "master" | "follower"
+  /** 对比叠加层不重复显示解析提示与空状态 */
+  hideNotices?: boolean
+  hideEmptyState?: boolean
 }
 
 type Point2 = [number, number]
@@ -91,6 +103,13 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   onResetCamera,
   hideTopChrome = false,
   hideRightControls = false,
+  rightInset = 0,
+  frame = null,
+  interactive = true,
+  cameraBridge = null,
+  cameraRole = "master",
+  hideNotices = false,
+  hideEmptyState = false,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const containerRef = useRef<HTMLDivElement | null>(null)
@@ -115,7 +134,8 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   }
   const hasData = scene.nodes.length + scene.pipes.length + scene.obstacles.length > 0
   const solids = scene.pipes.filter(p => p.solid).length
-  const horizontalAxis = scene.bounds.max[0] - scene.bounds.min[0] >= scene.bounds.max[1] - scene.bounds.min[1] ? 0 : 1
+  const bounds = frame?.bounds ?? scene.bounds
+  const horizontalAxis = bounds.max[0] - bounds.min[0] >= bounds.max[1] - bounds.min[1] ? 0 : 1
   const axisName = horizontalAxis === 0 ? "X" : "Y"
   const exaggeration = exagEnabled && viewMode !== "plan" ? 3 : 1
 
@@ -135,23 +155,24 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       hitTargetsRef.current = []
       return
     }
+    const visibleW = Math.max(120, W - rightInset)
     const isPlan = viewMode === "plan"
     const hx = isPlan ? 0 : horizontalAxis, vy = isPlan ? 1 : 2
-    const spanX = Math.max(scene.bounds.max[hx] - scene.bounds.min[hx], 1)
-    const spanY = Math.max(scene.bounds.max[vy] - scene.bounds.min[vy], 1)
-    const scale = Math.max(0.01, Math.min(Math.max(1, W - 160) / spanX, Math.max(1, H - 200) / (spanY * exaggeration)))
+    const spanX = Math.max(bounds.max[hx] - bounds.min[hx], 1)
+    const spanY = Math.max(bounds.max[vy] - bounds.min[vy], 1)
+    const scale = Math.max(0.01, Math.min(Math.max(1, visibleW - 160) / spanX, Math.max(1, H - 200) / (spanY * exaggeration)))
     const sx = scale, sy = scale * exaggeration
-    const X = (x: number) => W / 2 + (x - scene.bounds.center[hx]) * sx
-    const Y = (y: number) => H / 2 - (y - scene.bounds.center[vy]) * sy
+    const X = (x: number) => visibleW / 2 + (x - bounds.center[hx]) * sx
+    const Y = (y: number) => H / 2 - (y - bounds.center[vy]) * sy
     const project = (p: Point3): Point2 => [X(p[hx]), Y(p[vy])]
     const textColor = isDark ? "#e2e8f0" : "#1e293b"
     const label = (text: string, p: Point2, color = textColor) => {
       ctx.font = "12px ui-monospace, Consolas, monospace"
-      const maxWidth = Math.max(80, Math.min(W - 28, 420))
+      const maxWidth = Math.max(80, Math.min(visibleW - 28, 420))
       let shown = text
       while (shown.length > 1 && ctx.measureText(shown).width > maxWidth) shown = shown.slice(0, -2) + "…"
       const width = ctx.measureText(shown).width
-      const x = Math.max(10, Math.min(W - width - 10, p[0]))
+      const x = Math.max(10, Math.min(visibleW - width - 10, p[0]))
       const y = Math.max(60, Math.min(H - 65, p[1]))
       ctx.fillStyle = isDark ? "rgba(11,18,32,.92)" : "rgba(248,250,252,.94)"
       ctx.fillRect(x - 3, y - 12, width + 6, 17)
@@ -182,15 +203,15 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       ctx.lineWidth = 1; ctx.strokeStyle = isDark ? "#1e293b" : "#e2e8f0"
       ctx.fillStyle = isDark ? "#cbd5e1" : "#475569"; ctx.font = "11px ui-monospace, Consolas, monospace"
       for (let i = 0; i <= 10; i++) {
-        const x = Math.ceil(scene.bounds.min[hx] / step) * step + i * step
-        if (x > scene.bounds.max[hx]) break
+        const x = Math.ceil(bounds.min[hx] / step) * step + i * step
+        if (x > bounds.max[hx]) break
         ctx.beginPath(); ctx.moveTo(X(x), 76); ctx.lineTo(X(x), H - 72); ctx.stroke()
         ctx.fillText(`${x.toFixed(1)}`, X(x) + 4, H - 58)
       }
       for (let i = 0; i <= 10; i++) {
-        const y = Math.ceil(scene.bounds.min[vy] / step) * step + i * step
-        if (y > scene.bounds.max[vy]) break
-        ctx.beginPath(); ctx.moveTo(60, Y(y)); ctx.lineTo(W - 60, Y(y)); ctx.stroke()
+        const y = Math.ceil(bounds.min[vy] / step) * step + i * step
+        if (y > bounds.max[vy]) break
+        ctx.beginPath(); ctx.moveTo(60, Y(y)); ctx.lineTo(visibleW - 60, Y(y)); ctx.stroke()
         ctx.fillText(`${y.toFixed(2)}m`, 12, Y(y) - 4)
       }
     }
@@ -278,7 +299,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       if (!isPlan && showDetail && n.ground !== null) label(`地面 ${n.ground.toFixed(2)}m`, [top[0] + 8, top[1] - 1 - i % 2 * 18])
     })
     hitTargetsRef.current = hits
-  }, [viewMode, scene, previewScene, isDark, gridEnabled, exaggeration, hasData, horizontalAxis, selectedId, issueIds, warningIds, lockedIds, compactLabels])
+  }, [viewMode, scene, previewScene, isDark, gridEnabled, exaggeration, hasData, horizontalAxis, selectedId, issueIds, warningIds, lockedIds, compactLabels, bounds, rightInset])
 
   const handleCanvasClick = useCallback((e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!onSelectObject || !canvasRef.current) return
@@ -344,12 +365,16 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         warningIds={warningIds}
         lockedIds={lockedIds}
         compactLabels={compactLabels}
+        frame={frame}
+        rightInset={rightInset}
+        cameraBridge={cameraBridge}
+        cameraRole={cameraRole}
       />
     ) : (
       <canvas
         ref={canvasRef}
-        onClick={handleCanvasClick}
-        className="w-full h-full block cursor-crosshair"
+        onClick={interactive ? handleCanvasClick : undefined}
+        className={`w-full h-full block ${interactive ? "cursor-crosshair" : "pointer-events-none"}`}
         aria-label={viewMode === "plan" ? "管网平面投影" : "管网高程正投影"}
       />
     )}
@@ -379,7 +404,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         </div>
       )}
     </>}
-    {scene.notices.length > 0 && (
+    {scene.notices.length > 0 && !hideNotices && (
       <div
         role="status"
         className={`absolute ${hideTopChrome ? "top-16 left-3 max-w-md" : "top-24 left-3 right-14"} z-10 max-h-28 overflow-auto rounded-xl border border-amber-600/50 bg-background/95 backdrop-blur-md px-2.5 py-1.5 text-xs text-amber-700 dark:text-amber-300 shadow-sm`}
@@ -387,6 +412,6 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         {scene.notices.map((n, i) => <p key={i}>{n}</p>)}
       </div>
     )}
-    {!hasData && <div className="absolute inset-0 flex items-center justify-center pointer-events-none"><div className="max-w-sm px-8 text-center space-y-2"><p className="text-sm font-medium text-foreground">暂无可显示的几何</p><p className="text-xs leading-relaxed text-muted-foreground">选择设计候选或已有会话后显示真实路径与高程。</p></div></div>}
+    {!hasData && !hideEmptyState && <div className="absolute inset-0 flex items-center justify-center pointer-events-none"><div className="max-w-sm px-8 text-center space-y-2"><p className="text-sm font-medium text-foreground">暂无可显示的几何</p><p className="text-xs leading-relaxed text-muted-foreground">选择设计候选或已有会话后显示真实路径与高程。</p></div></div>}
   </div>
 }

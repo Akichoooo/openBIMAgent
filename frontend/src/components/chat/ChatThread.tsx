@@ -20,6 +20,7 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import {
@@ -43,7 +44,6 @@ import {
   X,
   MessageSquare,
   ArrowLeft,
-  MoreHorizontal,
   FileText,
   Maximize2,
   Minimize2,
@@ -56,6 +56,8 @@ import {
   Loader2,
   Ban,
   PanelRightClose,
+  Settings,
+  Check,
 } from "lucide-react"
 import type { WorkspaceViewMode } from "@/components/layout/FloatingTopChrome"
 import {
@@ -63,6 +65,7 @@ import {
   extractMunicipalProblems,
 } from "@/components/viewport/municipalHelpers"
 import { toast } from "sonner"
+import { emit, on } from "@/lib/events"
 import { ModelPicker, type ReasoningLevel } from "./ModelPicker"
 import { PlanSteps, parsePlanSteps } from "./PlanSteps"
 import { DiffView } from "./DiffView"
@@ -84,6 +87,28 @@ const SLASH_COMMANDS = [
 ]
 
 const fmtK = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n))
+
+// 「对话设置」面板的选项：与输入框下方的权限芯片、模型选择器同源，集中一处便于查找
+const PERMISSION_MODE_OPTIONS: Array<{ id: LocalPermissionMode; label: string; desc: string }> = [
+  { id: "request_review", label: "Review", desc: "全程审批" },
+  { id: "default", label: "Default", desc: "标准" },
+  { id: "auto", label: "Auto", desc: "工作区自治" },
+  { id: "turbo", label: "Turbo", desc: "极速" },
+]
+
+const EFFORT_OPTIONS: Array<{ id: ReasoningLevel; label: string }> = [
+  { id: "off", label: "关闭" },
+  { id: "low", label: "low" },
+  { id: "medium", label: "medium" },
+  { id: "high", label: "high" },
+  { id: "max", label: "max" },
+]
+
+const TOOLSET_OPTIONS: Array<{ id: "minimal" | "modeling" | "full"; label: string; desc: string }> = [
+  { id: "minimal", label: "极简交付", desc: "只保留浏览与导出所需工具" },
+  { id: "modeling", label: "建模自愈", desc: "几何生成 + 纠偏自愈工具" },
+  { id: "full", label: "全量工具", desc: "含规范检索、审图与全部工具" },
+]
 
 const DEFAULT_CONTEXT_WINDOW = 128000
 
@@ -268,6 +293,32 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       })
       .catch(() => {})
   }, [])
+  // 全局工具集预设：与顶栏同一来源，切换后广播给顶栏刷新
+  const [toolsetPreset, setToolsetPreset] = useState<string>("modeling")
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  useEffect(() => {
+    const refreshToolset = () => {
+      api.getToolset().then((res) => {
+        if (res?.preset) setToolsetPreset(res.preset)
+      }).catch(() => {})
+    }
+    refreshToolset()
+    return on("wb-toolset-change", refreshToolset)
+  }, [])
+  const handleToolsetChange = (preset: "minimal" | "modeling" | "full") => {
+    const prev = toolsetPreset
+    setToolsetPreset(preset)
+    api.setToolset(preset)
+      .then(() => {
+        emit("wb-toolset-change", { preset })
+        toast.success(`已切换工具集：${TOOLSET_OPTIONS.find((t) => t.id === preset)?.label || preset}`)
+      })
+      .catch((err: any) => {
+        setToolsetPreset(prev)
+        toast.error(`切换工具集失败: ${err?.message || "未知错误"}`)
+      })
+  }
+
   const handlePermissionModeChange = async (next: LocalPermissionMode) => {
     setPermissionMode(next)
     localStorage.setItem("wb_permission_mode", next)
@@ -379,8 +430,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   // (loadModels 不读组件 state,空依赖闭包安全)
   useEffect(() => {
     const refreshModels = () => loadModels()
-    window.addEventListener("wb-models-change", refreshModels)
-    return () => window.removeEventListener("wb-models-change", refreshModels)
+    return on("wb-models-change", refreshModels)
   }, [])
 
   // 运行状态查询：驱动「停止/打断」与「继续恢复」按钮显隐
@@ -915,7 +965,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         setModelsData(next)
         return api.saveModelsSettings(next)
       })
-      .then(() => window.dispatchEvent(new CustomEvent("wb-models-change")))
+      .then(() => emit("wb-models-change"))
       .catch(() => {})
   }
 
@@ -999,11 +1049,9 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     }
   }
 
-  // ⌘P 命令面板派发的命令(window 事件)→ 本地 runCommand 执行
+  // ⌘P 命令面板派发的命令(类型化事件总线)→ 本地 runCommand 执行
   useEffect(() => {
-    const handler = (e: Event) => runCommand(String((e as CustomEvent).detail || ""))
-    window.addEventListener("wb-command", handler)
-    return () => window.removeEventListener("wb-command", handler)
+    return on("wb-command", (detail) => runCommand(String(detail || "")))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -1094,20 +1142,79 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             </button>
           )}
 
-          {/* 更多会话操作（包含导出会话纪要与事件流，杜绝与顶部工件导出混淆） */}
-          <DropdownMenu>
+          {/* 对话设置：权限档位 / 思考档位 / 工具集 / 会话导出集中一处（原「…」菜单并入） */}
+          <DropdownMenu open={settingsOpen} onOpenChange={setSettingsOpen}>
             <DropdownMenuTrigger asChild>
               <button
                 className="p-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
-                title="会话记录操作"
+                title="对话设置（权限 / 思考档位 / 工具集 / 导出）"
+                aria-label="对话设置"
               >
-                <MoreHorizontal className="h-3.5 w-3.5" />
+                <Settings className="h-3.5 w-3.5" />
               </button>
             </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-48 text-xs">
-              <div className="px-2 py-1 text-[10px] font-medium text-muted-foreground">
-                会话历史记录导出
+            <DropdownMenuContent align="end" className="w-72 text-xs">
+              <div className="px-2 py-1 text-[10px] font-medium text-muted-foreground">运行权限档位</div>
+              <div className="grid grid-cols-4 gap-1 px-2 pb-1.5">
+                {PERMISSION_MODE_OPTIONS.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    title={item.desc}
+                    onClick={() => {
+                      handlePermissionModeChange(item.id)
+                      setSettingsOpen(false)
+                    }}
+                    className={`px-1 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                      permissionMode === item.id
+                        ? "bg-primary/10 text-primary"
+                        : "text-muted-foreground hover:bg-muted hover:text-foreground"
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
               </div>
+
+              <div className="px-2 py-1 text-[10px] font-medium text-muted-foreground">思考档位</div>
+              <div className="grid grid-cols-5 gap-1 px-2 pb-1.5">
+                {EFFORT_OPTIONS.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setEffort(item.id)
+                      setSettingsOpen(false)
+                    }}
+                    className={`px-1 py-1 rounded-md text-[11px] font-mono transition-colors cursor-pointer ${
+                      effort === item.id
+                        ? "bg-amber-500/15 text-amber-600 dark:text-amber-400 font-semibold"
+                        : "text-muted-foreground hover:bg-muted hover:text-foreground"
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+
+              <DropdownMenuSeparator />
+              <div className="px-2 py-1 text-[10px] font-medium text-muted-foreground">工具集预设（全局）</div>
+              {TOOLSET_OPTIONS.map((item) => (
+                <DropdownMenuItem
+                  key={item.id}
+                  onClick={() => handleToolsetChange(item.id)}
+                  className="cursor-pointer justify-between gap-2"
+                >
+                  <span className={toolsetPreset === item.id ? "font-semibold text-primary" : ""}>{item.label}</span>
+                  <span className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
+                    {item.desc}
+                    {toolsetPreset === item.id && <Check className="h-3.5 w-3.5 text-primary" />}
+                  </span>
+                </DropdownMenuItem>
+              ))}
+
+              <DropdownMenuSeparator />
+              <div className="px-2 py-1 text-[10px] font-medium text-muted-foreground">会话历史记录导出</div>
               <DropdownMenuItem
                 onClick={() =>
                   sessionId &&
@@ -1127,6 +1234,18 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               >
                 <FileCode className="h-3.5 w-3.5 mr-2 text-primary" />
                 导出 JSONL 原始事件流
+              </DropdownMenuItem>
+
+              <DropdownMenuSeparator />
+              <div className="px-2 py-1.5 text-[10px] leading-relaxed text-muted-foreground">
+                卡片宽度：拖拽卡片左边缘调整，双击复位。
+              </div>
+              <DropdownMenuItem
+                onClick={() => onOpenSettings?.("toolset")}
+                className="cursor-pointer"
+              >
+                <Settings className="h-3.5 w-3.5 mr-2 text-muted-foreground" />
+                更多设置（执行模式与权限）...
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
@@ -1274,9 +1393,10 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                 const isUser = p.role === "user"
                 const content = String(p.content || "")
                 const msgKey = ev.id || String(idx)
-                const long = !isUser && content.length > 200
+                // 长消息一律折叠：用户长提问不再是一整块紫色气泡，展开后再看全文
+                const long = content.length > (isUser ? 240 : 200)
                 const expanded = !!expandedMsgs[msgKey]
-                const shown = long && !expanded ? content.slice(0, 80).replace(/\s+\S*$/, "") + " …" : content
+                const shown = long && !expanded ? content.slice(0, isUser ? 160 : 80).replace(/\s+\S*$/, "") + " …" : content
                 const usage = !isUser ? (p.usage || null) : null
                 const msgTime = formatMessageTime(ev.created_at || (p as any).timestamp || (p as any).created_at)
 
@@ -1316,7 +1436,9 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                               <button
                                 type="button"
                                 onClick={() => setExpandedMsgs((prev) => ({ ...prev, [msgKey]: !expanded }))}
-                                className="ml-1.5 text-[10px] font-medium text-primary hover:underline shrink-0 align-bottom"
+                                className={`ml-1.5 text-[10px] font-medium shrink-0 align-bottom hover:underline ${
+                                  isUser ? "text-primary-foreground/85" : "text-primary"
+                                }`}
                               >
                                 {expanded ? "收起" : "展开全文"}
                               </button>

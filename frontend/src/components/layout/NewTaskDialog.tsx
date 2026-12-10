@@ -1,5 +1,7 @@
 import React, { useState, useEffect } from "react"
 import { api, WorkspaceItem } from "@/services/api"
+import { emit } from "@/lib/events"
+import { DISCIPLINES, DEFAULT_DISCIPLINE } from "@/lib/disciplines"
 import {
   Dialog,
   DialogContent,
@@ -24,8 +26,6 @@ import {
   Compass,
   Hammer,
   MessageSquare,
-  Eye,
-  PlusCircle,
 } from "lucide-react"
 
 interface NewTaskDialogProps {
@@ -40,7 +40,7 @@ export const NewTaskDialog: React.FC<NewTaskDialogProps> = ({
   onTaskStarted,
 }) => {
   const [brief, setBrief] = useState("")
-  const [playbook, setPlaybook] = useState("municipal_utility")
+  const playbook = DEFAULT_DISCIPLINE
   const [workspaces, setWorkspaces] = useState<WorkspaceItem[]>([])
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string>("none")
   const [isCustomFolder, setIsCustomFolder] = useState(false)
@@ -98,7 +98,7 @@ export const NewTaskDialog: React.FC<NewTaskDialogProps> = ({
 
       if (wsId) {
         await api.setCurrentWorkspace(wsId)
-        window.dispatchEvent(new CustomEvent("workspace-changed"))
+        emit("workspace-changed")
       }
 
       const res = await api.startRun(brief.trim(), playbook, mode as any, wsId)
@@ -215,30 +215,19 @@ export const NewTaskDialog: React.FC<NewTaskDialogProps> = ({
             </Select>
           </div>
 
-          {/* 工程专业领域 (合并 Playbook 与规范约束) */}
+          {/* 工程专业领域：当前只做市政给排水管网，静态展示，不提供选择 */}
           <div className="space-y-1.5">
             <label className="text-xs font-medium text-foreground">
               工程专业领域 (Engineering Discipline)
             </label>
-            <Select value={playbook} onValueChange={setPlaybook}>
-              <SelectTrigger className="text-xs h-9">
-                <SelectValue placeholder="选择工程专业领域" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="municipal_utility" className="text-xs">
-                  市政给排水工程 (Municipal Utility · 绑定 GB 50289 规范)
-                </SelectItem>
-                <SelectItem value="residential_building" className="text-xs">
-                  住宅洋房建筑方案 (Residential Villa · 绑定 GB 50016 规范)
-                </SelectItem>
-                <SelectItem value="industrial_steel" className="text-xs">
-                  工业厂房与钢结构 (Industrial Steel · 绑定 GB 50017 规范)
-                </SelectItem>
-                <SelectItem value="district_planning" className="text-xs">
-                  园区与街区规划 (District Planning · 绑定 GB 50180 规范)
-                </SelectItem>
-              </SelectContent>
-            </Select>
+            <div className="flex items-center gap-2 rounded-md border border-border/60 bg-muted/30 px-3 h-9 text-xs">
+              <ShieldCheck className="h-3.5 w-3.5 text-sky-500 shrink-0" />
+              <span className="font-medium">{DISCIPLINES[0].label}</span>
+              {DISCIPLINES[0].code && (
+                <span className="font-mono text-[11px] text-muted-foreground">{DISCIPLINES[0].code}</span>
+              )}
+              <span className="text-muted-foreground truncate">· {DISCIPLINES[0].desc}</span>
+            </div>
           </div>
 
           {/* 任务意图 Brief */}
