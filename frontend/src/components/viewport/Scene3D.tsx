@@ -42,6 +42,7 @@ export function createCameraBridge(): CameraBridge {
 }
 
 function ViewOffset({ inset }: { inset: number }) {
+  const invalidate = useThree((s) => s.invalidate)
   const camera = useThree((s) => s.camera)
   const size = useThree((s) => s.size)
   useEffect(() => {
@@ -49,7 +50,8 @@ function ViewOffset({ inset }: { inset: number }) {
     if (inset > 0) camera.setViewOffset(size.width, size.height, inset / 2, 0, size.width, size.height)
     else camera.clearViewOffset()
     camera.updateProjectionMatrix()
-  }, [camera, size.width, size.height, inset])
+    invalidate()
+  }, [camera, size.width, size.height, inset, invalidate])
   return null
 }
 
@@ -63,23 +65,39 @@ function CameraSync({
   controlsRef: React.MutableRefObject<any>
 }) {
   const camera = useThree((s) => s.camera)
+  const invalidate = useThree((s) => s.invalidate)
   useFrame(() => {
+    if (role !== "master") return
     const controls = controlsRef.current
-    if (role === "master") {
-      bridge.position.copy(camera.position)
-      if (controls) bridge.target.copy(controls.target)
-      bridge.ready = true
-      return
-    }
-    if (!bridge.ready) return
-    camera.position.copy(bridge.position)
-    if (controls) {
-      controls.target.copy(bridge.target)
-      controls.update()
-    } else {
-      camera.lookAt(bridge.target)
-    }
+    bridge.position.copy(camera.position)
+    if (controls) bridge.target.copy(controls.target)
+    bridge.ready = true
   })
+  useEffect(() => {
+    if (role !== "follower") return
+    let raf = 0
+    const tick = () => {
+      if (bridge.ready) {
+        const dPos = camera.position.distanceTo(bridge.position)
+        const controls = controlsRef.current
+        const curTarget = controls ? controls.target : bridge.target
+        const dTarget = Math.abs(curTarget.x - bridge.target.x) + Math.abs(curTarget.y - bridge.target.y) + Math.abs(curTarget.z - bridge.target.z)
+        if (dPos > 1e-4 || dTarget > 1e-4) {
+          camera.position.copy(bridge.position)
+          if (controls) {
+            controls.target.copy(bridge.target)
+            controls.update()
+          } else {
+            camera.lookAt(bridge.target)
+          }
+          invalidate()
+        }
+      }
+      raf = requestAnimationFrame(tick)
+    }
+    raf = requestAnimationFrame(tick)
+    return () => cancelAnimationFrame(raf)
+  }, [role, bridge, camera, controlsRef, invalidate])
   return null
 }
 
@@ -103,7 +121,7 @@ function CameraRig({
   focusSeq?: number
   controlsRef: React.MutableRefObject<any>
 }) {
-  const { get } = useThree()
+  const { get, invalidate } = useThree()
   const lastFocusSeqRef = useRef(0)
 
   useEffect(() => {
@@ -122,7 +140,8 @@ function CameraRig({
       controlsRef.current.target.set(0, 0, 0)
       controlsRef.current.update()
     }
-  }, [get, radius, resetKey, controlsRef])
+    invalidate()
+  }, [get, invalidate, radius, resetKey, controlsRef])
 
   useEffect(() => {
     if (!focusTarget || !focusSeq || focusSeq === lastFocusSeqRef.current) return
@@ -135,11 +154,12 @@ function CameraRig({
     camera.position.copy(scaledTarget).add(offset)
     camera.lookAt(scaledTarget)
     camera.updateProjectionMatrix()
+    invalidate()
     if (controlsRef.current) {
       controlsRef.current.target.copy(scaledTarget)
       controlsRef.current.update()
     }
-  }, [focusSeq, focusTarget, origin, vscale, radius, get, controlsRef])
+  }, [focusSeq, focusTarget, origin, vscale, radius, get, controlsRef, invalidate])
 
   return null
 }
@@ -205,6 +225,7 @@ function Pipe({
   hasWarning,
   isLocked,
   compactLabels,
+  labelTier = 0,
   interactive = true,
   onSelect,
   onHover,
@@ -217,6 +238,7 @@ function Pipe({
   hasWarning: boolean
   isLocked: boolean
   compactLabels: boolean
+  labelTier?: number
   interactive?: boolean
   onSelect?: (id: string) => void
   onHover?: (id: string | null) => void
@@ -258,7 +280,8 @@ function Pipe({
             type="button"
             disabled={!interactive}
             onClick={interactive ? (e) => { e.stopPropagation(); onSelect?.(pipe.id) } : undefined}
-            className={`mt-8 w-max max-w-56 sm:max-w-72 rounded border px-2 py-0.5 text-[11px] font-medium shadow-sm transition-colors ${
+            style={{ marginTop: `${8 + labelTier * 16}px` }}
+            className={`w-max max-w-56 sm:max-w-72 rounded border px-2 py-0.5 text-[11px] font-medium shadow-sm transition-colors ${
               selected
                 ? "border-indigo-500 bg-indigo-600 text-white"
                 : hasError
@@ -322,7 +345,8 @@ export const Scene3D: React.FC<Scene3DProps> = ({
   return (
     <Canvas
       className="w-full h-full block"
-      dpr={[1, 2]}
+      frameloop={autoRotate ? "always" : "demand"}
+      dpr={[1, 1.5]}
       camera={{ fov: 46 }}
     >
       <color attach="background" args={[isDark ? "#0b1220" : "#f8fafc"]} />
@@ -379,13 +403,14 @@ export const Scene3D: React.FC<Scene3DProps> = ({
                   type="button"
                   disabled={!interactive}
                   onClick={interactive ? (e) => { e.stopPropagation(); onSelectObject?.(n.id) } : undefined}
-                  className={`mb-6 w-max max-w-56 sm:max-w-72 rounded border px-2 py-0.5 text-left text-[11px] shadow-sm transition-colors ${
+                  className={`w-max max-w-56 sm:max-w-72 rounded border px-2 py-0.5 text-left text-[11px] shadow-sm transition-colors ${
                     selected
                       ? "border-indigo-500 bg-indigo-600 text-white"
                       : isLocked
                       ? "border-sky-500/80 bg-background/95 text-sky-700 dark:text-sky-300"
                       : "border-border bg-background/95 text-foreground"
                   }`}
+                  style={{ marginBottom: `${24 + (i % 4) * 18}px` }}
                 >
                   <div className="font-medium flex items-center gap-1">
                     <span>{n.id}</span>
@@ -414,6 +439,7 @@ export const Scene3D: React.FC<Scene3DProps> = ({
             hasWarning={warningIds?.has(pipe.id) ?? false}
             isLocked={lockedIds?.has(pipe.id) ?? false}
             compactLabels={compactLabels}
+            labelTier={i % 3}
             interactive={interactive}
             onSelect={(id) => onSelectObject?.(id)}
             onHover={setHoveredId}

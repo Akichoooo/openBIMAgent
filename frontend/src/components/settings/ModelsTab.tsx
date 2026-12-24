@@ -19,7 +19,10 @@ import {
   RefreshCw,
   Box,
   Info,
-  Sparkles,
+  KeyRound,
+  CheckCircle2,
+  AlertTriangle,
+  Loader2,
 } from "lucide-react"
 import { toast } from "sonner"
 
@@ -40,6 +43,13 @@ export function ModelsTab({ initialEditModel, onClearInitialEditModel }: ModelsT
   const [selectedProvId, setSelectedProvId] = useState<string>("")
   const [showKey, setShowKey] = useState(false)
   const [probeResult, setProbeResult] = useState<Record<string, { latency_ms: number; status: string }>>({})
+  const [baselineFormOpen, setBaselineFormOpen] = useState(false)
+  const [baseModelId, setBaseModelId] = useState("")
+  const [baseBaseUrl, setBaseBaseUrl] = useState("https://open.bigmodel.cn/api/paas/v4")
+  const [baseApiKey, setBaseApiKey] = useState("")
+  const [savingBaseline, setSavingBaseline] = useState(false)
+  const [probingBaseline, setProbingBaseline] = useState(false)
+  const [baselineProbeMsg, setBaselineProbeMsg] = useState<{ ok: boolean; text: string } | null>(null)
 
   // 是否处于“添加供应商”状态（图二形态）
   const [isAddingProvider, setIsAddingProvider] = useState(false)
@@ -79,6 +89,9 @@ export function ModelsTab({ initialEditModel, onClearInitialEditModel }: ModelsT
       setLoading(true)
       const res = await api.getModelsSettings()
       setData(res)
+      const b = (res as any).baseline
+      setBaseModelId(b?.model || b?.effective_model || res.current || "glm-5.2")
+      if (b?.base_url || b?.effective_base_url) setBaseBaseUrl(b.base_url || b.effective_base_url)
       if (res.providers && res.providers.length > 0 && !selectedProvId && !isAddingProvider) {
         setSelectedProvId(res.providers[0].id)
       }
@@ -476,10 +489,178 @@ export function ModelsTab({ initialEditModel, onClearInitialEditModel }: ModelsT
   }
 
   const customProviders = data?.providers || []
+  const baselineInfo = data?.baseline
+  const llmReady = typeof data?.llm_ready === "boolean"
+    ? data.llm_ready
+    : (baselineInfo?.llm_ready ?? customProviders.some((p) => p.enabled !== false && (p.key_set || p.api_key)))
+  const effectiveModel = baselineInfo?.effective_model || data?.current || customProviders[0]?.models?.[0]?.id || ""
+  const effectiveBaseUrl = baselineInfo?.effective_base_url || baselineInfo?.base_url || customProviders[0]?.base_url || ""
+
+  const handleSaveBaselineKey = async () => {
+    if (!data) return
+    const key = baseApiKey.trim()
+    if (!key) {
+      toast.error("请输入 API Key（如需移除已有 Key，请点「清除基线 Key」）")
+      return
+    }
+    const model = baseModelId.trim() || "glm-5.2"
+    const baseUrl = baseBaseUrl.trim() || "https://open.bigmodel.cn/api/paas/v4"
+    setSavingBaseline(true)
+    try {
+      await api.saveBaselineModel({ model, base_url: baseUrl, api_key: key })
+      setBaseApiKey("")
+      setBaselineFormOpen(false)
+      setBaselineProbeMsg(null)
+      await loadModels()
+      emit("wb-models-change")
+      toast.success("基线模型已保存并生效，无需重启服务")
+    } catch (e: any) {
+      toast.error("保存基线模型失败：" + (e?.message || "未知错误"))
+    } finally {
+      setSavingBaseline(false)
+    }
+  }
+
+  const handleProbeBaseline = async () => {
+    if (typeof (api as any).probeBaselineModel !== "function") {
+      toast.info("当前环境不支持基线探针，请对下方供应商使用测速")
+      return
+    }
+    setProbingBaseline(true)
+    setBaselineProbeMsg(null)
+    try {
+      const res = await (api as any).probeBaselineModel()
+      if (res.status === "ok" || res.status === "success") {
+        const text = `连接成功 · 模型 ${res.model || effectiveModel} · 延迟 ${res.latency_ms ?? "?"} ms`
+        setBaselineProbeMsg({ ok: true, text })
+        toast.success(text)
+      } else {
+        const text = `连接失败：${res.error || "端点未返回正常响应"}`
+        setBaselineProbeMsg({ ok: false, text })
+        toast.error(text)
+      }
+    } catch (e: any) {
+      setBaselineProbeMsg({ ok: false, text: e?.message || "探测失败" })
+      toast.error("探测失败：" + (e?.message || ""))
+    } finally {
+      setProbingBaseline(false)
+    }
+  }
+
+  const handleClearBaseline = async () => {
+    if (!confirm("确定清除配置文件（.env / TOML）中的基线 API Key 吗？清除后若没有其他可用供应商，Harness 将暂停运行。")) return
+    if (typeof (api as any).clearBaselineModel !== "function") {
+      toast.error("当前环境不支持在线清除基线 Key")
+      return
+    }
+    try {
+      await (api as any).clearBaselineModel()
+      await loadModels()
+      emit("wb-models-change")
+      setBaselineProbeMsg(null)
+      toast.success("基线模型 Key 已清除（实时生效）")
+    } catch (e: any) {
+      toast.error("清除失败：" + (e?.message || ""))
+    }
+  }
 
   return (
     <div className="space-y-5">
-      <h2 className="text-xl font-bold tracking-tight text-foreground">模型</h2>
+      <h2 className="text-xl font-bold tracking-tight text-foreground">模型服务</h2>
+
+      {/* Harness 引擎真实状态面板：基线/供应商回退一目了然，支持免重启换 Key */}
+      <div className={`rounded-2xl border p-4 space-y-3 ${llmReady ? "border-emerald-500/35 bg-emerald-500/5" : "border-amber-500/45 bg-amber-500/8"}`}>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1.5 min-w-0 flex-1">
+            <div className="flex items-center gap-2 flex-wrap">
+              {llmReady ? (
+                <CheckCircle2 className="h-4 w-4 text-emerald-500 shrink-0" />
+              ) : (
+                <AlertTriangle className="h-4 w-4 text-amber-500 shrink-0" />
+              )}
+              <span className={`text-sm font-semibold ${llmReady ? "text-emerald-700 dark:text-emerald-300" : "text-amber-700 dark:text-amber-300"}`}>
+                {llmReady ? "Harness 模型引擎已就绪" : "未配置可用模型 API Key · Harness 未启动"}
+              </span>
+              {effectiveModel && (
+                <Badge variant="secondary" className="font-mono text-[11px]">{effectiveModel}</Badge>
+              )}
+              {baselineInfo?.source === "custom_fallback" && (
+                <Badge variant="outline" className="text-[10px]">来源：自定义供应商回退</Badge>
+              )}
+            </div>
+            <p className="text-xs text-muted-foreground leading-relaxed">
+              本产品核心是模型驱动的 Harness（规划 → 工具调用 → 确定性校核 → 自愈迭代）。{llmReady
+                ? "对话与 /solve 任务将由该模型驱动。"
+                : "未配置有效 Key 时不会用本地离线模板冒充模型生成，请先配置 API Key。"}
+            </p>
+            {effectiveBaseUrl && (
+              <p className="text-[11px] font-mono text-muted-foreground break-all">端点：{effectiveBaseUrl}</p>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-8 text-xs gap-1.5"
+              onClick={() => {
+                setBaselineFormOpen((v) => !v)
+                if (!baseModelId) setBaseModelId(effectiveModel || "glm-5.2")
+              }}
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              {llmReady ? "更换基线 Key" : "配置基线 Key"}
+            </Button>
+            {llmReady && (
+              <>
+                <Button size="sm" variant="outline" className="h-8 text-xs gap-1.5" disabled={probingBaseline} onClick={handleProbeBaseline}>
+                  {probingBaseline ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plug className="h-3.5 w-3.5" />}
+                  测试连接
+                </Button>
+                {baselineInfo?.api_key_set !== false && (
+                  <Button size="sm" variant="ghost" className="h-8 text-xs text-destructive hover:text-destructive" onClick={handleClearBaseline}>
+                    清除基线 Key
+                  </Button>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+
+        {baselineProbeMsg && (
+          <p className={`text-xs rounded-lg px-3 py-2 border ${baselineProbeMsg.ok ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" : "border-destructive/30 bg-destructive/10 text-destructive"}`}>
+            {baselineProbeMsg.text}
+          </p>
+        )}
+
+        {baselineFormOpen && (
+          <div className="rounded-xl border border-border bg-background p-3.5 space-y-3">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-muted-foreground">模型名称</label>
+                <Input value={baseModelId} onChange={(e) => setBaseModelId(e.target.value)} placeholder="glm-5.2" className="h-8 text-xs font-mono" />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-muted-foreground">Base URL（OpenAI 兼容接口）</label>
+                <Input value={baseBaseUrl} onChange={(e) => setBaseBaseUrl(e.target.value)} className="h-8 text-xs font-mono" />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-muted-foreground">API Key（仅写入本地配置，不回显）</label>
+                <Input type="password" value={baseApiKey} onChange={(e) => setBaseApiKey(e.target.value)} placeholder={baselineInfo?.api_key_set ? "已配置 Key，输入新 Key 覆盖" : "粘贴 sk-... 或智谱 API Key"} className="h-8 text-xs font-mono" />
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-[11px] text-muted-foreground">支持智谱 GLM、DeepSeek、OpenAI 兼容网关与本地 vLLM/Ollama 端点。保存后立即作用于对话 Harness。</p>
+              <div className="flex items-center gap-2">
+                <Button size="sm" variant="ghost" className="h-8 text-xs" onClick={() => setBaselineFormOpen(false)}>取消</Button>
+                <Button size="sm" className="h-8 text-xs" disabled={savingBaseline || !baseApiKey.trim()} onClick={handleSaveBaselineKey}>
+                  {savingBaseline ? "保存中…" : "保存并生效"}
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
       <div className="flex flex-col md:flex-row gap-5 md:gap-6 min-h-0 md:min-h-[560px]">
       {/* 供应商导轨：窄窗单栏顶部排布，桌面端左侧边栏 */}
       <div className="w-full md:w-56 shrink-0 flex flex-col border-b md:border-b-0 md:border-r border-border/70 pb-4 md:pb-0 md:pr-4 space-y-3">
@@ -492,8 +673,13 @@ export function ModelsTab({ initialEditModel, onClearInitialEditModel }: ModelsT
 
           <div className="space-y-1">
             {customProviders.length === 0 && !isAddingProvider && (
-              <div className="py-6 text-center text-xs text-muted-foreground border border-dashed rounded-xl px-2">
-                暂无供应商
+              <div className="py-4 text-center text-[11px] text-muted-foreground border border-dashed rounded-xl px-2.5 leading-relaxed">
+                暂无自定义供应商
+                {llmReady ? (
+                  <span className="block mt-1 text-emerald-600 dark:text-emerald-400">上方基线模型已可直接驱动 Harness</span>
+                ) : (
+                  <span className="block mt-1">可直接在上方配置基线 Key，或点击下方按钮添加供应商</span>
+                )}
               </div>
             )}
             {customProviders.map((p) => {
@@ -1010,7 +1196,19 @@ export function ModelsTab({ initialEditModel, onClearInitialEditModel }: ModelsT
             </div>
           </div>
         ) : (
-          <div className="py-20 text-center text-xs text-muted-foreground">请选择或添加供应商</div>
+          <div className="rounded-2xl border border-dashed border-border p-8 text-center space-y-3">
+            <Box className="h-8 w-8 mx-auto text-muted-foreground/60" />
+            <p className="text-sm font-medium text-foreground">配置模型来源</p>
+            <p className="text-xs text-muted-foreground max-w-md mx-auto leading-relaxed">
+              {llmReady
+                ? "当前 Harness 正在使用上方显示的生效模型。你也可以添加自定义供应商（如 DeepSeek、OpenAI 兼容网关、本地 Ollama），为不同环节分配专用模型。"
+                : "添加一个模型供应商（填写 Base URL、API Key 与模型列表），或直接在上方展开「配置基线 Key」快速启用智谱 GLM 基线模型。"}
+            </p>
+            <Button size="sm" className="rounded-xl gap-1.5" onClick={handleStartAddProvider}>
+              <Plus className="h-3.5 w-3.5" />
+              添加模型供应商
+            </Button>
+          </div>
         )}
       </div>
 

@@ -26,18 +26,21 @@ import {
   Lock,
   Zap,
   Bot,
+  AlertTriangle,
 } from "lucide-react"
 
 interface NewTaskDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   onTaskStarted: (sessionId: string) => void
+  onOpenSettings?: (tab?: string) => void
 }
 
 export const NewTaskDialog: React.FC<NewTaskDialogProps> = ({
   open,
   onOpenChange,
   onTaskStarted,
+  onOpenSettings,
 }) => {
   const [brief, setBrief] = useState("")
   const playbook = DEFAULT_DISCIPLINE
@@ -49,6 +52,8 @@ export const NewTaskDialog: React.FC<NewTaskDialogProps> = ({
   const [permissionMode, setPermissionMode] = useState<LocalPermissionMode>("default")
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [errorCode, setErrorCode] = useState<string | null>(null)
+  const [llmReady, setLlmReady] = useState<boolean | null>(null)
   const userPickedPermRef = React.useRef(false)
   const userPickedWsRef = React.useRef(false)
 
@@ -57,11 +62,13 @@ export const NewTaskDialog: React.FC<NewTaskDialogProps> = ({
     let cancelled = false
     userPickedPermRef.current = false
     userPickedWsRef.current = false
+    setErrorCode(null)
     const load = async () => {
       try {
-        const [wsRes, permRes] = await Promise.allSettled([
+        const [wsRes, permRes, modelRes] = await Promise.allSettled([
           api.listWorkspaces(),
           api.getPermissionMode(),
+          api.getModelsSettings(),
         ])
         if (cancelled) return
         if (wsRes.status === "fulfilled" && !userPickedWsRef.current) {
@@ -73,6 +80,15 @@ export const NewTaskDialog: React.FC<NewTaskDialogProps> = ({
         }
         if (permRes.status === "fulfilled" && permRes.value?.permission_mode && !userPickedPermRef.current) {
           setPermissionMode(permRes.value.permission_mode)
+        }
+        if (modelRes.status === "fulfilled") {
+          const m = modelRes.value
+          const ready = typeof m.llm_ready === "boolean"
+            ? m.llm_ready
+            : (m.baseline?.llm_ready ?? m.providers.some((p) => p.enabled !== false && (p.key_set || !!p.api_key)))
+          setLlmReady(ready)
+        } else {
+          setLlmReady(null)
         }
       } catch (e) {
         console.error(e)
@@ -92,8 +108,14 @@ export const NewTaskDialog: React.FC<NewTaskDialogProps> = ({
 
   const handleSubmit = async () => {
     if (!brief.trim()) return
+    if (llmReady === false) {
+      setError("未配置可用模型 API Key。本产品的核心是模型驱动的 Harness，不会使用离线模板冒充模型运行。")
+      setErrorCode("llm_not_configured")
+      return
+    }
     setSubmitting(true)
     setError(null)
+    setErrorCode(null)
     try {
       let wsId: string | undefined = undefined
       if (isCustomFolder && customPath.trim()) {
@@ -118,6 +140,7 @@ export const NewTaskDialog: React.FC<NewTaskDialogProps> = ({
       }
     } catch (e: any) {
       setError(e.message || "新建任务启动失败")
+      setErrorCode(e?.code || (e?.status === 422 ? "llm_not_configured" : null))
     } finally {
       setSubmitting(false)
     }
@@ -134,10 +157,34 @@ export const NewTaskDialog: React.FC<NewTaskDialogProps> = ({
         </DialogHeader>
 
         <div className="space-y-3.5 py-2">
+          <div className="rounded-lg bg-muted/50 border border-border/60 px-3 py-2 text-[11px] text-muted-foreground leading-relaxed">
+            <span className="font-medium text-foreground">模型驱动 Harness 闭环：</span>
+            模型规划 → 工具调用 → 确定性校核 → 失败自愈 → 人工确认交付
+          </div>
+
+          {llmReady === false && (
+            <div className="rounded-xl border border-amber-500/50 bg-amber-500/10 p-3 space-y-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-amber-700 dark:text-amber-300">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                <span>未配置模型 API Key，无法启动 Harness</span>
+              </div>
+              <p className="text-xs text-muted-foreground leading-relaxed">
+                本系统只用真实模型驱动规划与工具循环，无 Key 时绝不回退本地离线模板冒充 Agent。
+              </p>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 text-xs border-amber-500/50"
+                onClick={() => { onOpenChange(false); onOpenSettings?.("models") }}
+              >
+                去配置模型 API Key
+              </Button>
+            </div>
+          )}
           {/* 项目 / 文件夹选择 */}
           <div className="space-y-1.5">
             <label className="text-xs font-medium text-foreground">
-              所属工程项目 / 文件夹 (Project Folder)
+              所属工程项目 / 文件夹
             </label>
             <Select value={selectedWorkspaceId} onValueChange={handleWorkspaceChange}>
               <SelectTrigger className="text-xs h-9">
@@ -190,7 +237,7 @@ export const NewTaskDialog: React.FC<NewTaskDialogProps> = ({
           {/* 运行审批档位 (四档 Harness 权限) */}
           <div className="space-y-1.5">
             <label className="text-xs font-medium text-foreground">
-              运行权限与审批档位 (Permission Mode)
+              运行审批档位（拦截严格程度）
             </label>
             <Select
               value={permissionMode}
@@ -206,29 +253,29 @@ export const NewTaskDialog: React.FC<NewTaskDialogProps> = ({
                 <SelectItem value="request_review" className="text-xs">
                   <div className="flex items-center space-x-2">
                     <Lock className="h-3.5 w-3.5 text-amber-500" />
-                    <span className="font-medium">Requests Review · 全程审批</span>
+                    <span className="font-medium">每次确认（全程审批）</span>
                     <span className="text-muted-foreground text-[11px]">（每一步写入与宿主导出均需人工确认）</span>
                   </div>
                 </SelectItem>
                 <SelectItem value="default" className="text-xs">
                   <div className="flex items-center space-x-2">
                     <ShieldCheck className="h-3.5 w-3.5 text-sky-500" />
-                    <span className="font-medium">Default · 标准门禁</span>
-                    <span className="text-muted-foreground text-[11px]">（推荐：工作区受限读写 + 关键动作审批）</span>
+                    <span className="font-medium">关键确认（推荐默认）</span>
+                    <span className="text-muted-foreground text-[11px]">（工作区常规读写自动，关键动作审批）</span>
                   </div>
                 </SelectItem>
                 <SelectItem value="auto" className="text-xs">
                   <div className="flex items-center space-x-2">
                     <Bot className="h-3.5 w-3.5 text-emerald-500" />
-                    <span className="font-medium">Auto · 工作区自治</span>
+                    <span className="font-medium">工作区自治</span>
                     <span className="text-muted-foreground text-[11px]">（工作区内自动放行，高危脚本/外部目录仍审批）</span>
                   </div>
                 </SelectItem>
                 <SelectItem value="turbo" className="text-xs">
                   <div className="flex items-center space-x-2">
                     <Zap className="h-3.5 w-3.5 text-rose-500" />
-                    <span className="font-medium">Turbo · 极速全放行</span>
-                    <span className="text-muted-foreground text-[11px]">（跳过一般确认，仍受组织 DENY 锁约束）</span>
+                    <span className="font-medium">极速直通</span>
+                    <span className="text-muted-foreground text-[11px]">（跳过一般确认，仍受安全 DENY 锁约束）</span>
                   </div>
                 </SelectItem>
               </SelectContent>
@@ -263,7 +310,21 @@ export const NewTaskDialog: React.FC<NewTaskDialogProps> = ({
             />
           </div>
 
-          {error && <p className="text-xs text-rose-500">{error}</p>}
+          {error && (
+            <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-2.5 space-y-2">
+              <p className="text-xs text-destructive leading-relaxed">{error}</p>
+              {(errorCode === "llm_not_configured" || llmReady === false) && onOpenSettings && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 text-xs"
+                  onClick={() => { onOpenChange(false); onOpenSettings("models") }}
+                >
+                  前往「设置 → 模型服务」配置 API Key
+                </Button>
+              )}
+            </div>
+          )}
         </div>
 
         <DialogFooter>
@@ -272,12 +333,12 @@ export const NewTaskDialog: React.FC<NewTaskDialogProps> = ({
           </Button>
           <Button
             size="sm"
-            disabled={submitting || !brief.trim()}
+            disabled={submitting || !brief.trim() || llmReady === false}
             onClick={handleSubmit}
             className="gap-1.5"
           >
             <Sparkles className="h-3.5 w-3.5" />
-            {submitting ? "正在初始化智能体..." : "启动工程管道"}
+            {submitting ? "正在启动模型 Harness…" : "创建并启动 Harness 任务"}
           </Button>
         </DialogFooter>
       </DialogContent>

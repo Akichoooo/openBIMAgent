@@ -15,6 +15,8 @@ const Toaster = ({ theme = "system", ...props }: ToasterProps) => {
       className="toaster group"
       richColors
       position="top-center"
+      offset={88}
+      mobileOffset={128}
       style={
         {
           "--normal-bg": "hsl(var(--popover))",

@@ -4,6 +4,7 @@ import {
   diffCandidates,
   extractMunicipalCandidateFromReply,
   extractMunicipalProblems,
+  resolveMunicipalDisplayIr,
   hydrateSnapshotsFromState,
 } from "./municipalHelpers"
 import { parseSceneGeometry } from "./sceneGeometry"
@@ -326,5 +327,50 @@ describe("diffCandidates", () => {
     const a = { nodes: [{ node_id: "MH-1", x_m: 0.1 + 0.2 }], segments: [] }
     const b = { nodes: [{ node_id: "MH-1", x_m: 0.3 }], segments: [] }
     expect(diffCandidates(a, b)).toEqual([])
+  })
+})
+
+describe("resolveMunicipalDisplayIr fallback on failed validation", () => {
+  const candidate = {
+    nodes: [
+      { node_id: "n0", x_m: 0, y_m: 0, ground_elevation_m: 11, invert_anchor_m: 9.79 },
+      { node_id: "n1", x_m: 30, y_m: 0, ground_elevation_m: 11, invert_anchor_m: null },
+      { node_id: "n2", x_m: 60, y_m: 0, ground_elevation_m: 11, invert_anchor_m: null },
+      { node_id: "n3", x_m: 60, y_m: 20, ground_elevation_m: 11, invert_anchor_m: null },
+    ],
+    segments: [
+      { segment_id: "p0", start_node_id: "n0", end_node_id: "n1", inner_diameter_mm: 300, outer_diameter_mm: 360, diameter_mm: 300, design_slope: 0.003 },
+      { segment_id: "p1", start_node_id: "n1", end_node_id: "n2", inner_diameter_mm: 300, outer_diameter_mm: 360, diameter_mm: 300, design_slope: 0.002 },
+      { segment_id: "p2", start_node_id: "n2", end_node_id: "n3", inner_diameter_mm: 400, outer_diameter_mm: 460, diameter_mm: 400, design_slope: 0.002 },
+    ],
+    collision_context: { coverage: "complete", obstacles: [{ obstacle_id: "ob1", kind: "aabb", min_corner: { x_m: 10, y_m: 2, z_m: 10 }, max_corner: { x_m: 15, y_m: 8, z_m: 14 } }] },
+  }
+
+  it("prefers real compiled_ir when validation provides it", () => {
+    const realIr = { protocol_version: "1.1", nodes: [{ node_id: "real", position: { x_m: 1, y_m: 2, z_m: 3 } }], segments: [] }
+    const out = resolveMunicipalDisplayIr({ session_id: "s", candidate, validation: { executable: true, compiled_ir: realIr, issues: [] } } as any)
+    expect(out).not.toBeNull()
+    expect(out.nodes[0].node_id).toBe("real")
+    expect(out.preview_from_candidate).toBeUndefined()
+  })
+
+  it("falls back to full candidate preview IR when compiled_ir is null so canvas never goes blank on errors", () => {
+    const out = resolveMunicipalDisplayIr({ session_id: "s", candidate, validation: { executable: false, compiled_ir: null, issues: [{ status: "fail" }] } } as any)
+    expect(out).not.toBeNull()
+    expect(out.preview_from_candidate).toBe(true)
+    expect(out.preview_collision_context).toEqual(candidate.collision_context)
+    const parsed = parseSceneGeometry(out)
+    expect(parsed.nodes.length).toBe(4)
+    expect(parsed.pipes.length).toBe(3)
+    expect(parsed.obstacles.length).toBe(1)
+    // p0 invert start 9.79, end = 9.79 - 30 * 0.003 = 9.70 (reference invert)
+    expect(parsed.pipes[0].reference).toBe("axis")
+    expect(parsed.pipes[0].invert?.[0][2]).toBeCloseTo(9.79, 5)
+    expect(parsed.pipes[0].invert?.[1][2]).toBeCloseTo(9.70, 5)
+  })
+
+  it("returns null when neither compiled_ir nor candidate exists", () => {
+    expect(resolveMunicipalDisplayIr(null)).toBeNull()
+    expect(resolveMunicipalDisplayIr({ session_id: "s", candidate: null, validation: { compiled_ir: null } } as any)).toBeNull()
   })
 })

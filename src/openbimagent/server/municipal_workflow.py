@@ -945,6 +945,65 @@ def add_municipal_workflow(app: FastAPI) -> None:
         except RuntimeError as exc:
             raise HTTPException(503, detail=str(exc)) from exc
 
+    def record_checkpoint(sid: str, action: str, state: Any, extra: dict | None = None) -> None:
+        """把市政 Harness 关键推进节点写入会话 JSONL（custom / municipal_checkpoint）。
+
+        使「导入候选 → 锁定基线 → 修复提案 → 应用自愈 → 视觉/三视图检查 → 确认版本 → 导出交付」
+        在证据轨迹、对话时间线与审计导出中完整可查；失败不阻塞业务动作。
+        """
+        if not isinstance(state, dict):
+            return
+        safe = "".join(c for c in str(sid or "") if c.isalnum() or c in "-_")
+        if not safe:
+            return
+        labels = {
+            "import": "导入候选方案 IR",
+            "lock": "锁定当前基线版本",
+            "propose": "模型/规则生成修复提案",
+            "apply": "应用修复补丁并重新校核",
+            "visual": "三视图视觉与几何复核",
+            "auto-refine": "Harness 多轮自愈纠偏",
+            "confirm": "人工确认工程版本",
+            "export": "确认门禁通过并导出交付包",
+            "ifc-retry": "IFC 交付回执重试",
+        }
+        validation = state.get("validation") or {}
+        issues = validation.get("issues") or []
+        fail_count = sum(1 for i in issues if isinstance(i, dict) and i.get("status") == "fail")
+        unknown_count = sum(1 for i in issues if isinstance(i, dict) and i.get("status") == "unknown")
+        rev = state.get("revision")
+        title = f"{labels.get(action, action)} · r{rev}" if rev is not None else labels.get(action, action)
+        if action in ("confirm", "export") and validation.get("executable"):
+            title += "（门禁可执行）"
+        payload: dict[str, Any] = {
+            "customType": "municipal_checkpoint",
+            "action": action,
+            "title": title,
+            "revision": rev,
+            "executable": bool(validation.get("executable")),
+            "confirmed": bool(state.get("confirmation")),
+            "fail_count": fail_count,
+            "unknown_count": unknown_count,
+        }
+        if isinstance(state.get("confirmation"), dict):
+            payload["confirmed_revision"] = state["confirmation"].get("revision")
+        if action in ("export", "ifc-retry") and isinstance(state.get("delivery"), dict):
+            payload["delivery_status"] = state["delivery"].get("status")
+        if isinstance(extra, dict):
+            for k, v in extra.items():
+                if isinstance(v, (str, int, float, bool)) or v is None:
+                    payload[k] = v
+        try:
+            from openbimagent.session.schema import EventType
+            from openbimagent.session.store import SessionStore
+
+            path = _sessions_dir() / f"{safe}.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch(exist_ok=True)
+            SessionStore(path).append_new(EventType.CUSTOM, payload)
+        except Exception:  # noqa: BLE001 — 留痕失败绝不阻断工程操作
+            pass
+
     @app.get("/api/v1/municipal/vision-config", tags=["Municipal workbench"])
     def get_vision_config():
         """Expose role/provider/model/endpoint/key-presence, never key values."""
@@ -970,7 +1029,9 @@ def add_municipal_workflow(app: FastAPI) -> None:
         def import_draft(sid: str, data: dict):
             candidate = compiled_to_candidate(data.get("compiled_ir")).solver_input
             return store.save(sid, {**data, "candidate": candidate, "source": "requirement_change"})
-        return {"state": call(session_id, import_draft, body)}
+        st = call(session_id, import_draft, body)
+        record_checkpoint(session_id, "import", st)
+        return {"state": st}
 
     @app.get("/api/v1/municipal/{session_id}/preview/{view}", tags=["Municipal workbench"])
     def preview_image(session_id: str, view: str, revision: int):
@@ -1004,7 +1065,23 @@ def add_municipal_workflow(app: FastAPI) -> None:
         fn, extra = actions[action]
         result = call(session_id, fn, body, *extra)
         if action == "auto-refine" and isinstance(result, dict) and "state" in result:
-            return {"state": result["state"], "auto_refine": {k: v for k, v in result.items() if k != "state"}}
+            refine_meta = {k: v for k, v in result.items() if k != "state" and isinstance(v, (str, int, float, bool))}
+            st = result["state"]
+            record_checkpoint(session_id, action, st, refine_meta)
+            return {"state": st, "auto_refine": {k: v for k, v in result.items() if k != "state"}}
+        ckpt_extra = None
+        if action in ("propose", "apply") and isinstance(result, dict):
+            ckpt_extra = {}
+            prop = result.get("proposal") if isinstance(result.get("proposal"), dict) else None
+            if prop:
+                if isinstance(prop.get("rationale"), str):
+                    ckpt_extra["summary"] = prop["rationale"][:300]
+                patches = prop.get("patches") or prop.get("operations") or []
+                if isinstance(patches, list):
+                    ckpt_extra["patch_count"] = len(patches)
+            if result.get("applied") is not None:
+                ckpt_extra["applied"] = result.get("applied")
+        record_checkpoint(session_id, action, result, ckpt_extra)
         return {"state": result}
 
     @app.get("/api/v1/municipal/{session_id}/delivery/ifc", tags=["Municipal workbench"])

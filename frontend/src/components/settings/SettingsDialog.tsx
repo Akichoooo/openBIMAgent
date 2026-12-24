@@ -84,7 +84,7 @@ const navGroups: NavGroup[] = [
       { id: "models", label: "模型服务", icon: Cpu },
       { id: "mcp", label: "MCP 工具", icon: Cable },
       { id: "skills", label: "技能目录 (Skills)", icon: BookOpen },
-      { id: "toolset", label: "执行模式与权限", icon: Wrench },
+      { id: "toolset", label: "本地能力与工具集", icon: Wrench },
     ],
   },
   {
@@ -100,13 +100,13 @@ const navGroups: NavGroup[] = [
 
 const DEFAULT_WORKSPACE_ITEM: WorkspaceItem = {
   id: "ws-default",
-  name: "openBIMAgent",
-  path: "d:\\devloop\\workSpace\\app_codex\\GenerativeBIM\\openBIMAgent",
+  name: "当前工程根目录",
+  path: "",
   execution_mode: "agent",
-  outside_file_access: "allow",
+  outside_file_access: "ask",
   terminal_auto_exec: "ask",
-  artifact_review_policy: "proceed",
-  folders: ["d:\\devloop\\workSpace\\app_codex\\GenerativeBIM\\openBIMAgent"],
+  artifact_review_policy: "ask",
+  folders: [],
 }
 
 export const SettingsDialog: React.FC<SettingsDialogProps> = ({
@@ -119,17 +119,26 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<TabKey>((initialTab as TabKey) || "general")
   const [workspaces, setWorkspaces] = useState<WorkspaceItem[]>([])
+  const [repoRoot, setRepoRoot] = useState("")
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(null)
+
+  const fallbackWorkspace = React.useMemo<WorkspaceItem>(() => ({
+    ...DEFAULT_WORKSPACE_ITEM,
+    path: repoRoot,
+    folders: repoRoot ? [repoRoot] : [],
+  }), [repoRoot])
 
   const effectiveWorkspaces: WorkspaceItem[] = React.useMemo(() => {
     if (workspaces.length > 0) return workspaces
-    return [DEFAULT_WORKSPACE_ITEM]
-  }, [workspaces])
+    return [fallbackWorkspace]
+  }, [workspaces, fallbackWorkspace])
 
   const loadWorkspaces = async () => {
     try {
       const res = await api.listWorkspaces()
       const items = res.items || []
+      const root = (res as any).repo_root || items[0]?.path || ""
+      if (root) setRepoRoot(root)
       setWorkspaces(items)
       return { current: res.current, items }
     } catch (e) {
@@ -141,7 +150,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   React.useEffect(() => {
     if (open) {
       loadWorkspaces().then(({ current, items }) => {
-        const list = items.length > 0 ? items : [DEFAULT_WORKSPACE_ITEM]
+        const list = items.length > 0 ? items : [fallbackWorkspace]
         if (initialTab && (initialTab === "workspace" || initialTab === "project" || initialTab.startsWith("workspace:"))) {
           const parts = initialTab.split(":")
           const targetId = parts[1] || current || list[0]?.id

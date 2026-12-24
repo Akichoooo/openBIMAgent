@@ -165,21 +165,21 @@ const RULE_I18N: Record<string, { title: string; category: string; spec: string;
   "MU-HYDR-001": {
     title: "污水管网最小自净流速保证",
     category: "水力与坡度",
-    spec: "《室外排水设计标准 GB 50014-2020》§4.2.1",
+    spec: "《室外排水设计标准 GB 50014-2021》§4.2.1",
     desc: "污水重力流管道在设计充满度下最小流速不低于 0.60 m/s，防止悬浮物及泥沙沉降淤积导致管网堵塞。",
     val: "v ≥ 0.60 m/s",
   },
   "MU-HYDR-002": {
     title: "排水管道最大极限冲刷流速限制",
     category: "水力与坡度",
-    spec: "《室外排水设计标准 GB 50014-2020》§4.2.5",
+    spec: "《室外排水设计标准 GB 50014-2021》§4.2.5",
     desc: "金属管最大允许流速 7.0m/s，混凝土及塑料管不得超过 5.0m/s，防止水力剪切磨蚀管道内衬造成管体穿孔。",
     val: "v ≤ 5.00 m/s",
   },
   "MU-SLOPE-003": {
     title: "重力流管段单向连续水力坡度 (严禁倒坡)",
     category: "水力与坡度",
-    spec: "《室外排水设计标准 GB 50014-2020》§4.2.8",
+    spec: "《室外排水设计标准 GB 50014-2021》§4.2.8",
     desc: "下游检查井进水管底标高严禁高于上游出水管底标高，倒坡直接判定为致命设计缺陷。",
     val: "Slope > 0 (No Invert)",
   },
@@ -234,7 +234,7 @@ const RULE_I18N: Record<string, { title: string; category: string; spec: string;
   "MU-DROP-001": {
     title: "落差大于 1.0m 检查井跌水消能管设置",
     category: "跌水消能",
-    spec: "《室外排水设计标准 GB 50014-2020》§4.4.12",
+    spec: "《室外排水设计标准 GB 50014-2021》§4.4.12",
     desc: "支管接入主干管落差大于 1.0m 时应设跌水井，超标落差必须加设消能竖向管，防止剧烈淘刷井底与恶臭逸散。",
     val: "ΔH > 1.00 m (加跌水管)",
   },
@@ -559,7 +559,7 @@ export const RulesTab: React.FC = () => {
           <div className="flex items-center gap-2 mt-1.5 text-xs text-muted-foreground">
             <span>当前生效规范包:</span>
             <Select value={specPack} onValueChange={handleSpecPackChange}>
-              <SelectTrigger className="h-7 text-xs font-medium w-auto min-w-[320px] bg-background">
+              <SelectTrigger className="h-7 text-xs font-medium w-full sm:w-auto sm:min-w-[260px] max-w-full bg-background">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -683,7 +683,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setResConfig({ ...resConfig, minSunlightHours: parseFloat(e.target.value) || 2.0 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">h</span>
                   </div>
@@ -701,7 +701,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setResConfig({ ...resConfig, redlineSetbackM: parseFloat(e.target.value) || 5.0 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">m</span>
                   </div>
@@ -749,7 +749,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setResConfig({ ...resConfig, floorHeightM: parseFloat(e.target.value) || 3.1 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">m</span>
                   </div>
@@ -767,7 +767,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setResConfig({ ...resConfig, livingRoomClearHeightM: parseFloat(e.target.value) || 2.7 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">m</span>
                   </div>
@@ -785,7 +785,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setResConfig({ ...resConfig, kitchenClearHeightM: parseFloat(e.target.value) || 2.3 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">m</span>
                   </div>
@@ -825,7 +825,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setResConfig({ ...resConfig, maxEgressDistanceM: parseFloat(e.target.value) || 25.0 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">m</span>
                   </div>
@@ -843,7 +843,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setResConfig({ ...resConfig, stairClearWidthM: parseFloat(e.target.value) || 1.2 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">m</span>
                   </div>
@@ -891,7 +891,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setResConfig({ ...resConfig, windowToFloorRatio: parseFloat(e.target.value) || 0.25 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">Ratio</span>
                   </div>
@@ -909,7 +909,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setResConfig({ ...resConfig, insulationThicknessMm: parseFloat(e.target.value) || 80 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">mm</span>
                   </div>
@@ -957,7 +957,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setResConfig({ ...resConfig, minShearWallMm: parseFloat(e.target.value) || 200 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">mm</span>
                   </div>
@@ -975,7 +975,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setResConfig({ ...resConfig, structuralGridModuleMm: parseFloat(e.target.value) || 300 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">mm</span>
                   </div>
@@ -1068,7 +1068,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setSteelConfig({ ...steelConfig, maxDeflectionRatio: parseFloat(e.target.value) || 400 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">1/N</span>
                   </div>
@@ -1086,7 +1086,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setSteelConfig({ ...steelConfig, purlinDeflectionRatio: parseFloat(e.target.value) || 250 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">1/N</span>
                   </div>
@@ -1134,7 +1134,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setSteelConfig({ ...steelConfig, maxCompressionSlenderness: parseFloat(e.target.value) || 150 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">λ</span>
                   </div>
@@ -1152,7 +1152,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setSteelConfig({ ...steelConfig, maxTensionSlenderness: parseFloat(e.target.value) || 300 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">λ</span>
                   </div>
@@ -1197,7 +1197,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setSteelConfig({ ...steelConfig, craneClearanceM: parseFloat(e.target.value) || 0.4 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">m</span>
                   </div>
@@ -1215,7 +1215,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setSteelConfig({ ...steelConfig, craneVerticalClearanceM: parseFloat(e.target.value) || 2.2 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">m</span>
                   </div>
@@ -1260,7 +1260,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setSteelConfig({ ...steelConfig, columnFireRatingHours: parseFloat(e.target.value) || 3.0 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">h</span>
                   </div>
@@ -1278,7 +1278,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setSteelConfig({ ...steelConfig, beamFireRatingHours: parseFloat(e.target.value) || 2.0 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">h</span>
                   </div>
@@ -1326,7 +1326,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setSteelConfig({ ...steelConfig, minBoltEdgeDistanceRatio: parseFloat(e.target.value) || 1.5 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">d0</span>
                   </div>
@@ -1344,7 +1344,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setSteelConfig({ ...steelConfig, weldEnvelopeMm: parseFloat(e.target.value) || 12 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">mm</span>
                   </div>
@@ -1431,7 +1431,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setConfig({ ...config, minVelocityDrainage: parseFloat(e.target.value) || 0.6 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">m/s</span>
                   </div>
@@ -1449,7 +1449,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setConfig({ ...config, maxVelocityDrainage: parseFloat(e.target.value) || 5.0 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">m/s</span>
                   </div>
@@ -1497,7 +1497,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setConfig({ ...config, localFrostDepthM: parseFloat(e.target.value) || 0 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">m</span>
                   </div>
@@ -1515,7 +1515,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setConfig({ ...config, frostSafetyMarginM: parseFloat(e.target.value) || 0.15 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">m</span>
                   </div>
@@ -1533,7 +1533,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setConfig({ ...config, trafficRoadCoverMinM: parseFloat(e.target.value) || 0.7 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">m</span>
                   </div>
@@ -1573,7 +1573,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setConfig({ ...config, clearanceWaterSewerM: parseFloat(e.target.value) || 0.4 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">m</span>
                   </div>
@@ -1591,7 +1591,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setConfig({ ...config, clearancePowerHeatM: parseFloat(e.target.value) || 0.5 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">m</span>
                   </div>
@@ -1639,7 +1639,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setConfig({ ...config, dropManholeThresholdSewerM: parseFloat(e.target.value) || 1.0 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">m</span>
                   </div>
@@ -1657,7 +1657,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setConfig({ ...config, dropManholeThresholdRainM: parseFloat(e.target.value) || 1.5 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">m</span>
                   </div>
@@ -1702,7 +1702,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setConfig({ ...config, pipeInsulationToleranceMm: parseFloat(e.target.value) || 50 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">mm</span>
                   </div>
@@ -1720,7 +1720,7 @@ export const RulesTab: React.FC = () => {
                       onChange={(e) =>
                         setConfig({ ...config, manholeWorkingSpaceRadiusM: parseFloat(e.target.value) || 0.7 })
                       }
-                      className="w-16 h-7 text-xs font-mono text-right"
+                      className="w-24 h-7 text-xs font-mono text-right"
                     />
                     <span className="text-[10px] text-muted-foreground">m</span>
                   </div>

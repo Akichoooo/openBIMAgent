@@ -75,7 +75,8 @@ def test_chat_unconfigured_returns_422_with_hint(client: TestClient) -> None:
     assert resp.status_code == 422
     body = resp.json()
     assert body["status"] == "error"
-    assert "模型设置" in body["error"]
+    assert "模型服务" in body["error"]
+    assert body["code"] == "llm_not_configured"
 
 
 def test_chat_empty_message_rejected(client: TestClient, tmp_path: Path) -> None:

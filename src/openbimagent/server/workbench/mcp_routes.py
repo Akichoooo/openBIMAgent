@@ -106,14 +106,35 @@ def register_mcp_routes(app: FastAPI, wb: Any) -> None:
             return JSONResponse(status_code=400, content={"status": "error", "error": str(exc)})
         return JSONResponse(content={"status": "success", "host": state.to_dict()})
 
-    @app.get("/api/v1/toolset", summary="当前工具集预设与可选项（能力面收敛）", tags=["Workbench"])
+    @app.get("/api/v1/toolset", summary="当前工具集预设与可选项（能力面收敛）与本地引擎真实探测", tags=["Workbench"])
     async def get_toolset() -> dict[str, Any]:
+        import shutil
+        from pathlib import Path
+
         from openbimagent.core.toolset import TOOLSET_PRESETS, current_toolset
 
+        oscad_path = shutil.which("openscad")
+        if not oscad_path and os.name == "nt":
+            for candidate in (
+                r"C:\Program Files\OpenSCAD\openscad.exe",
+                r"C:\Program Files (x86)\OpenSCAD\openscad.exe",
+            ):
+                if Path(candidate).is_file():
+                    oscad_path = candidate
+                    break
         return {
             "status": "success",
             "current": current_toolset(),
             "presets": {k: (list(v) if v else ["*"]) for k, v in TOOLSET_PRESETS.items()},
+            "engines": {
+                "openscad": {
+                    "available": bool(oscad_path),
+                    "path": oscad_path,
+                    "fallback": "内置 Python CSG 几何内核",
+                },
+                "python_csg": {"available": True, "path": None},
+                "ifc_kernel": {"available": True, "path": None},
+            },
         }
 
     @app.put("/api/v1/toolset", summary="切换工具集预设（minimal/modeling/full；未知名 fail-closed 400）", tags=["Workbench"])

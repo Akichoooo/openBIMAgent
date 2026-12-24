@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -1150,7 +1151,7 @@ def add_runs(app: FastAPI) -> None:
             }
         )
 
-    @app.post("/api/v1/runs", summary="新建任务：后台真跑 pipeline（有界多并发；离线模板安全；归档范例反哺）", tags=["Workbench"])
+    @app.post("/api/v1/runs", summary="新建任务：模型驱动 Harness pipeline（默认需 API Key；显式 engine=offline 仅用于离线引擎测试）", tags=["Workbench"])
     async def start_run(request: dict[str, Any]) -> JSONResponse:
         brief = str(request.get("brief", "")).strip()
         if not brief:
@@ -1169,6 +1170,16 @@ def add_runs(app: FastAPI) -> None:
                 "status": "error", "code": "approval_required",
                 "error": "HTTP runs require agent mode with server-side approval gates",
             })
+        # 产品契约：默认引擎为模型驱动的 Harness；无可用 Key 时拒绝运行，绝不静默降级离线模板冒充 Agent。
+        # 仅 demo 演示模式或显式 engine="offline"（离线确定性引擎基准/单测）允许无 Key 运行。
+        engine = str(request.get("engine") or "model").strip().lower()
+        if engine not in ("model", "offline"):
+            return JSONResponse(status_code=400, content={"status": "error", "error": "engine 仅支持 model / offline"})
+        if engine != "offline" and getattr(app.state, "mode", "") != "demo":
+            from openbimagent.server.chat import _no_llm_payload, _resolve_llm
+
+            if _resolve_llm() is None:
+                return JSONResponse(status_code=422, content=_no_llm_payload())
         from openbimagent.core.permissions import get_process_permission_mode, normalize_permission_mode
 
         raw_perm = request.get("permission_mode")
@@ -1609,13 +1620,24 @@ def add_runs(app: FastAPI) -> None:
         path = _sessions_dir() / f"{safe}.jsonl"
         if not path.is_file():
             return JSONResponse(status_code=404, content={"status": "error", "error": f"会话不存在: {safe}"})
-        try:
+
+        def _read_chain() -> list[dict[str, Any]]:
             from openbimagent.session.store import SessionStore
 
-            chain = SessionStore(path).get_event_chain()
-            events = [ev.model_dump(mode="json") for ev in chain]
+            # 返回该会话落盘的全部事件（按时间稳定正序），而非只回溯 _head 所在单链：
+            # 分支写入、门禁 checkpoint 与并行工具事件不在 head 单链上，走单链会漏成 0 事件。
+            items = SessionStore(path).load()
+            indexed = list(enumerate(items))
+            indexed.sort(key=lambda pair: (str(getattr(pair[1], "timestamp", "") or ""), pair[0]))
+            return [ev.model_dump(mode="json") for _, ev in indexed]
+
+        try:
+            # 移出主 event loop，避免 JSONL 磁盘读取阻塞 3D 实时渲染与 SSE
+            events = await asyncio.to_thread(_read_chain)
         except OSError as exc:
             return JSONResponse(status_code=500, content={"status": "error", "error": f"读取失败: {exc}"})
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"status": "error", "error": f"事件解析失败: {exc}"})
         return JSONResponse(content={"status": "success", "session_id": safe, "events": events[-max(1, min(tail, 1000)):]})
 
     @app.delete("/api/v1/sessions/{session_id}", summary="删除会话（JSONL + index 条目 + FTS 索引行一致性清理；运行中 409）", tags=["Workbench"])
@@ -1680,9 +1702,15 @@ def add_runs(app: FastAPI) -> None:
                 run = _runs.get(safe)
                 return bool(run and run.get("active"))
 
+        # follow=1：工作台会话常驻订阅模式（普通 chat / 市政门禁不经过 /runs，同样持续跟随 JSONL，
+        # 直至 SESSION_SSE_MAX_LIFETIME_S 寿命上限后 drain 关闭，由 EventSource 凭 Last-Event-ID 续接）。
+        # 默认不带 follow：保留原有「跟随单次 run、run 结束自动关流」语义。
+        persistent_watch = request.query_params.get("follow") == "1"
+        follow_active = (lambda: True) if persistent_watch else _is_active
+
         async def _guarded_follow() -> Any:
             try:
-                async for frame in follow_session_jsonl(path, start_offset=start_offset, is_active=_is_active):
+                async for frame in follow_session_jsonl(path, start_offset=start_offset, is_active=follow_active):
                     yield frame
             finally:
                 _session_sse_budget.release()

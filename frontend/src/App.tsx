@@ -10,6 +10,7 @@ import {
   findFocusPointForIds,
   buildPreviewIrFromPatches,
   buildIrFromCandidate,
+  resolveMunicipalDisplayIr,
   hydrateSnapshotsFromState,
   diffCandidates,
   type MunicipalProblemItem,
@@ -50,10 +51,25 @@ const AuditDialog = React.lazy(() =>
   import("@/components/chat/AuditDialog").then((m) => ({ default: m.AuditDialog }))
 )
 
+const VALID_VIEW_MODES: WorkspaceViewMode[] = ["3d", "plan", "prof", "compare", "trace", "review"]
+
+function readHashRoute(): { sessionId: string | null; viewMode: WorkspaceViewMode | null } {
+  if (typeof window === "undefined") return { sessionId: null, viewMode: null }
+  const raw = window.location.hash.replace(/^#/, "")
+  if (!raw) return { sessionId: null, viewMode: null }
+  const params = new URLSearchParams(raw)
+  const s = params.get("s") || raw.trim() || null
+  const vRaw = params.get("v") as WorkspaceViewMode | null
+  return {
+    sessionId: s,
+    viewMode: vRaw && VALID_VIEW_MODES.includes(vRaw) ? vRaw : null,
+  }
+}
+
 export default function App() {
-  const [currentSessionId, setCurrentSessionId] = useState<string | null>(null)
+  const [currentSessionId, setCurrentSessionId] = useState<string | null>(() => readHashRoute().sessionId)
   const [currentSession, setCurrentSession] = useState<SessionItem | null>(null)
-  const [viewMode, setViewMode] = useState<WorkspaceViewMode>("3d")
+  const [viewMode, setViewMode] = useState<WorkspaceViewMode>(() => readHashRoute().viewMode || "3d")
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsTab, setSettingsTab] = useState<string>("appearance")
   const [settingsModel, setSettingsModel] = useState<string | undefined>(undefined)
@@ -63,6 +79,7 @@ export default function App() {
     running: false,
     currentModel: "",
     pendingApprovals: 0,
+    pendingQuestions: 0,
   })
 
   // 右侧浮动对话卡片折叠与全宽对话聚焦切换
@@ -151,6 +168,8 @@ export default function App() {
   const [compactLabels, setCompactLabels] = useState(true)
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [isLgScreen, setIsLgScreen] = useState(() => (typeof window !== "undefined" ? window.innerWidth >= 1024 : true))
+  const [isXlScreen, setIsXlScreen] = useState(() => (typeof window !== "undefined" ? window.innerWidth >= 1280 : true))
+  const [isReviewSplitScreen, setIsReviewSplitScreen] = useState(() => (typeof window !== "undefined" ? window.innerWidth >= 1440 : true))
   // 版本快照：只记录本会话真实出现过的 revision，用于纠偏前后对比
   const [snapshotBook, setSnapshotBook] = useState<{ sessionId: string | null; revisions: Record<number, RevisionSnapshot> }>({
     sessionId: null,
@@ -194,6 +213,8 @@ export default function App() {
     const narrow = window.matchMedia("(max-width: 1023px)")
     const adapt = () => {
       setIsLgScreen(!narrow.matches)
+      setIsXlScreen(window.innerWidth >= 1280)
+      setIsReviewSplitScreen(window.innerWidth >= 1440)
       if (narrow.matches) {
         setShowRightChat(false)
       } else {
@@ -203,7 +224,11 @@ export default function App() {
     }
     adapt()
     narrow.addEventListener("change", adapt)
-    return () => narrow.removeEventListener("change", adapt)
+    window.addEventListener("resize", adapt)
+    return () => {
+      narrow.removeEventListener("change", adapt)
+      window.removeEventListener("resize", adapt)
+    }
   }, [])
   const sessionIr = irSessionId === currentSessionId ? irData : null
   const displayedIr = municipalModel?.sessionId === currentSessionId ? municipalModel.ir : sessionIr
@@ -295,20 +320,16 @@ export default function App() {
   const beforeIr = useMemo(() => irOfSnapshot(beforeSnap), [irOfSnapshot, beforeSnap])
   const afterIr = useMemo(() => irOfSnapshot(afterSnap), [irOfSnapshot, afterSnap])
 
-  // 画布右侧被浮动对话卡遮挡的宽度：3D 相机与 2D 画布都按可见区居中，标签不再被盖住
-  const canvasInset = isLgScreen && showRightChat && !chatFocusMode ? chatWidth + 24 : 0
+  // 画布右侧被浮动对话卡遮挡的宽度：仅 ≥1280 宽屏让位，中小屏对话卡悬浮覆盖不挤压画布主体
+  const canvasInset = isXlScreen && showRightChat && !chatFocusMode ? chatWidth + 24 : 0
 
   const applyExternalMunicipalState = useCallback((next: MunicipalState, broadcast = false) => {
     if (!next?.session_id || next.session_id !== currentSessionIdRef.current) return
     setMunicipalState(next)
     recordLiveSnapshot(next)
     setPreviewPatches(null)
-    if (next.validation?.compiled_ir) {
-      setMunicipalModel({
-        sessionId: next.session_id,
-        ir: { ...next.validation.compiled_ir, preview_collision_context: next.candidate?.collision_context },
-      })
-    }
+    const nextDisplayIr = resolveMunicipalDisplayIr(next)
+    setMunicipalModel(nextDisplayIr ? { sessionId: next.session_id, ir: nextDisplayIr } : null)
     if (broadcast) {
       emit("municipal-external-state", { sessionId: next.session_id, state: next })
     }
@@ -351,12 +372,8 @@ export default function App() {
         if (res?.state) {
           setMunicipalState(res.state)
           recordLiveSnapshot(res.state)
-          if (res.state.validation?.compiled_ir) {
-            setMunicipalModel({
-              sessionId: res.state.session_id,
-              ir: { ...res.state.validation.compiled_ir, preview_collision_context: res.state.candidate?.collision_context },
-            })
-          }
+          const loadedIr = resolveMunicipalDisplayIr(res.state)
+          setMunicipalModel(loadedIr ? { sessionId: sid, ir: loadedIr } : null)
         } else {
           setMunicipalState(null)
         }
@@ -620,14 +637,16 @@ export default function App() {
     setCtxUsage((prev) => (prev.used === used && prev.ctx === ctx ? prev : { used, ctx }))
   }, [])
   const handleStatusChange = useCallback(
-    (next: { running: boolean; currentModel: string; pendingApprovals: number }) => {
-      setAgentStatus((prev) =>
-        prev.running === next.running &&
-        prev.currentModel === next.currentModel &&
-        prev.pendingApprovals === next.pendingApprovals
+    (next: { running: boolean; currentModel: string; pendingApprovals: number; pendingQuestions?: number }) => {
+      setAgentStatus((prev) => {
+        const nextQ = next.pendingQuestions ?? prev.pendingQuestions
+        return prev.running === next.running &&
+          prev.currentModel === next.currentModel &&
+          prev.pendingApprovals === next.pendingApprovals &&
+          prev.pendingQuestions === nextQ
           ? prev
-          : next
-      )
+          : { running: next.running, currentModel: next.currentModel, pendingApprovals: next.pendingApprovals, pendingQuestions: nextQ }
+      })
     },
     []
   )
@@ -678,13 +697,19 @@ export default function App() {
     }
   }, [])
 
-  // Load initial session if available
+  // Load initial session if available (URL hash 指定的会话优先，不被默认首会话覆盖)
   useEffect(() => {
     const init = async () => {
       try {
         const sessions = await api.listSessions()
         const active = sessions.filter((s) => !s.archived)
-        if (active.length > 0 && !currentSessionIdRef.current) {
+        const hashSid = readHashRoute().sessionId
+        if (hashSid && active.some((s) => s.session_id === hashSid)) {
+          const found = active.find((s) => s.session_id === hashSid)!
+          setCurrentSessionId(found.session_id)
+          currentSessionIdRef.current = found.session_id
+          setCurrentSession(found)
+        } else if (active.length > 0 && !currentSessionIdRef.current) {
           setCurrentSessionId(active[0].session_id)
           setCurrentSession(active[0])
         }
@@ -693,6 +718,33 @@ export default function App() {
       }
     }
     init()
+  }, [])
+
+  // 路由状态同步到 URL hash（#s=<sessionId>&v=<viewMode>），刷新/分享链接后可复原现场
+  useEffect(() => {
+    const params = new URLSearchParams()
+    if (currentSessionId) params.set("s", currentSessionId)
+    params.set("v", viewMode)
+    const nextHash = `#${params.toString()}`
+    if (window.location.hash !== nextHash) {
+      try { window.history.replaceState(null, "", nextHash) } catch {}
+    }
+  }, [currentSessionId, viewMode])
+
+  useEffect(() => {
+    const onHashChange = () => {
+      const route = readHashRoute()
+      if (route.sessionId && route.sessionId !== currentSessionIdRef.current) {
+        setCurrentSessionId(route.sessionId)
+        currentSessionIdRef.current = route.sessionId
+      }
+      if (route.viewMode) {
+        setViewMode(route.viewMode)
+        setChatFocusMode(false)
+      }
+    }
+    window.addEventListener("hashchange", onHashChange)
+    return () => window.removeEventListener("hashchange", onHashChange)
   }, [])
 
   // When currentSessionId changes, update currentSession object
@@ -838,16 +890,19 @@ export default function App() {
   }, [sessionEvents])
 
 
-  // Global keyboard shortcuts (⌘K 新建工程任务, ⌘P 命令面板, ⌘, 设置)
+  // Global keyboard shortcuts（Windows 优先：Ctrl+K 新建 Harness 任务，Ctrl+/ 或 Ctrl+Shift+K 命令面板，Ctrl+, 设置）
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      if (!(e.metaKey || e.ctrlKey)) return
+      const key = e.key.toLowerCase()
+      if (key === "k" && !e.shiftKey) {
         e.preventDefault()
+        window.dispatchEvent(new Event("wb-close-session-popover"))
         setNewTaskOpen(true)
-      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "p") {
+      } else if (key === "/" || key === "p" || (key === "k" && e.shiftKey)) {
         e.preventDefault()
         setPaletteOpen((o) => !o)
-      } else if ((e.metaKey || e.ctrlKey) && e.key === ",") {
+      } else if (key === ",") {
         e.preventDefault()
         handleOpenSettings("general")
       }
@@ -975,8 +1030,8 @@ export default function App() {
       { v: "trace" as const, l: "视图:证据轨迹" },
       { v: "review" as const, l: "视图:复核与导出" },
     ].map((x) => ({ group: "导航", label: x.l, hint: "切换视图", run: () => { setChatFocusMode(false); setViewMode(x.v) } }))),
-    { group: "导航", label: "打开设置", hint: "⌘,", run: () => handleOpenSettings("appearance") },
-    { group: "导航", label: "新建工程任务", hint: "⌘K", run: () => setNewTaskOpen(true) },
+    { group: "导航", label: "打开设置", hint: "Ctrl+,", run: () => handleOpenSettings("appearance") },
+    { group: "导航", label: "新建 Harness 工程任务", hint: "Ctrl+K", run: () => setNewTaskOpen(true) },
     ...paletteSessions.map((s: any) => ({
       id: `session:${s.session_id}`,
       group: "会话",
@@ -1044,6 +1099,7 @@ export default function App() {
         autoRefining={autoRefining}
         agentRunning={agentStatus.running}
         pendingApprovals={agentStatus.pendingApprovals}
+        pendingQuestions={agentStatus.pendingQuestions}
         currentModel={agentStatus.currentModel}
       />
 
@@ -1079,8 +1135,8 @@ export default function App() {
             <>
               {viewMode === "trace" ? (
                 <div
-                  style={isLgScreen && showRightChat ? { paddingRight: chatWidth + 24 } : undefined}
-                  className="h-full w-full pt-28 lg:pt-16 overflow-y-auto px-4 pb-64 transition-[padding] duration-150"
+                  style={isXlScreen && showRightChat ? { paddingRight: chatWidth + 24 } : undefined}
+                  className="h-full w-full pt-28 xl:pt-16 overflow-y-auto px-4 pb-64 transition-[padding] duration-150"
                 >
                   <Suspense fallback={<div className="p-6 text-xs text-muted-foreground">正在加载证据轨迹...</div>}>
                     <TraceTimeline sessionId={currentSessionId} eventsVersion={sessionEvents.length} />
@@ -1214,7 +1270,7 @@ export default function App() {
                           onClick={() => setNewTaskOpen(true)}
                           className="px-3 py-1.5 rounded-lg border border-border bg-background/95 text-xs font-medium hover:bg-muted cursor-pointer"
                         >
-                          启动求解（新建任务 ⌘K）
+                          启动 Harness 任务（Ctrl+K）
                         </button>
                         <button
                           type="button"
@@ -1232,7 +1288,7 @@ export default function App() {
               {/* 第五 Tab：Master-Detail 复核与导出控制台 */}
               {(!currentSession?.playbook || hasStructuredWorkbench(currentSession.playbook)) ? (
                 <div
-                  style={viewMode === "review" && isLgScreen && showRightChat ? { paddingRight: chatWidth + 20 } : undefined}
+                  style={viewMode === "review" && isReviewSplitScreen && showRightChat ? { paddingRight: chatWidth + 20 } : undefined}
                   className={viewMode === "review" ? "absolute inset-0 z-10 bg-background flex flex-col min-h-0 transition-[padding] duration-150" : "hidden"}
                 >
                   <MunicipalWorkbench
@@ -1253,7 +1309,7 @@ export default function App() {
                 </div>
               ) : viewMode === "review" ? (
                 <div
-                  style={isLgScreen && showRightChat ? { paddingRight: chatWidth + 20 } : undefined}
+                  style={isReviewSplitScreen && showRightChat ? { paddingRight: chatWidth + 20 } : undefined}
                   className="absolute inset-0 z-10 bg-background flex items-center justify-center p-6 pt-24 transition-[padding] duration-150"
                 >
                   <div className="max-w-md rounded-2xl border border-border bg-card/80 p-6 text-center space-y-3 shadow-sm">
@@ -1411,6 +1467,7 @@ export default function App() {
         open={newTaskOpen}
         onOpenChange={setNewTaskOpen}
         onTaskStarted={handleTaskStarted}
+        onOpenSettings={(tab) => handleOpenSettings(tab || "models")}
       />
 
       {/* ⌘P 全局命令面板(命令/导航/会话三组) */}

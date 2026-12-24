@@ -15,6 +15,10 @@ import {
   Award,
   FileCode,
   Activity,
+  ShieldCheck,
+  HelpCircle,
+  AlertTriangle,
+  RefreshCw,
   type LucideIcon,
 } from "lucide-react"
 
@@ -36,14 +40,23 @@ function eventMeta(ev: SessionEvent): EventMeta {
   const p = ev.payload || {}
   const ct = p.customType
   if (ev.type === "message") {
+    if (p.is_error) {
+      return { icon: AlertTriangle, color: "text-rose-500", ring: "border-rose-500/50 bg-rose-500/10", label: "运行异常（已留痕）" }
+    }
     return p.role === "user"
       ? { icon: MessageSquare, color: "text-sky-500", ring: "border-sky-500/40 bg-sky-500/10", label: "用户指令" }
-      : { icon: Bot, color: "text-primary", ring: "border-primary/40 bg-primary/10", label: "智能体回复" }
+      : { icon: Bot, color: "text-primary", ring: "border-primary/40 bg-primary/10", label: "模型回复" }
   }
   if (ev.type === "tool_call") {
-    return { icon: Wrench, color: "text-violet-500", ring: "border-violet-500/40 bg-violet-500/10", label: p.toolName || "工具调用" }
+    return { icon: Wrench, color: "text-violet-500", ring: "border-violet-500/40 bg-violet-500/10", label: `工具：${p.toolName || "调用"}` }
   }
   switch (ct) {
+    case "municipal_checkpoint":
+      return { icon: ShieldCheck, color: "text-emerald-500", ring: "border-emerald-500/40 bg-emerald-500/10", label: "工程门禁节点" }
+    case "interactive_question":
+      return { icon: HelpCircle, color: "text-amber-500", ring: "border-amber-500/40 bg-amber-500/10", label: "智能体追问" }
+    case "interactive_answer":
+      return { icon: CheckCircle2, color: "text-emerald-500", ring: "border-emerald-500/40 bg-emerald-500/10", label: "人工答复" }
     case "artifact_committed":
       return { icon: Package, color: "text-emerald-500", ring: "border-emerald-500/40 bg-emerald-500/10", label: "工件提交" }
     case "score":
@@ -64,22 +77,56 @@ function eventMeta(ev: SessionEvent): EventMeta {
     case "subagent_failed":
     case "subagent_cancelled":
       return { icon: XCircle, color: "text-rose-500", ring: "border-rose-500/40 bg-rose-500/10", label: "子代理失败" }
-    default:
-      return { icon: Activity, color: "text-muted-foreground", ring: "border-border bg-muted/30", label: ct || "事件" }
+    default: {
+      const zhMap: Record<string, string> = {
+        llm_planner: "模型规划",
+        domain_gate: "确定性规则校核",
+        critic_review: "Critic 评审",
+        context_compact: "上下文压缩",
+        mode_set: "切换执行模式",
+        plan_update: "计划更新",
+      }
+      return { icon: Activity, color: "text-muted-foreground", ring: "border-border bg-muted/30", label: (ct && zhMap[ct]) || ct || "事件" }
+    }
   }
+}
+
+function asSafeText(v: any): string {
+  if (v == null) return ""
+  return typeof v === "string" ? v : JSON.stringify(v)
 }
 
 // 事件详情（防御式访问 payload；工件显示 sha256 短链，评分显示六维）
 function eventDetail(ev: SessionEvent): React.ReactNode {
   const p = ev.payload || {}
   if (ev.type === "message") {
-    return <span className="line-clamp-2 whitespace-pre-wrap">{p.content}</span>
+    return <span className={`line-clamp-3 whitespace-pre-wrap ${p.is_error ? "text-rose-600 dark:text-rose-400" : ""}`}>{asSafeText(p.content)}</span>
   }
   if (ev.type === "tool_call") {
     const preview = p.result_ui_view || p.result_llm_view || p.args_summary
     return preview ? (
-      <span className="font-mono text-[10px] line-clamp-2">{preview}</span>
+      <span className="font-mono text-[10px] line-clamp-2">{asSafeText(preview)}</span>
     ) : null
+  }
+  if (p.customType === "municipal_checkpoint") {
+    return (
+      <div className="space-y-1">
+        <div className="text-xs font-medium text-foreground">{p.title || "工程状态更新"}</div>
+        <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+          {p.revision != null && <Badge variant="outline" className="text-[10px] px-1.5 py-0">r{p.revision}</Badge>}
+          {p.executable != null && (
+            <span className={p.executable ? "text-emerald-600 dark:text-emerald-400" : "text-amber-600 dark:text-amber-400"}>
+              门禁{p.executable ? "可执行" : "未通过"}
+            </span>
+          )}
+          {p.confirmed != null && <span className="text-muted-foreground">· {p.confirmed ? "已人工确认" : "待人工确认"}</span>}
+          {p.fail_count > 0 && <span className="text-rose-500">· 冲突 {p.fail_count}</span>}
+          {p.unknown_count > 0 && <span className="text-amber-500">· 待补充 {p.unknown_count}</span>}
+          {p.patch_count > 0 && <span className="text-sky-600 dark:text-sky-400">· 补丁 {p.patch_count} 处</span>}
+        </div>
+        {p.summary && <p className="text-[11px] text-muted-foreground line-clamp-2">{String(p.summary)}</p>}
+      </div>
+    )
   }
   if (p.customType === "artifact_committed" && p.artifact) {
     const a = p.artifact
@@ -144,6 +191,7 @@ function EmptyHint({ text, sub }: { text: string; sub?: string }) {
 export const TraceTimeline: React.FC<TraceTimelineProps> = ({ sessionId, eventsVersion }) => {
   const [events, setEvents] = useState<SessionEvent[]>([])
   const [loading, setLoading] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const lastFetchRef = React.useRef(0)
 
   const fetchEvents = React.useCallback(() => {
@@ -151,20 +199,22 @@ export const TraceTimeline: React.FC<TraceTimelineProps> = ({ sessionId, eventsV
     lastFetchRef.current = Date.now()
     api
       .getSessionEvents(sessionId, 500)
-      .then((evs) => setEvents(evs))
-      .catch(() => {})
+      .then((evs) => { setEvents(evs); setLoadError(null) })
+      .catch((e: any) => setLoadError(e?.message || "加载证据轨迹失败"))
   }, [sessionId])
 
   useEffect(() => {
     if (!sessionId) {
       setEvents([])
+      setLoadError(null)
       return
     }
     setLoading(true)
+    setLoadError(null)
     api
       .getSessionEvents(sessionId, 500)
-      .then((evs) => setEvents(evs))
-      .catch(() => setEvents([]))
+      .then((evs) => { setEvents(evs); setLoadError(null) })
+      .catch((e: any) => { setEvents([]); setLoadError(e?.message || "加载证据轨迹失败") })
       .finally(() => setLoading(false))
   }, [sessionId])
 
@@ -182,17 +232,39 @@ export const TraceTimeline: React.FC<TraceTimelineProps> = ({ sessionId, eventsV
       <div className="max-w-3xl mx-auto p-4">
         {/* 标题条 */}
         <div className="flex items-center justify-between mb-4">
-          <div className="flex items-center gap-2">
-            <FileCode className="h-4 w-4 text-primary" />
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <FileCode className="h-4 w-4 text-primary shrink-0" />
             <span className="text-sm font-semibold text-foreground">证据链 / 执行轨迹</span>
-            <span className="text-[10px] text-muted-foreground/70 font-mono">
-              session JSONL 事件树 · 全程可审计
+            <span className="text-[11px] text-muted-foreground">
+              指令 → 规划 → 工具 → 门禁校核 → 人工确认 → 交付，全程留痕
             </span>
           </div>
-          <Badge variant="secondary" className="text-[10px] font-mono shrink-0">
-            {events.length} 事件
-          </Badge>
+          <div className="flex items-center gap-2 shrink-0">
+            {sessionId && (
+              <button
+                type="button"
+                onClick={() => fetchEvents()}
+                className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground px-2 py-1 rounded-md border border-border hover:bg-muted transition-colors"
+                title="手动刷新证据轨迹"
+              >
+                <RefreshCw className="h-3 w-3" />
+                刷新
+              </button>
+            )}
+            <Badge variant="secondary" className="text-[10px] font-mono shrink-0">
+              {events.length} 事件
+            </Badge>
+          </div>
         </div>
+
+        {loadError && sessionId && (
+          <div className="mb-4 rounded-lg border border-destructive/40 bg-destructive/10 p-3 flex items-center justify-between gap-3 text-xs text-destructive">
+            <span>证据轨迹加载失败：{loadError}</span>
+            <button type="button" onClick={fetchEvents} className="px-2.5 py-1 rounded border border-destructive/40 hover:bg-destructive/10 shrink-0">
+              重试
+            </button>
+          </div>
+        )}
 
         {!sessionId ? (
           <EmptyHint text="未选择会话" />
@@ -219,8 +291,13 @@ export const TraceTimeline: React.FC<TraceTimelineProps> = ({ sessionId, eventsV
                     <div className="flex-1 min-w-0 rounded-lg border border-border/60 bg-card/40 px-3 py-2">
                       <div className="flex items-center justify-between gap-2 mb-0.5">
                         <span className={`text-[11px] font-medium truncate ${meta.color}`}>{meta.label}</span>
-                        <span className="text-[9px] font-mono text-muted-foreground/60 shrink-0">
-                          {ev.created_at ? new Date(ev.created_at).toLocaleTimeString() : ""}
+                        <span className="text-[10px] font-mono text-muted-foreground/60 shrink-0">
+                          {(() => {
+                            const ts = ev.created_at || ev.timestamp
+                            if (!ts) return ""
+                            const d = new Date(ts)
+                            return Number.isNaN(d.getTime()) ? "" : d.toLocaleTimeString()
+                          })()}
                         </span>
                       </div>
                       {detail && (

@@ -123,8 +123,8 @@ export const ModelPicker: React.FC<Props> = ({
       }
     }
 
-    // 如果当前选中的模型不在列表中且已有模型库，提供兜底显示
-    if (currentModel && currentModel !== "未配置模型" && seen.size > 0 && !seen.has(currentModel)) {
+    // 如果当前选中的模型不在列表中（例如基线 TOML 生效但无自定义供应商），提供兜底显示
+    if (currentModel && currentModel !== "未配置模型" && !seen.has(currentModel)) {
       list.unshift({
         id: currentModel,
         name: currentModel,
@@ -171,20 +171,39 @@ export const ModelPicker: React.FC<Props> = ({
     }
   }, [allModels, activeDetailModelId, currentModel])
 
+  const isModelReady = typeof modelsData?.llm_ready === "boolean"
+    ? modelsData.llm_ready
+    : (typeof modelsData?.baseline?.llm_ready === "boolean"
+        ? modelsData.baseline.llm_ready
+        : (allModels.length > 0 && (modelsData?.providers || []).some((p) => p.enabled !== false && (p.key_set || p.api_key))))
+
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
-        {/* 单胶囊只显示模型名称与思考图标 */}
         <button
           type="button"
-          className="flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-muted/70 border border-border/60 transition-all shadow-xs group cursor-pointer"
-          title={allModels.length === 0 ? "未配置模型供应商 (点击接入)" : `当前模型: ${currentModel || allModels[0]?.name || "选择模型"}`}
+          onClick={() => {
+            if (!isModelReady) {
+              setOpen(false)
+              onOpenSettings?.("models")
+            }
+          }}
+          className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium transition-all shadow-xs group cursor-pointer border max-w-[136px] min-w-0 shrink ${
+            isModelReady
+              ? "text-muted-foreground hover:text-foreground hover:bg-muted/70 border-border/60"
+              : "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/60 hover:bg-amber-500/25"
+          }`}
+          title={isModelReady ? `当前模型: ${currentModel || allModels[0]?.name || "选择模型"}` : "未配置模型 API Key：Harness 需要真实模型驱动，点击前往「模型服务」配置"}
         >
-          <Brain className={`h-3.5 w-3.5 shrink-0 ${allModels.length === 0 ? "text-neutral-400" : "text-primary"}`} />
-          <span className={`truncate max-w-[130px] ${allModels.length === 0 ? "text-neutral-400 italic font-normal" : "text-foreground font-medium"}`}>
-            {allModels.length > 0 ? (currentModel || allModels[0]?.name || "选择模型") : "未配置模型"}
+          <Brain className={`h-3.5 w-3.5 shrink-0 ${isModelReady ? "text-primary" : "text-amber-500"}`} />
+          <span className={`truncate max-w-[92px] ${isModelReady ? "text-foreground font-medium" : "text-amber-700 dark:text-amber-300 font-semibold"}`}>
+            {isModelReady ? (currentModel || allModels[0]?.name || "选择模型") : "未配置模型 Key"}
           </span>
-          <ChevronDown className="h-3 w-3 opacity-60 group-hover:opacity-100 transition-opacity" />
+          {isModelReady ? (
+            <ChevronDown className="h-3 w-3 opacity-60 group-hover:opacity-100 transition-opacity" />
+          ) : (
+            <Settings className="h-3 w-3" />
+          )}
         </button>
       </PopoverTrigger>
 
@@ -192,10 +211,10 @@ export const ModelPicker: React.FC<Props> = ({
         align="end"
         side="top"
         sideOffset={8}
-        className="w-[580px] p-0 overflow-hidden shadow-2xl border border-border/80 rounded-2xl flex divide-x divide-border/60 bg-popover text-popover-foreground z-50"
+        className="w-[min(580px,calc(100vw-24px))] max-h-[80vh] p-0 overflow-hidden shadow-2xl border border-border/80 rounded-2xl flex flex-col sm:flex-row divide-y sm:divide-y-0 sm:divide-x divide-border/60 bg-popover text-popover-foreground z-50"
       >
         {/* 左侧列：已配置大模型列表 */}
-        <div className="w-[250px] shrink-0 flex flex-col h-[380px] bg-muted/20">
+        <div className="w-full sm:w-[250px] shrink-0 flex flex-col h-[200px] sm:h-[380px] bg-muted/20">
           {/* 搜索框 */}
           <div className="p-2.5 border-b border-border/50">
             <div className="relative">
@@ -280,7 +299,7 @@ export const ModelPicker: React.FC<Props> = ({
         </div>
 
         {/* 右侧列：模型真实规格与参数配置 */}
-        <div className="flex-1 flex flex-col h-[380px] bg-background p-5 justify-between overflow-y-auto min-h-0">
+        <div className="flex-1 flex flex-col h-auto sm:h-[380px] bg-background p-4 sm:p-5 justify-between overflow-y-auto min-h-0">
           <div className="space-y-4">
             {/* 顶部标题与所属供应商 */}
             <div className="space-y-1">

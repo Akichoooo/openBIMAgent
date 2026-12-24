@@ -26,6 +26,7 @@ import {
   Loader2,
   AlertTriangle,
   GitCompareArrows,
+  Plus,
 } from "lucide-react"
 import { toast } from "sonner"
 
@@ -66,6 +67,7 @@ export interface FloatingTopChromeProps {
   autoRefining?: boolean
   agentRunning?: boolean
   pendingApprovals?: number
+  pendingQuestions?: number
   currentModel?: string
   /** 可对比的版本快照数量：为 0 时对比页签给出不可对比的如实提示 */
   snapshotCount?: number
@@ -99,6 +101,7 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
   autoRefining = false,
   agentRunning = false,
   pendingApprovals = 0,
+  pendingQuestions = 0,
   currentModel = "",
   snapshotCount = 0,
 }) => {
@@ -120,6 +123,19 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
     setSessionMenuOpen(false)
     onSelectSession(sid)
   }
+
+  useEffect(() => {
+    const close = () => setSessionMenuOpen(false)
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setSessionMenuOpen(false)
+    }
+    window.addEventListener("wb-close-session-popover", close)
+    window.addEventListener("keydown", onKey)
+    return () => {
+      window.removeEventListener("wb-close-session-popover", close)
+      window.removeEventListener("keydown", onKey)
+    }
+  }, [])
 
   // 模式只有一个来源：后端全局工具集预设（不再读会话 mode 字段，避免与权限模式混淆）
   const activeMode = toolsetPreset || "modeling"
@@ -176,7 +192,7 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
       ? "bg-rose-500/15 text-rose-600 dark:text-rose-400"
       : "bg-muted text-muted-foreground"
 
-  const capsuleBase = "rounded-full border border-border/80 bg-background/95 backdrop-blur-md shadow-sm"
+  const capsuleBase = "rounded-full border border-border bg-background shadow-sm"
 
   return (
     <>
@@ -184,8 +200,20 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
         {/* TOP-LEFT FLOATING CAPSULE (Brand + Session Popover + Mode + Discipline) */}
         <div className="relative flex items-center shrink-0 min-w-0">
           <div className={`pointer-events-auto flex items-center gap-1 px-2 py-1 text-xs ${capsuleBase}`}>
-            <span className="font-bold tracking-tight pl-1 pr-1 select-none hidden xl:inline">openBIMAgent</span>
-            <span className="font-bold tracking-tight pl-1 pr-1 select-none xl:hidden">openBIM</span>
+            <span className="font-bold tracking-tight pl-1 pr-1 select-none hidden md:inline">
+              openBIM<span className="text-primary">Agent</span>
+            </span>
+            <span className="font-bold tracking-tight pl-1 select-none md:hidden">BIM</span>
+            <button
+              type="button"
+              aria-label="新建任务"
+              onClick={() => { setSessionMenuOpen(false); onNewChat() }}
+              title="新建 Harness 工程任务 (Ctrl+K)"
+              className="flex items-center gap-1 px-2 py-1 rounded-full text-primary hover:bg-primary/10 font-medium transition-colors cursor-pointer"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span className="hidden 2xl:inline">新建任务</span>
+            </button>
             <span className="h-3.5 w-px bg-border" />
             <button
               type="button"
@@ -193,22 +221,22 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
               className="flex items-center gap-1 px-2 py-0.5 rounded-full hover:bg-muted font-medium max-w-[110px] xl:max-w-[150px] transition-colors"
               title="切换工作区 / 会话列表"
             >
-              <span className="truncate">{activeSessionTitle || "未选择会话"}</span>
+              <span className="truncate">{activeSessionTitle || "选择会话"}</span>
               <ChevronDown className="h-3 w-3 shrink-0 text-muted-foreground" />
             </button>
 
             <span className="h-3.5 w-px bg-border hidden sm:block" />
 
-            {/* 工具集预设（全局） */}
+            {/* 工具集预设（全局工具挂载范围，非权限） */}
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <button
                   type="button"
-                  className="hidden sm:flex items-center gap-1 px-2 py-0.5 rounded-full bg-primary/10 text-primary text-[11px] font-medium hover:bg-primary/15 transition-colors"
-                  title="切换工具集预设（全局生效，非权限模式）"
+                  className="hidden sm:flex items-center gap-1 px-2 py-0.5 rounded-full bg-muted/80 text-muted-foreground hover:text-foreground hover:bg-muted text-[11px] font-medium transition-colors"
+                  title="切换 Agent 工具集预设（控制模型可用工具范围，非审批权限）"
                 >
                   <activeModeDef.icon className="h-3 w-3" />
-                  <span>{activeModeDef.label}</span>
+                  <span>工具集 · {activeModeDef.label}</span>
                 </button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="start" className="w-56 p-1 text-xs">
@@ -221,7 +249,7 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
                       api.setToolset(m.id)
                         .then(() => {
                           emit("wb-toolset-change", { preset: m.id })
-                          toast.success(`已切换工具集：${m.label}`)
+                          toast.success(`已切换工具集预设：${m.label}`)
                         })
                         .catch((err: any) => {
                           setToolsetPreset(prevPreset)
@@ -230,7 +258,7 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
                     }}
                     className="gap-2 cursor-pointer"
                   >
-                    <m.icon className="h-3.5 w-3.5 text-primary shrink-0" />
+                    <m.icon className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
                     <div>
                       <div className="font-medium">{m.label}</div>
                       <div className="text-[10px] text-muted-foreground">{m.desc}</div>
@@ -264,8 +292,8 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
           )}
         </div>
 
-        {/* TOP-CENTER FLOATING CAPSULE (5 View Tabs including Review & Export) */}
-        <div className={`pointer-events-auto hidden lg:flex items-center p-1 gap-0.5 text-xs shrink-0 whitespace-nowrap ${capsuleBase}`}>
+        {/* TOP-CENTER FLOATING CAPSULE (6 View Tabs, shown on xl+ to avoid collision at 1024-1279px) */}
+        <div className={`pointer-events-auto hidden xl:flex items-center p-1 gap-0.5 text-xs shrink-0 whitespace-nowrap ${capsuleBase}`}>
           {tabs.map((tab) => {
             const active = !chatFocusMode && viewMode === tab.id
             return (
@@ -335,11 +363,22 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
               <button
                 type="button"
                 onClick={() => { if (!showRightChat) onToggleRightChat() }}
-                className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-semibold animate-pulse"
+                className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-semibold"
                 title={`有 ${pendingApprovals} 项待人工审批，点击打开对话面板处理`}
               >
                 <AlertTriangle className="h-3 w-3" />
-                <span>审批 {pendingApprovals}</span>
+                <span>待审批 {pendingApprovals}</span>
+              </button>
+            )}
+            {pendingQuestions > 0 && (
+              <button
+                type="button"
+                onClick={() => { if (!showRightChat) onToggleRightChat() }}
+                className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-semibold"
+                title={`模型有 ${pendingQuestions} 个问题等待你回答，点击打开对话面板回答`}
+              >
+                <MessageSquare className="h-3 w-3" />
+                <span>待回答 {pendingQuestions}</span>
               </button>
             )}
             {contextWindow > 0 && usedTokens > 0 && (
@@ -397,6 +436,8 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
             <button
               type="button"
               onClick={onToggleRightChat}
+              aria-label={showRightChat ? "收起对话卡片" : "展开对话卡片"}
+              aria-pressed={showRightChat}
               className={`relative p-1.5 rounded-full transition-colors ${showRightChat ? "bg-primary/10 text-primary" : "text-muted-foreground hover:text-foreground hover:bg-muted"}`}
               title={showRightChat ? "收起对话卡片" : "展开对话卡片"}
             >
@@ -406,16 +447,19 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
               )}
             </button>
 
-            <button type="button" onClick={() => onOpenSettings("appearance")} className="p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-muted" title={currentModel ? `系统设置 · 当前模型 ${currentModel} (⌘,)` : "系统设置 (⌘,)"}>
+            <button type="button" onClick={() => onOpenSettings("models")} className="p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-muted" title={currentModel ? `系统设置 · 当前模型 ${currentModel} (Ctrl+,)` : "系统设置 (Ctrl+,)"}>
               <Settings className="h-3.5 w-3.5" />
             </button>
           </div>
         </div>
       </div>
 
-      {/* MOBILE / NARROW VIEWPORT COMPACT TAB STRIP */}
+      {/* MOBILE / NARROW / MEDIUM VIEWPORT COMPACT TAB STRIP (<1280px 防顶栏挤压重叠) */}
       {!chatFocusMode && (
-        <div className={`fixed top-14 left-3 z-20 flex lg:hidden items-center p-0.5 gap-0.5 text-[11px] overflow-x-auto max-w-[calc(100vw-24px)] ${capsuleBase}`}>
+        <div
+          className={`fixed top-14 left-3 z-20 flex xl:hidden items-center p-1 gap-0.5 text-[11px] overflow-x-auto w-[calc(100vw-24px)] max-w-[calc(100vw-24px)] ${capsuleBase}`}
+          style={{ scrollbarWidth: "none" }}
+        >
           {tabs.map((tab) => {
             const active = viewMode === tab.id
             return (
@@ -423,7 +467,7 @@ export const FloatingTopChrome: React.FC<FloatingTopChromeProps> = ({
                 key={tab.id}
                 type="button"
                 onClick={() => onViewModeChange(tab.id)}
-                className={`px-2.5 py-1 rounded-full font-medium whitespace-nowrap flex items-center gap-1 ${
+                className={`shrink-0 px-2.5 py-1 rounded-full font-medium whitespace-nowrap flex items-center gap-1 ${
                   active ? "bg-primary text-primary-foreground" : "text-muted-foreground"
                 }`}
               >

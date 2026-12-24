@@ -170,15 +170,98 @@ def register_providers_routes(app: FastAPI, wb: Any) -> None:
             q["key_set"] = key_set
             safe_custom.append(q)
         has_models = any(p.get("models") for p in merged_providers if p.get("enabled", True))
-        active_current = raw_base.get("model") if has_models else ""
+        active_current = str(raw_base.get("model") or "").strip() if has_models else str(raw_base.get("model") or "").strip()
+
+        # 与 /chat 完全同一判定源，避免「已配置 Key 但前端误报未配置模型」
+        from openbimagent.server.chat import _resolve_llm
+
+        resolved = _resolve_llm()
+        llm_ready = resolved is not None
+        baseline_info: dict[str, Any] = {
+            "model": str(raw_base.get("model") or "").strip(),
+            "base_url": str(raw_base.get("base_url") or "").strip(),
+            "api_key_set": bool(str(raw_base.get("api_key") or "").strip()) or bool(os.environ.get("GLM_API_KEY", "").strip()),
+            "source": "baseline",
+            "effective_model": "",
+            "effective_base_url": "",
+            "llm_ready": llm_ready,
+        }
+        if resolved is not None:
+            eff_model, eff_base, eff_key = resolved
+            baseline_info["effective_model"] = eff_model
+            baseline_info["effective_base_url"] = eff_base
+            is_direct_baseline = (
+                eff_model == baseline_info["model"]
+                and eff_base.rstrip("/") == baseline_info["base_url"].rstrip("/")
+            )
+            baseline_info["source"] = "baseline" if is_direct_baseline else "custom_fallback"
+            if not baseline_info["model"]:
+                baseline_info["model"] = eff_model
+                baseline_info["base_url"] = eff_base
+            if not active_current:
+                active_current = eff_model
+            baseline_info["api_key_set"] = True
         return {
             "status": "success",
             "presets": preset_list,
             "custom": safe_custom,
             "providers": merged_providers,
             "current": active_current,
+            "baseline": baseline_info,
+            "llm_ready": llm_ready,
             "error": None,
         }
+
+    @app.post(
+        "/api/v1/settings/models/baseline/clear",
+        summary="清除基线模型 API Key 与当前模型（回到未配置状态，Harness 将拒绝无 Key 运行）",
+        tags=["Workbench"],
+    )
+    async def clear_baseline_model() -> JSONResponse:
+        with wb._providers_lock, wb._baseline_lock:
+            raw_base = wb._read_baseline_raw()
+            raw_base["api_key"] = ""
+            raw_base["model"] = ""
+            try:
+                wb._write_toml_flat(wb._baseline_path(), raw_base)
+            except OSError as exc:
+                return JSONResponse(status_code=500, content={"status": "error", "error": f"写入配置失败: {exc}"})
+        if "GLM_API_KEY" in os.environ:
+            os.environ.pop("GLM_API_KEY", None)
+        try:
+            wb._update_env_file({"GLM_API_KEY": ""})
+        except Exception:
+            pass
+        from openbimagent.server.chat import _resolve_llm
+
+        return JSONResponse(content={"status": "success", "message": "已清除基线模型配置", "llm_ready": _resolve_llm() is not None})
+
+    @app.post(
+        "/api/v1/settings/models/baseline/probe",
+        summary="探测当前实际生效模型（按 _resolve_llm 解析出的同一组 model/base_url/key 直连测试）",
+        tags=["Workbench"],
+    )
+    async def probe_baseline_model() -> JSONResponse:
+        from openbimagent.server.chat import _resolve_llm
+
+        resolved = _resolve_llm()
+        if resolved is None:
+            return JSONResponse(content={"status": "error", "latency_ms": 0, "error": "未配置完整模型（模型名 / Base URL / API Key 缺一不可）"})
+        model, base_url, api_key = resolved
+        headers = {"User-Agent": "openBIMAgent/1.0", "Authorization": f"Bearer {api_key}"}
+        start_t = time.perf_counter()
+        try:
+            async with httpx.AsyncClient(timeout=8.0, trust_env=False) as client:
+                resp = await client.get(f"{base_url.rstrip('/')}/models", headers=headers)
+                elapsed_ms = int((time.perf_counter() - start_t) * 1000)
+                if resp.status_code in (200, 201):
+                    return JSONResponse(content={"status": "success", "latency_ms": elapsed_ms, "model": model, "base_url": base_url})
+                if resp.status_code in (401, 403):
+                    return JSONResponse(content={"status": "error", "latency_ms": elapsed_ms, "model": model, "error": f"鉴权失败 (HTTP {resp.status_code})：API Key 无效或无权限"})
+                return JSONResponse(content={"status": "error", "latency_ms": elapsed_ms, "model": model, "error": f"端点返回 HTTP {resp.status_code}"})
+        except Exception as exc:
+            elapsed_ms = int((time.perf_counter() - start_t) * 1000)
+            return JSONResponse(content={"status": "error", "latency_ms": elapsed_ms, "model": model, "error": f"无法连接模型服务: {exc.__class__.__name__} ({str(exc)[:120]})"})
 
     @app.put(
         "/api/v1/settings/models",

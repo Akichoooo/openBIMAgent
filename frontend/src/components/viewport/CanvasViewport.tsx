@@ -169,14 +169,26 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     const Y = (y: number) => H / 2 - (y - bounds.center[vy]) * sy
     const project = (p: Point3): Point2 => [X(p[hx]), Y(p[vy])]
     const textColor = isDark ? "#e2e8f0" : "#1e293b"
-    const label = (text: string, p: Point2, color = textColor) => {
+    const labelBoxes: Array<[number, number, number, number]> = []
+    const label = (text: string, p: Point2, color = textColor, avoid = false) => {
       ctx.font = "12px ui-monospace, Consolas, monospace"
       const maxWidth = Math.max(80, Math.min(visibleW - 28, 420))
       let shown = text
       while (shown.length > 1 && ctx.measureText(shown).width > maxWidth) shown = shown.slice(0, -2) + "…"
       const width = ctx.measureText(shown).width
       const x = Math.max(10, Math.min(visibleW - width - 10, p[0]))
-      const y = Math.max(60, Math.min(H - 65, p[1]))
+      let y = Math.max(60, Math.min(H - 65, p[1]))
+      if (avoid) {
+        // 同一投影点或邻近节点的标签（如纵断面同 X 不同 Y 的井位）按实测文本框向上错层，杜绝文字叠字
+        for (let attempt = 0; attempt < 16; attempt++) {
+          const cy = Math.max(60, Math.min(H - 65, p[1] - attempt * 19))
+          const box: [number, number, number, number] = [x - 4, cy - 13, x + width + 4, cy + 6]
+          const hit = labelBoxes.some((b) => !(box[2] <= b[0] || box[0] >= b[2] || box[3] <= b[1] || box[1] >= b[3]))
+          y = cy
+          if (!hit) break
+        }
+        labelBoxes.push([x - 4, y - 13, x + width + 4, y + 6])
+      }
       ctx.fillStyle = isDark ? "rgba(11,18,32,.92)" : "rgba(248,250,252,.94)"
       ctx.fillRect(x - 3, y - 12, width + 6, 17)
       ctx.fillStyle = color; ctx.fillText(shown, x, y)
@@ -205,12 +217,24 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       const step = 10 ** Math.floor(Math.log10(Math.max(spanX, spanY) / 5))
       ctx.lineWidth = 1; ctx.strokeStyle = isDark ? "#1e293b" : "#e2e8f0"
       ctx.fillStyle = isDark ? "#cbd5e1" : "#475569"; ctx.font = "11px ui-monospace, Consolas, monospace"
+      if (!isPlan) {
+        ctx.save()
+        ctx.fillStyle = isDark ? "#e2e8f0" : "#334155"
+        ctx.font = "bold 11px ui-monospace, Consolas, monospace"
+        ctx.fillText("标高 (m)", 12, 64)
+        ctx.restore()
+      }
       for (let i = 0; i <= 10; i++) {
         const x = Math.ceil(bounds.min[hx] / step) * step + i * step
         if (x > bounds.max[hx]) break
         ctx.beginPath(); ctx.moveTo(X(x), 76); ctx.lineTo(X(x), H - 72); ctx.stroke()
         ctx.fillText(`${x.toFixed(1)}`, X(x) + 4, H - 58)
       }
+      ctx.save()
+      ctx.fillStyle = isDark ? "#cbd5e1" : "#334155"
+      ctx.font = "bold 11px ui-monospace, Consolas, monospace"
+      ctx.fillText(`${isPlan ? "Y" : axisName} 距离刻度 (m)`, Math.max(64, visibleW - 150), H - 38)
+      ctx.restore()
       for (let i = 0; i <= 10; i++) {
         const y = Math.ceil(bounds.min[vy] / step) * step + i * step
         if (y > bounds.max[vy]) break
@@ -267,15 +291,38 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       if (!isPlan && pipe.axis && pipe.invert) path(pipe.invert, isDark ? "#6ee7b7" : "#047857", true)
       const a = points[Math.floor((points.length - 1) / 2)], b = points[Math.ceil((points.length - 1) / 2)]
       const mid = project(a.map((v, i) => (v + b[i]) / 2) as Point3)
-      const showDetail = !compactLabels || isSel || hasErr || hasWarn || isLocked
+      const isProf = viewMode === "prof"
+      const showDetail = isProf || !compactLabels || isSel || hasErr || hasWarn || isLocked
       if (showDetail) {
-        label(
-          compactLabels && !isSel ? `${pipe.id}${hasErr ? " · 碰撞" : hasWarn ? " · 待补" : ""}${isLocked ? " [LOCK]" : ""}` : `${pipeLabel(pipe)}${isLocked ? " [LOCK]" : ""}`,
-          [mid[0] - 30, mid[1] + 22 + index % 3 * 18],
-          strokeColor
-        )
-        if (!isPlan && (!compactLabels || isSel)) {
-          label(`${pipeReferenceLabel(pipe)} Z ${points[0][2].toFixed(3)} → ${points[points.length - 1][2].toFixed(3)}m${pipe.invert ? ` · 内底 ${pipe.invert[0][2].toFixed(3)} → ${pipe.invert[pipe.invert.length - 1][2].toFixed(3)}m` : " · 内底未知"}`, [mid[0] - 30, mid[1] + 40 + index % 3 * 18])
+        const startPt = pipe.invert?.[0] ?? points[0]
+        const endPt = pipe.invert?.[pipe.invert.length - 1] ?? points[points.length - 1]
+        const dx = points[points.length - 1][0] - points[0][0]
+        const dy = points[points.length - 1][1] - points[0][1]
+        const horizLen = Math.hypot(dx, dy)
+        const slopeVal = horizLen > 0 ? Math.abs(endPt[2] - startPt[2]) / horizLen : null
+        const slopeText = slopeVal !== null && Number.isFinite(slopeVal) ? `i=${Number(slopeVal.toFixed(4))}` : ""
+        const tierY = mid[1] + 22 + (index % 3) * (isProf ? 28 : 18)
+        if (isProf) {
+          label(
+            `${pipe.id} · ${pipe.dn != null ? `DN${Math.round(pipe.dn)}` : "DN?"}${slopeText ? ` · ${slopeText}` : ""}${hasErr ? " · 冲突" : hasWarn ? " · 待补" : ""}${isLocked ? " [锁定]" : ""}`,
+            [mid[0] - 36, tierY],
+            strokeColor
+          )
+          const invColor = pipe.invert ? (isDark ? "#6ee7b7" : "#047857") : (isDark ? "#cbd5e1" : "#334155")
+          label(
+            `${pipe.invert ? "内底" : "轴线"} ${startPt[2].toFixed(3)} → ${endPt[2].toFixed(3)} m`,
+            [mid[0] - 36, tierY + 14],
+            invColor
+          )
+        } else {
+          label(
+            compactLabels && !isSel ? `${pipe.id}${hasErr ? " · 碰撞" : hasWarn ? " · 待补" : ""}${isLocked ? " [LOCK]" : ""}` : `${pipeLabel(pipe)}${isLocked ? " [LOCK]" : ""}`,
+            [mid[0] - 30, tierY],
+            strokeColor
+          )
+          if (!isPlan && (!compactLabels || isSel)) {
+            label(`${pipeReferenceLabel(pipe)} Z ${points[0][2].toFixed(3)} → ${points[points.length - 1][2].toFixed(3)}m${pipe.invert ? ` · 内底 ${pipe.invert[0][2].toFixed(3)} → ${pipe.invert[pipe.invert.length - 1][2].toFixed(3)}m` : " · 内底未知"}`, [mid[0] - 30, mid[1] + 40 + index % 3 * 18])
+          }
         }
       }
     })
@@ -297,12 +344,14 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       const showDetail = !compactLabels || isSel || isLocked || hasErr
       label(
         showDetail ? `${n.id}${isLocked ? " [LOCK]" : ""} · 井位示意` : n.id,
-        [top[0] + 8, top[1] - 16 - i % 2 * 18]
+        [top[0] + 8, top[1] - 16 - (isPlan ? i % 2 * 18 : 0)],
+        undefined,
+        true
       )
-      if (!isPlan && showDetail && n.ground !== null) label(`地面 ${n.ground.toFixed(2)}m`, [top[0] + 8, top[1] - 1 - i % 2 * 18])
+      if (!isPlan && showDetail && n.ground !== null) label(`地面 ${n.ground.toFixed(2)}m`, [top[0] + 8, top[1] - 1], undefined, true)
     })
     hitTargetsRef.current = hits
-  }, [viewMode, scene, previewScene, isDark, gridEnabled, exaggeration, hasData, horizontalAxis, selectedId, issueIds, warningIds, lockedIds, compactLabels, bounds, rightInset])
+  }, [viewMode, scene, previewScene, isDark, gridEnabled, exaggeration, hasData, horizontalAxis, axisName, selectedId, issueIds, warningIds, lockedIds, compactLabels, bounds, rightInset])
 
   const handleCanvasClick = useCallback((e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!onSelectObject || !canvasRef.current) return
@@ -401,12 +450,43 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           <Button variant="outline" size="sm" className={toolClass} onClick={toggleFullscreen} title={isFullscreen ? "退出全屏" : "全屏视口"} aria-label={isFullscreen ? "退出全屏" : "全屏视口"}>{isFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}</Button>
         </div>
       )}
-      {!hideTopChrome && (
-        <div className="absolute bottom-3 left-3 right-3 z-10 pointer-events-none rounded border border-border bg-background/95 px-2 py-1 text-xs leading-relaxed text-muted-foreground">
-          蓝色实体按轴线与 OD 绘制，红色高亮为冲突管段，绿色虚线为修复预览；参考线宽度及井位标记大小仅作示意。{viewMode === "prof" ? "绿色虚线为内底线。" : ""}{viewMode === "3d" ? `网格参考高程 ${scene.bounds.min[2].toFixed(2)}m。` : ""}
-          {schematicCount > 0 && " 参考线缺少实体所需的物理尺寸或高程语义；DN 为公称值。"}
+      {/* 图例固定左上安全区（不受 hideTopChrome 影响）：避开右上工具栏、底部 X/Y 坐标刻度、左下「输出」胶囊与右侧对话卡 */}
+      <div
+        className="absolute top-20 left-3 z-10 pointer-events-auto rounded-xl border border-border/80 bg-background/95 shadow-sm px-3 py-2 text-[11px] leading-relaxed text-foreground select-none"
+        style={{
+          maxWidth: `max(240px, calc(100% - ${rightInset + 64}px))`,
+        }}
+        aria-label="图纸图例"
+      >
+        <div className="flex items-center justify-between gap-3 mb-1">
+          <span className="font-semibold text-foreground">图例{irData?.preview_from_candidate ? "（候选草稿预览）" : ""}</span>
+          <span className="text-[10px] text-muted-foreground font-mono">
+            {viewMode === "3d"
+              ? "左键旋转 · 滚轮缩放 · 右键平移"
+              : viewMode === "plan"
+              ? "平面 X–Y · 单位 m"
+              : `${axisName}–Z 投影 · 横距 m / 纵标高 m · 垂直比例 ×${exaggeration}`}
+          </span>
         </div>
-      )}
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
+          <span className="inline-flex items-center gap-1"><i className="inline-block w-3.5 h-2 rounded-[2px] bg-[#3b82f6] border border-[#1d4ed8]" />实体管段</span>
+          <span className="inline-flex items-center gap-1"><i className="inline-block w-4 h-0 border-t-2 border-dashed border-[#1d4ed8]" />参考管段（虚线）</span>
+          <span className="inline-flex items-center gap-1"><i className="inline-block w-3.5 h-0 border-t-2 border-[#6366f1]" />选中</span>
+          <span className="inline-flex items-center gap-1"><i className="inline-block w-3.5 h-0 border-t-2 border-[#ef4444]" />冲突 / 错误</span>
+          <span className="inline-flex items-center gap-1"><i className="inline-block w-3.5 h-0 border-t-2 border-[#f59e0b]" />警告 / 待补充</span>
+          {viewMode !== "plan" && (
+            <span className="inline-flex items-center gap-1">
+              <i className="inline-block w-4 h-0 border-t-2 border-dashed border-[#047857] dark:border-[#6ee7b7]" />
+              内底线
+            </span>
+          )}
+          {previewScene && (
+            <span className="inline-flex items-center gap-1"><i className="inline-block w-4 h-0 border-t-2 border-dashed border-[#10b981]" />修复预览</span>
+          )}
+          <span className="inline-flex items-center gap-1"><i className="inline-block w-2.5 h-2.5 rounded-full bg-[#38bdf8] border border-sky-600" />检查井</span>
+          <span className="inline-flex items-center gap-1"><i className="inline-block w-2.5 h-2.5 bg-[#d97706]/60 border border-[#d97706]" />障碍物</span>
+        </div>
+      </div>
     </>}
     {scene.notices.length > 0 && !hideNotices && (
       <div

@@ -122,9 +122,13 @@ def _session_history(session_id: str) -> list[dict[str, str]]:
                 continue
             payload = event.payload
             if isinstance(payload, dict):  # 原始 dict 形态（旁路写入）
+                if payload.get("is_error"):
+                    continue  # 失败留痕只给用户看，不回喂模型污染上下文
                 role = str(payload.get("role", ""))
                 content = str(payload.get("content", ""))
             else:  # MessagePayload pydantic 模型（.get 会 AttributeError，被 except 吞成空历史）
+                if getattr(payload, "is_error", False):
+                    continue
                 role = str(getattr(payload, "role", ""))
                 content = str(getattr(payload, "content", ""))
             if role in ("user", "assistant") and content.strip():
@@ -134,18 +138,59 @@ def _session_history(session_id: str) -> list[dict[str, str]]:
         return []
 
 
-def _append_message(session_id: str, role: str, content: str) -> None:
-    """向会话 JSONL 追加一条 message 事件（事件溯源，只增不改）。"""
+def _append_message(
+    session_id: str,
+    role: str,
+    content: str,
+    *,
+    extra: dict[str, Any] | None = None,
+) -> bool:
+    """向会话 JSONL 追加一条 message 事件（事件溯源，只增不改）。
+
+    已存在会话文件（含新建尚未写入的 0 字节文件）或已在 index.json 登记的会话一律落盘，
+    保证失败/中断也不丢账本；从未登记的陌生 session_id 不隐式新建幽灵会话。
+    返回是否实际写入。
+    """
     from openbimagent.session.schema import EventType
     from openbimagent.session.store import SessionStore
 
+    if not session_id or session_id == "__new__":
+        return False
+    safe = "".join(c for c in session_id if c.isalnum() or c in "-_")
+    if not safe:
+        return False
     override = os.environ.get("OPENBIMAGENT_SESSIONS_DIR")
     sessions_dir = Path(override) if override else _REPO_ROOT / "out" / "sessions"
-    path = sessions_dir / f"{session_id}.jsonl"
+    path = sessions_dir / f"{safe}.jsonl"
     if not path.is_file():
-        return  # 会话不存在：不隐式新建（新建走 /api/v1/runs），仅本次返回不落盘
+        registered = False
+        index_path = sessions_dir / "index.json"
+        if index_path.is_file():
+            try:
+                idx = json.loads(index_path.read_text(encoding="utf-8"))
+                registered = any(e.get("id") == safe for e in idx.get("sessions", []))
+            except Exception:
+                registered = False
+        if not registered:
+            return False
+        sessions_dir.mkdir(parents=True, exist_ok=True)
+        path.touch(exist_ok=True)
+    payload: dict[str, Any] = {"role": role, "content": content}
+    if extra:
+        payload.update(extra)
     store = SessionStore(path)
-    store.append_new(EventType.MESSAGE, {"role": role, "content": content})
+    store.append_new(EventType.MESSAGE, payload)
+    return True
+
+
+def _no_llm_payload() -> dict[str, Any]:
+    return {
+        "status": "error",
+        "code": "llm_not_configured",
+        "error": "未配置可用模型 API Key。本产品的核心是模型驱动的 Harness，未配置 Key 时不会运行离线模板。请到「设置 → 模型服务」填写 API Key、将模型设为当前模型并点击「测试连接」。",
+        "hint": "openSettingsAt('models')",
+        "action": "open_settings_models",
+    }
 
 
 def _resolve_dialect_and_headers(model: str, base_url: str) -> tuple[Dialect, dict[str, str] | None]:
@@ -343,14 +388,7 @@ def add_chat(app: FastAPI) -> None:
 
         resolved = _resolve_llm()
         if resolved is None:
-            return JSONResponse(
-                status_code=422,
-                content={
-                    "status": "error",
-                    "error": "未配置基线 LLM：请到「设置 → 模型设置」选择供应商、填写 API Key 并设为基线模型",
-                    "hint": "openSettingsAt('models')",
-                },
-            )
+            return JSONResponse(status_code=422, content=_no_llm_payload())
         model, base_url, api_key = resolved
 
         history = _session_history(session_id) if session_id else []
@@ -363,30 +401,42 @@ def add_chat(app: FastAPI) -> None:
             *history,
             {"role": "user", "content": message},
         ]
+        # 先读历史再落盘 user，确保失败也能在账本看到提问且历史不重复
+        try:
+            _append_message(session_id, "user", message)
+        except Exception:
+            pass
         try:
             _t0 = time.monotonic()
             completion = await asyncio.to_thread(_call_llm, model, base_url, api_key, messages)
             latency_ms = int((time.monotonic() - _t0) * 1000)
         except Exception as exc:
-            detail = str(exc)
-            if "401" in detail or "Unauthorized" in detail:
-                detail = "鉴权未通过（HTTP 401）：请检查该供应商的 API Key"
+            detail = _friendly_stream_error(exc)
+            try:
+                _append_message(session_id, "assistant", detail, extra={"is_error": True})
+            except Exception:
+                pass
             return JSONResponse(
                 status_code=502,
-                content={"status": "error", "error": f"上游模型调用失败：{detail[:300]}"},
+                content={"status": "error", "error": detail},
             )
         reply = _extract_text(completion)
+        usage = completion.get("usage") or {}
         if not reply:
+            empty_msg = "模型返回为空（未收到任何正文内容），请稍后重试或更换模型。"
+            try:
+                _append_message(session_id, "assistant", empty_msg, extra={"is_error": True})
+            except Exception:
+                pass
             return JSONResponse(
                 status_code=502,
-                content={"status": "error", "error": "模型返回为空（choices 缺失或 content 为空），请稍后重试或换模型"},
+                content={"status": "error", "error": empty_msg},
             )
 
-        if session_id:
-            _append_message(session_id, "user", message)
-            _append_message(session_id, "assistant", reply)
-
-        usage = completion.get("usage") or {}
+        try:
+            _append_message(session_id, "assistant", reply, extra={"usage": usage} if usage else None)
+        except Exception:
+            pass
         # 真实调用入用量流水账（append-only out/usage_log.jsonl；设置页「用量」仪表盘数据源）
         try:
             from openbimagent.server.usage_ledger import record_call
@@ -476,7 +526,12 @@ def add_chat_stream(app: FastAPI) -> None:
                 pass
         if not mode:
             mode = "agent"
-        if mode != "agent":
+        permission_mode = str(body.get("permission_mode") or "").strip()
+        if permission_mode:
+            sys_extra_perm = f"\n[运行审批档位] 当前用户选择的操作审批档位为 {permission_mode}；该档位只控制写操作确认严格度，不影响你正常分析与调用工具（只读规划模式除外）。"
+        else:
+            sys_extra_perm = ""
+        if mode == "plan":
             from openbimagent.audit import log_audit
 
             log_audit("mode_set", {"mode": mode, "session": session_id or "(new)"})
@@ -486,18 +541,16 @@ def add_chat_stream(app: FastAPI) -> None:
             return JSONResponse(status_code=413, content={"status": "error", "error": "消息过长（>8000 字符）"})
         resolved = _resolve_llm()
         if resolved is None:
-            return JSONResponse(
-                status_code=422,
-                content={
-                    "status": "error",
-                    "error": "未配置基线 LLM：请到「设置 → 模型设置」选择供应商、填写 API Key 并设为基线模型",
-                    "hint": "openSettingsAt('models')",
-                },
-            )
+            return JSONResponse(status_code=422, content=_no_llm_payload())
         model, base_url, api_key = resolved
         eff_dialect, eff_headers = _resolve_dialect_and_headers(model, base_url)
         history = _session_history(session_id) if session_id else []
-        sys_prompt = _SYSTEM_PROMPT
+        # 提前落盘本轮用户提问：无论后续模型成功、报错、空回复或被中断，账本始终保留提问
+        try:
+            _append_message(session_id, "user", message)
+        except Exception:
+            pass
+        sys_prompt = _SYSTEM_PROMPT + sys_extra_perm
         refs_ctx = _format_refs_context(body.get("refs"), session_id)
         if refs_ctx:
             sys_prompt += "\n" + refs_ctx
@@ -601,15 +654,45 @@ def add_chat_stream(app: FastAPI) -> None:
                             break
                         time.sleep(_RETRY_BASE_MS / 1000 * (2**attempt))
             finally:
-                # 落盘与记账收敛到 worker 单点（正常/中断/异常共用一条路径，杜绝双写）：
+                # 落盘与记账收敛到 worker 单点（正常/中断/异常共用一条路径，user 已在入队前落盘，此处绝不双写）：
                 reply = "".join(state["content"]).strip()
-                if reply and session_id and state["error"] is None:
-                    try:
-                        _append_message(session_id, "user", message)
-                        _append_message(session_id, "assistant", reply)
-                        state["persisted"] = True
-                    except Exception:
-                        pass
+                usage = state["usage"] or {}
+                try:
+                    if reply and state["error"] is None:
+                        extra: dict[str, Any] = {}
+                        if usage:
+                            extra["usage"] = usage
+                        if cancel.is_set():
+                            extra["interrupted"] = True
+                            reply = reply + "\n\n*（本次生成已中断，以上为已产出的部分内容）*"
+                        _append_message(session_id, "assistant", reply, extra=extra or None)
+                    elif state["error"] is not None:
+                        err_text = _friendly_stream_error(state["error"])
+                        if reply:
+                            err_text = f"{err_text}\n\n已接收到的部分内容：\n{reply}"
+                        _append_message(
+                            session_id,
+                            "assistant",
+                            err_text,
+                            extra={"is_error": True, "usage": usage} if usage else {"is_error": True},
+                        )
+                    elif cancel.is_set() and session_id:
+                        _append_message(
+                            session_id,
+                            "assistant",
+                            "本次生成在开始输出前被手动中断。可点击「重试」重新发送上一条指令。",
+                            extra={"interrupted": True},
+                        )
+                    elif session_id:
+                        _append_message(
+                            session_id,
+                            "assistant",
+                            "模型返回为空（未收到任何正文分片），请稍后重试或更换模型。",
+                            extra={"is_error": True},
+                        )
+                    state["persisted"] = bool(session_id)
+                except Exception:
+                    pass
                 if reply:
                     usage = state["usage"] or {}
                     try:

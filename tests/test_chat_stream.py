@@ -84,7 +84,8 @@ def test_stream_requires_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 def test_stream_unconfigured_returns_422(client: TestClient) -> None:
     resp = client.post("/api/v1/chat/stream", json={"message": "净距?"})
     assert resp.status_code == 422
-    assert "模型设置" in resp.json()["error"]
+    assert "模型服务" in resp.json()["error"]
+    assert resp.json()["code"] == "llm_not_configured"
 
 
 def test_stream_roundtrip(client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -149,7 +150,7 @@ def test_stream_error_before_delta_maps_401(client: TestClient, tmp_path: Path, 
     assert "鉴权未通过" in err["error"]
 
 
-def test_stream_midstream_error_keeps_partial_but_does_not_persist(
+def test_stream_midstream_error_keeps_partial_and_persists_ledger(
     client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _write_baseline(tmp_path)
@@ -166,10 +167,18 @@ def test_stream_midstream_error_keeps_partial_but_does_not_persist(
     events = _parse_sse(resp.text)
     kinds = [e for e, _ in events]
     assert "delta" in kinds and "error" in kinds
-    # 断流失败不落盘（与非流式 /chat 的 502 不落盘口径一致）
+    # 新账本契约：提问提前落盘；中途失败保留已产出片段并落一条 is_error 记录，刷新后用户可见完整经过
     lines = (tmp_path / "sessions" / f"{sid}.jsonl").read_text(encoding="utf-8").strip().splitlines()
-    roles = [json.loads(ln)["payload"]["role"] for ln in lines if json.loads(ln)["type"] == "message"]
-    assert "assistant" not in roles
+    msgs = [json.loads(ln)["payload"] for ln in lines if json.loads(ln)["type"] == "message"]
+    roles = [m["role"] for m in msgs]
+    assert roles.count("user") == 1
+    assert roles.count("assistant") == 1
+    err_msg = next(m for m in msgs if m["role"] == "assistant")
+    assert err_msg.get("is_error") is True
+    assert "覆土" in err_msg["content"]  # 已产出的部分内容保留
+    # 失败留痕不回喂模型上下文（不污染下一轮对话）
+    hist = chat_mod._session_history(sid)
+    assert [m["role"] for m in hist] == ["user"]
 
 
 def test_stream_empty_reply_emits_error(client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

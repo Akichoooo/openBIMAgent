@@ -74,7 +74,7 @@ def test_execute_run_forwards_brief_and_reports_failed_pipeline_truthfully(
 
     resp = client.post(
         "/api/v1/runs",
-        json={"brief": "新建DN400雨水管段并校核净距", "playbook": "municipal_utility"},
+        json={"brief": "新建DN400雨水管段并校核净距", "playbook": "municipal_utility", "engine": "offline"},
     )
     assert resp.status_code == 200
     sid = resp.json()["session_id"]
@@ -114,7 +114,7 @@ def test_execute_run_marks_offline_host_escalation_as_partial(
         lambda out_dir, store: {"status": "ok", "validation_status": "pass"},
     )
 
-    resp = client.post("/api/v1/runs", json={"brief": "离线市政校验", "playbook": "municipal_utility"})
+    resp = client.post("/api/v1/runs", json={"brief": "离线市政校验", "playbook": "municipal_utility", "engine": "offline"})
     assert resp.status_code == 200
     sid = resp.json()["session_id"]
 
@@ -148,7 +148,7 @@ def test_stop_run_signals_cancel_event_and_aborts_blocked_pipeline(
         return PipelineResult(ok=False, interrupted=True, error="cancelled")
 
     monkeypatch.setattr("openbimagent.assembly.pipeline.run_pipeline", slow_pipeline)
-    resp = client.post("/api/v1/runs", json={"brief": "测试停机信号", "playbook": "municipal_utility"})
+    resp = client.post("/api/v1/runs", json={"brief": "测试停机信号", "playbook": "municipal_utility", "engine": "offline"})
     assert resp.status_code == 200
     sid = resp.json()["session_id"]
 

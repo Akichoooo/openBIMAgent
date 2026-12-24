@@ -2,9 +2,38 @@ import React, { useCallback, useEffect, useRef, useState } from "react"
 import { api, type MunicipalState, type MunicipalVisionConfig, type MunicipalVisualIssue, type MunicipalVisualReport } from "@/services/api"
 import { emit as emitEvent, on } from "@/lib/events"
 import { Button } from "@/components/ui/button"
+import { toast } from "sonner"
+import { resolveMunicipalDisplayIr } from "./municipalHelpers"
 import { LockKeyhole, UnlockKeyhole, Plus, Trash2, ChevronDown, ChevronUp } from "lucide-react"
 
-const fieldClass = "w-full min-w-0 rounded-md border border-input bg-background px-2 py-1.5 text-sm tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+const fieldClass = "w-full min-w-0 rounded-lg border border-input bg-background px-2.5 py-1.5 text-sm tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+
+function fmtInputNum(v: any): any {
+  if (v == null || v === "") return ""
+  if (typeof v === "number" && Number.isFinite(v)) {
+    const rounded = Number(v.toFixed(6))
+    return Object.is(rounded, -0) ? 0 : rounded
+  }
+  return v
+}
+
+function buildLiveDraftIr(state: MunicipalState | null, draft: any): any | null {
+  if (!draft) return null
+  return resolveMunicipalDisplayIr(
+    state
+      ? { ...state, candidate: draft, validation: { ...state.validation, compiled_ir: null } }
+      : ({ session_id: draft.session_id || "", candidate: draft, validation: { compiled_ir: null } } as any)
+  )
+}
+
+function fmtVal(v: any): string {
+  if (v == null || v === "") return "—"
+  if (typeof v === "number" && Number.isFinite(v)) {
+    const rounded = Number(v.toFixed(4))
+    return String(Object.is(rounded, -0) ? 0 : rounded)
+  }
+  return String(v)
+}
 
 const observationLabels: Record<string, string> = {
   locatable_suspicion: "可定位视觉疑点",
@@ -18,10 +47,35 @@ const evidenceSourceLabels: Record<string, string> = {
   uncertain: "来源不确定",
 }
 
+function flashHighlight(el: Element) {
+  el.classList.add("ring-2", "ring-primary/60", "rounded-xl", "transition-shadow")
+  window.setTimeout(() => el.classList.remove("ring-2", "ring-primary/60", "rounded-xl", "transition-shadow"), 2200)
+}
+
 function focusParameter(path: string) {
-  const input = document.getElementsByName(path)[0] as HTMLInputElement | undefined
-  input?.scrollIntoView({ block: "center", behavior: "smooth" })
-  input?.focus()
+  if (!path) return
+  // 1. Exact control by name (input / select / textarea)
+  const byName = document.getElementsByName(path)[0] as HTMLElement | undefined
+  if (byName) {
+    byName.scrollIntoView({ block: "center", behavior: "smooth" })
+    byName.focus?.()
+    return
+  }
+  // 2. Group anchor fallback: climb pointer (/segments/0/surface_context -> /segments/0 -> /segments)
+  const parts = path.split("/").filter(Boolean)
+  for (let len = parts.length; len >= 1; len--) {
+    const prefix = "/" + parts.slice(0, len).join("/")
+    const groupEl = document.querySelector(`[data-field-group="${prefix}"]`) as HTMLElement | null
+    if (groupEl) {
+      groupEl.scrollIntoView({ block: "center", behavior: "smooth" })
+      const inner = groupEl.querySelector('input:not([type="checkbox"]):not([type="radio"]):not([disabled]), select:not([disabled])') as HTMLElement | null
+      inner?.focus?.({ preventScroll: true })
+      flashHighlight(groupEl)
+      toast.info("已定位到对应管段 / 参数分组", { description: `字段路径：${path}，可在高亮分组内直接修改` })
+      return
+    }
+  }
+  toast.info("该提示对应管网整体输入契约", { description: `路径 ${path} 暂无单独输入框，请检查管段列表是否完整` })
 }
 
 function stateSignature(s: MunicipalState | null | undefined): string {
@@ -213,6 +267,21 @@ export function MunicipalWorkbench({
   /** 空会话时点击创建会话并直达录入 */
   onCreateSession?: () => void
 }) {
+  const sectionRef = useRef<HTMLElement | null>(null)
+  const [isSplitLayout, setIsSplitLayout] = useState(true)
+  useEffect(() => {
+    const el = sectionRef.current
+    if (!el || typeof ResizeObserver === "undefined") return
+    const update = (width: number) => {
+      if (width > 0) setIsSplitLayout(width >= 960)
+    }
+    update(el.getBoundingClientRect().width)
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) update(entry.contentRect.width)
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
   const controlled = externalState !== undefined
   const [state, setState] = useState<MunicipalState | null>(() => (controlled ? externalState : null))
   const [draft, setDraft] = useState<Record<string, any> | null>(() =>
@@ -250,11 +319,7 @@ export function MunicipalWorkbench({
     setReviewed(false)
     setExportHost("")
     lastExternalSigRef.current = stateSignature(next)
-    modelCallback.current(
-      next.validation.compiled_ir
-        ? { ...next.validation.compiled_ir, preview_collision_context: next.candidate.collision_context }
-        : null
-    )
+    modelCallback.current(resolveMunicipalDisplayIr(next))
     if (emitChange) {
       if (stateChangeCallback.current) {
         stateChangeCallback.current(next)
@@ -320,6 +385,7 @@ export function MunicipalWorkbench({
         setDirty(false)
         setReviewed(false)
         setExportHost("")
+        modelCallback.current(resolveMunicipalDisplayIr(externalState))
       }, 0)
       return () => window.clearTimeout(timer)
     }
@@ -334,6 +400,13 @@ export function MunicipalWorkbench({
     }
   }, [controlled, externalState, externalLoaded, sessionId])
 
+  // 未保存的表单修改实时投影到画布预览（草稿坐标/锚点/坡度变化立即反映到 2D/3D）
+  useEffect(() => {
+    if (!dirty || !draft || !sessionId) return
+    const ir = buildLiveDraftIr(state, draft)
+    modelCallback.current(ir)
+  }, [draft, dirty, state, sessionId])
+
   useEffect(() => {
     let active = true
     api.getMunicipalVisionConfig()
@@ -346,6 +419,14 @@ export function MunicipalWorkbench({
   const exportPanelRef = useRef<HTMLDivElement | null>(null)
   const confirmSectionRef = useRef<HTMLDivElement | null>(null)
   const confirmCheckboxRef = useRef<HTMLInputElement | null>(null)
+  const jumpToConfirm = () => {
+    const el = confirmSectionRef.current
+    if (!el) return
+    el.scrollIntoView?.({ behavior: "auto", block: "start" })
+    el.classList.add("ring-2", "ring-primary/60", "rounded-xl", "transition-shadow")
+    window.setTimeout(() => el.classList.remove("ring-2", "ring-primary/60", "rounded-xl", "transition-shadow"), 2200)
+    confirmCheckboxRef.current?.focus?.({ preventScroll: true })
+  }
   const deliveryReceiptRef = useRef<HTMLDivElement | null>(null)
   const pendingExportScroll = useRef<"export" | "confirm" | null>(null)
   const lastExportReqSeqRef = useRef(0)
@@ -367,7 +448,7 @@ export function MunicipalWorkbench({
       } else {
         pendingExportScroll.current = "confirm"
         setExportHost("")
-        confirmSectionRef.current?.scrollIntoView?.({ behavior: "smooth", block: "center" })
+        jumpToConfirm()
       }
     }, 0)
     return () => window.clearTimeout(timer)
@@ -441,7 +522,7 @@ export function MunicipalWorkbench({
       <span className="block text-xs text-muted-foreground">{label}{optional ? "（可空）" : ""}</span>
       <span className="flex gap-1">
         <input name={path} aria-label={`${draft?.[group][index].node_id || draft?.[group][index].segment_id} ${label}`} type="number" step="any"
-          value={draft?.[group][index][key] ?? ""} disabled={!!busy || locked(path)} className={fieldClass}
+          value={fmtInputNum(draft?.[group][index][key])} disabled={!!busy || locked(path)} className={fieldClass}
           onChange={e => edit(group, index, key, e.target.value === "" ? null : Number(e.target.value))} />
         <button type="button" aria-label={`${locked(path) ? "解锁" : "锁定"}${label}`} aria-pressed={locked(path)}
           title={dirty ? "保存后可以锁定参数" : `${locked(path) ? "解锁" : "锁定"}${label}`}
@@ -504,10 +585,6 @@ export function MunicipalWorkbench({
     }
     pendingExportScroll.current = "export"
     setExportHost(host)
-  }
-  const jumpToConfirm = () => {
-    confirmSectionRef.current?.scrollIntoView?.({ behavior: "smooth", block: "center" })
-    confirmCheckboxRef.current?.focus?.()
   }
   const handleDownloadIfc = async (e?: React.MouseEvent<HTMLAnchorElement>) => {
     if (!ifcDownloadUrl || !state) return
@@ -708,13 +785,13 @@ export function MunicipalWorkbench({
             <label className="space-y-1"><span className="block text-xs text-muted-foreground">高程基准（例如项目采用的高程基准）</span><input className={fieldClass} value={draft.coordinate_reference?.vertical_datum || ""}
               onChange={e => setRoot("coordinate_reference", { ...draft.coordinate_reference, vertical_datum: e.target.value || null })} /></label>
           </div>
-          <div className="space-y-3">
+          <div className="space-y-3" data-field-group="/nodes">
             <div className="flex justify-between items-center"><h3 className="font-medium">节点与标高</h3><Button size="sm" variant="outline" onClick={addNode}><Plus size={14} />添加节点</Button></div>
             <p className="text-xs text-muted-foreground">起点必须给管底标高；下游留空时按坡度推算。三条及以上管段相接的节点请选择「汇流节点」。</p>
-            {draft.nodes.map((node: any, i: number) => <div key={i} className="space-y-2 border-b border-border pb-3">
+            {draft.nodes.map((node: any, i: number) => <div key={i} data-field-group={`/nodes/${i}`} className="space-y-2 border-b border-border pb-3">
               <div className="flex flex-wrap items-center gap-2">
-                <input aria-label={`节点 ${i + 1} 编号`} className={`${fieldClass} max-w-28`} value={node.node_id} disabled={hasObjectLock("nodes", i)} onChange={e => edit("nodes", i, "node_id", e.target.value)} />
-                <select aria-label={`${node.node_id} 节点类型`} className={`${fieldClass} max-w-36`} value={node.node_type} onChange={e => edit("nodes", i, "node_type", e.target.value)}>
+                <input name={`/nodes/${i}/node_id`} aria-label={`节点 ${i + 1} 编号`} className={`${fieldClass} max-w-28`} value={node.node_id} disabled={hasObjectLock("nodes", i)} onChange={e => edit("nodes", i, "node_id", e.target.value)} />
+                <select name={`/nodes/${i}/node_type`} aria-label={`${node.node_id} 节点类型`} className={`${fieldClass} max-w-36`} value={node.node_type} onChange={e => edit("nodes", i, "node_type", e.target.value)}>
                   <option value="manhole">检查井</option><option value="junction">汇流节点</option><option value="outlet">出口</option><option value="inlet">入口</option><option value="terminal">末端</option>
                 </select>
                 <Button size="sm" variant="ghost" aria-label={`删除节点 ${node.node_id}`} onClick={() => remove("nodes", i)}><Trash2 size={14} /></Button>
@@ -723,17 +800,17 @@ export function MunicipalWorkbench({
             </div>)}
           </div>
           <p className="text-xs text-muted-foreground">连接区域半径需依据井或管件的实际连接范围填写；仅在共用节点附近豁免预期连接重叠，不是全管段免检，也不代表检查井尺寸已建模。相邻管段连接范围不明确时会提示待补充。</p>
-          <div className="space-y-3">
+          <div className="space-y-3" data-field-group="/segments">
             <div className="flex justify-between items-center"><h3 className="font-medium">管段与尺寸</h3><Button size="sm" variant="outline" onClick={addSegment}><Plus size={14} />添加管段</Button></div>
-            {draft.segments.map((seg: any, i: number) => <div key={i} className="space-y-2 border-b border-border pb-3">
+            {draft.segments.map((seg: any, i: number) => <div key={i} data-field-group={`/segments/${i}`} className="space-y-2 border-b border-border pb-3">
               <div className="flex flex-wrap items-center gap-2">
-                <input aria-label={`管段 ${i + 1} 编号`} className={`${fieldClass} max-w-24`} value={seg.segment_id} disabled={hasObjectLock("segments", i)} onChange={e => edit("segments", i, "segment_id", e.target.value)} />
-                {(["start_node_id", "end_node_id"] as const).map((key, j) => <label key={key} className="flex items-center gap-1"><span className="text-xs text-muted-foreground">{j === 0 ? "上游" : "下游"}</span><select aria-label={`${seg.segment_id} ${j === 0 ? "上游" : "下游"}`} className={`${fieldClass} max-w-28`} value={seg[key]} onChange={e => edit("segments", i, key, e.target.value)}><option value="">选择节点</option>{draft.nodes.map((n: any) => <option key={n.node_id} value={n.node_id}>{n.node_id}</option>)}</select></label>)}
-                <span className="text-xs text-muted-foreground">DN300 · 混凝土</span>
+                <input name={`/segments/${i}/segment_id`} aria-label={`管段 ${i + 1} 编号`} className={`${fieldClass} max-w-24`} value={seg.segment_id} disabled={hasObjectLock("segments", i)} onChange={e => edit("segments", i, "segment_id", e.target.value)} />
+                {(["start_node_id", "end_node_id"] as const).map((key, j) => <label key={key} className="flex items-center gap-1"><span className="text-xs text-muted-foreground">{j === 0 ? "上游" : "下游"}</span><select name={`/segments/${i}/${key}`} aria-label={`${seg.segment_id} ${j === 0 ? "上游" : "下游"}`} className={`${fieldClass} max-w-28`} value={seg[key]} onChange={e => edit("segments", i, key, e.target.value)}><option value="">选择节点</option>{draft.nodes.map((n: any) => <option key={n.node_id} value={n.node_id}>{n.node_id}</option>)}</select></label>)}
+                <span className="text-xs text-muted-foreground font-mono">DN{seg.inner_diameter_mm != null && seg.inner_diameter_mm !== "" ? Math.round(Number(seg.inner_diameter_mm)) : "?"} · OD {seg.outer_diameter_mm ?? "?"} mm</span>
                 <Button size="sm" variant="ghost" aria-label={`删除管段 ${seg.segment_id}`} onClick={() => remove("segments", i)}><Trash2 size={14} /></Button>
               </div>
               <div className="grid grid-cols-2 xl:grid-cols-4 gap-3">{numeric("segments", i, "design_slope", "坡度 (m/m)")}{numeric("segments", i, "inner_diameter_mm", "实际内径 (mm)")}{numeric("segments", i, "outer_diameter_mm", "实际外径 (mm)")}
-                <label className="space-y-1"><span className="block text-xs text-muted-foreground">地表条件</span><select className={fieldClass} value={seg.surface_context || ""} onChange={e => edit("segments", i, "surface_context", e.target.value || null)}><option value="">请选择</option><option value="driveway">车行道</option><option value="sidewalk">人行道</option></select></label>
+                <label className="space-y-1"><span className="block text-xs text-muted-foreground">地表条件</span><select name={`/segments/${i}/surface_context`} aria-label={`${seg.segment_id} 地表条件`} className={fieldClass} value={seg.surface_context || ""} onChange={e => edit("segments", i, "surface_context", e.target.value || null)}><option value="">请选择</option><option value="driveway">车行道</option><option value="sidewalk">人行道</option></select></label>
               </div>
             </div>)}
           </div>
@@ -762,28 +839,33 @@ export function MunicipalWorkbench({
           {topNextStepCard}
           <div className="space-y-2"><h3 className="font-medium">检查结果{dirty ? "（对应已保存版本）" : ""}</h3>
             <p className="text-xs text-muted-foreground">几何与领域规则判断数值；视觉检查提供可定位的疑点。未检查项不算通过，也不代表已完成水力或工程合规审查。</p>
-            {problems.length === 0 ? <p>当前检查范围内没有待处理问题。</p> : <ul className="divide-y divide-border">{problems.map((issue: any, i: number) => <li key={i} className="py-2 space-y-1">
-              <p><span className="font-medium">{issue.status === "fail" ? "需修正" : "待补充"}</span> · {issue.object_ids?.join("、") || "管网"} · {issue.message || issue.detail || issue.evidence || issue.check_name}</p>
-              {issue.measured_value != null && <p className="text-xs text-muted-foreground">计算值 {String(issue.measured_value)} {issue.unit} · 要求 {String(issue.required_value ?? "待核实")}</p>}
-              <p className="text-xs text-muted-foreground break-words">{issue.rule_id}{issue.field_path ? ` · ${issue.field_path}` : ""}</p>
+            {problems.length === 0 ? <p>当前检查范围内没有待处理问题。</p> : <ul className="space-y-2">{problems.map((issue: any, i: number) => <li key={i} className={`rounded-lg border p-3 space-y-1.5 text-sm ${issue.status === "fail" ? "border-rose-500/35 border-l-4 border-l-rose-500 bg-rose-500/5" : "border-amber-500/35 border-l-4 border-l-amber-500 bg-amber-500/5"}`}>
+              <p className="leading-relaxed"><span className={`font-semibold ${issue.status === "fail" ? "text-rose-600 dark:text-rose-400" : "text-amber-600 dark:text-amber-400"}`}>{issue.status === "fail" ? "需修正" : "待补充"}</span> · {issue.object_ids?.join("、") || "管网"} · {issue.message || issue.detail || issue.evidence || issue.check_name}</p>
+              {issue.measured_value != null && <p className="text-xs font-medium text-foreground/85 tabular-nums">计算值 {fmtVal(issue.measured_value)} {issue.unit || ""} · 要求 {issue.required_value != null ? fmtVal(issue.required_value) : "待核实"}</p>}
+              {issue.rule_id && <p className="text-[11px] font-mono text-muted-foreground break-all">{issue.rule_id}{issue.field_path ? ` · ${issue.field_path}` : ""}</p>}
               {issue.evidence?.source_clause && <p className="text-xs text-muted-foreground break-words">依据：{issue.evidence.source_clause}</p>}
-              {issue.field_path && <button className="text-xs text-primary underline underline-offset-4" onClick={() => { const input = document.getElementsByName(issue.field_path)[0]; input?.scrollIntoView({ block: "center", behavior: "smooth" }); input?.focus() }}>定位参数</button>}
-              {onLocateObject && issue.object_ids?.[0] && <button type="button" className="ml-3 text-xs text-sky-600 dark:text-sky-400 underline underline-offset-4" onClick={() => onLocateObject(String(issue.object_ids[0]))}>定位 3D</button>}
+              <div className="flex flex-wrap items-center gap-3 pt-0.5">
+                {issue.field_path && <button type="button" className="text-xs font-medium text-primary hover:underline underline-offset-4" onClick={() => focusParameter(issue.field_path)}>定位参数</button>}
+                {onLocateObject && issue.object_ids?.[0] && <button type="button" className="text-xs font-medium text-sky-600 dark:text-sky-400 hover:underline underline-offset-4" onClick={() => onLocateObject(String(issue.object_ids[0]))}>定位 3D</button>}
+              </div>
             </li>)}</ul>}
           </div>
           {state.proposal && <div className="space-y-2"><h3 className="font-medium">建议修改</h3>{state.proposal.patches.length ? <>
-            <ul className="space-y-2">{state.proposal.patches.map((p, i) => <li key={i} className="break-words"><span className="font-medium">{p.path}</span>：{String(p.old_value)} → {String(p.value)}<p className="text-xs text-muted-foreground">{p.reason}</p></li>)}</ul>
+            <ul className="space-y-2">{state.proposal.patches.map((p, i) => <li key={i} className="break-words rounded-lg border border-border/70 bg-background px-3 py-2"><span className="font-medium font-mono text-xs">{p.path}</span>：<span className="tabular-nums">{fmtVal(p.old_value)} → {fmtVal(p.value)}</span><p className="text-xs text-muted-foreground">{p.reason}</p></li>)}</ul>
             <Button variant="outline" disabled={dirty || !!busy} onClick={() => action("apply", "应用修复并复查", { proposal_id: state.proposal?.proposal_id })}>应用这些修改并复查</Button>
           </> : <p className="text-muted-foreground">没有可安全自动修改的参数。请补充缺失条件、处理锁定冲突或人工调整。</p>}</div>}
           <div className="space-y-2"><h3 className="font-medium">视觉检查</h3>
             <p className="text-xs text-muted-foreground">当前检查：版本 {state.revision}{dirty ? "（表单有未保存修改，结果对应已保存版本）" : ""}；先生成三视图，再检查可定位疑点/证据不足/建议参数和有限补丁。确定性检查仍是工程判定来源。</p>
-            <div className="rounded-md border border-border p-2 space-y-1 text-xs text-muted-foreground">
-              <p>角色 critic_scad · profile {visionConfig?.profile || "未读取"} · 配置模型 {visionConfig?.configured_model || "—"}</p>
-              {visionConfig?.effective_model && visionConfig.effective_model !== visionConfig.configured_model && <p>实际首选模型：{visionConfig.effective_model}（原绑定模型无视觉能力或不可用）</p>}
-              <p>凭据变量 {visionConfig?.credential_env || "—"}：{visionConfig ? (visionConfig.credential_present ? "已配置（不显示值）" : "未配置") : "未读取"}；配置声明视觉能力：{visionConfig ? (visionConfig.configured_vision ? "是" : "否") : "未读取"}（声明不等于本轮真实调用成功）</p>
-              <p>OpenSCAD：{visionConfig?.openscad?.available ? "可用" : "不可用或未找到"}；单次有界重试：{visionConfig?.retry_max ?? 1} 次/模型，截止 {visionConfig?.timeout_s ?? 90} 秒。provider、端点和传输诊断见下方详情。</p>
-              {visionConfig && visionConfig.status !== "ready" && <p className="text-destructive break-words">{visionConfig.message || `配置状态：${visionConfig.status || "不可用"}`}</p>}
-            </div>
+            <details className="rounded-md border border-border/70 bg-muted/25 px-3 py-2 text-xs text-muted-foreground">
+              <summary className="cursor-pointer select-none font-medium text-foreground/80">视觉服务配置与凭据状态（点击展开详情）</summary>
+              <div className="pt-2 space-y-1 border-t border-border/50 mt-2">
+                <p>角色 critic_scad · profile {visionConfig?.profile || "未读取"} · 配置模型 {visionConfig?.configured_model || "—"}</p>
+                {visionConfig?.effective_model && visionConfig.effective_model !== visionConfig.configured_model && <p>实际首选模型：{visionConfig.effective_model}（原绑定模型无视觉能力或不可用）</p>}
+                <p>凭据变量 {visionConfig?.credential_env || "—"}：{visionConfig ? (visionConfig.credential_present ? "已配置（不显示值）" : "未配置") : "未读取"}；配置声明视觉能力：{visionConfig ? (visionConfig.configured_vision ? "是" : "否") : "未读取"}（声明不等于本轮真实调用成功）</p>
+                <p>OpenSCAD：{visionConfig?.openscad?.available ? "可用" : "不可用或未找到"}；单次有界重试：{visionConfig?.retry_max ?? 1} 次/模型，截止 {visionConfig?.timeout_s ?? 90} 秒。provider、端点和传输诊断见下方详情。</p>
+              </div>
+              {visionConfig && visionConfig.status !== "ready" && <p className="text-destructive break-words pt-1.5">{visionConfig.message || `配置状态：${visionConfig.status || "不可用"}`}</p>}
+            </details>
             {visualProposalApplied && <p className="rounded-md border border-border p-2 text-xs">视觉建议已应用并通过完整确定性复核；旧视觉结果与人工确认已失效。请重新执行视觉检查，确认疑点是否消除。</p>}
             <p className="text-muted-foreground">{visual ? visual.summary || visual.error || `已记录视觉结果（${visual.status || "待复核"}）` : "尚未执行。视觉检查会先生成轴测/正视/俯视图，再调用配置的视觉模型。"}</p>
             {visual && <div className="text-xs text-muted-foreground space-y-0.5">
@@ -800,7 +882,7 @@ export function MunicipalWorkbench({
             {visual?.preview && <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">{["iso", "front", "top"].map((view, i) => <figure key={view}><AuthPreviewImage className="w-full rounded border border-border" src={`/api/v1/municipal/${encodeURIComponent(sessionId || "")}/preview/${view}?revision=${visual.revision ?? state.revision}`} alt={`${["轴测", "正视", "俯视"][i]}图，版本 ${visual.revision ?? state.revision}`} /><figcaption className="text-xs text-muted-foreground">{["轴测", "正视", "俯视"][i]} · 已保存版本 {visual.revision ?? state.revision}</figcaption></figure>)}</div>}
             {!!visualPatches.length && <div className="rounded-md border border-border p-2 space-y-1">
               <p className="font-medium">视觉建议的有限修改（尚未应用）</p>
-              <ul className="space-y-1 text-xs">{visualPatches.map((p, i) => <li key={i} className="break-words"><span className="font-medium">{p.path}</span>：{String(p.old_value)} → {String(p.value)}<span className="block text-muted-foreground">{p.reason}</span></li>)}</ul>
+              <ul className="space-y-1 text-xs">{visualPatches.map((p, i) => <li key={i} className="break-words"><span className="font-medium">{p.path}</span>：{fmtVal(p.old_value)} → {fmtVal(p.value)}<span className="block text-muted-foreground">{p.reason}</span></li>)}</ul>
               {visualPatchTouchesLock && <p className="text-xs text-destructive">该建议触碰锁定参数，后端会拒绝应用；请先明确解锁并重新检查。</p>}
               <Button variant="outline" disabled={dirty || !!busy || visualPatchTouchesLock} onClick={() => action("propose", "展示视觉修复建议", { source: "visual" })}>审阅视觉修改建议</Button>
               <p className="text-xs text-muted-foreground">应用后会重新运行完整确定性校验；旧视觉结果和人工确认失效，必须再次视觉检查才能声称视觉疑点已修复。</p>
@@ -902,7 +984,7 @@ export function MunicipalWorkbench({
         </div> : null)
 
   if (variant === "tab") {
-    return <section className="h-full w-full bg-background flex flex-col min-h-0" aria-label="管网检查与修复">
+    return <section ref={sectionRef} className="h-full w-full bg-background flex flex-col min-h-0" aria-label="管网检查与修复">
       {!sessionId ? (
         <div className="flex-1 flex flex-col items-center justify-center p-6 pt-20 text-center space-y-3">
           <p className="text-sm font-medium text-foreground">先新建或选择一个市政工程对话，再补充坐标、标高和管材尺寸</p>
@@ -915,9 +997,9 @@ export function MunicipalWorkbench({
             </Button>
           )}
         </div>
-      ) : (
-        <div className="flex-1 min-h-0 overflow-y-auto lg:overflow-hidden grid grid-cols-1 lg:grid-cols-12 pt-28 lg:pt-16">
-          <div className="lg:col-span-5 lg:h-full lg:overflow-y-auto px-5 py-5 border-b lg:border-b-0 lg:border-r border-border/60 space-y-5 text-sm bg-background/80">
+      ) : isSplitLayout ? (
+        <div className="flex-1 min-h-0 overflow-hidden grid grid-cols-12 pt-28 xl:pt-16">
+          <div className="col-span-5 h-full overflow-y-auto px-5 py-5 border-r border-border/60 space-y-5 text-sm bg-background">
             <div className="flex items-center justify-between gap-2 pb-3 border-b border-border/60">
               <span className="text-sm font-semibold">管网参数与条件</span>
               <span className="text-xs text-muted-foreground">
@@ -926,8 +1008,23 @@ export function MunicipalWorkbench({
             </div>
             {leftFormContent}
           </div>
-          <div className="lg:col-span-7 lg:h-full lg:overflow-y-auto px-6 py-5 space-y-5 text-sm bg-muted/15">
+          <div className="col-span-7 h-full overflow-y-auto px-6 py-5 space-y-5 text-sm bg-muted/15">
             {rightReviewContent}
+          </div>
+        </div>
+      ) : (
+        <div className="flex-1 min-h-0 overflow-y-auto pt-28 space-y-4 pb-8 px-3">
+          <div className="rounded-xl border border-border/70 bg-muted/10 px-4 py-4 space-y-4 text-sm">
+            {rightReviewContent}
+          </div>
+          <div className="rounded-xl border border-border/70 bg-background px-4 py-4 space-y-4 text-sm">
+            <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-border/60">
+              <span className="text-sm font-semibold">管网参数与条件</span>
+              <span className="text-xs text-muted-foreground">
+                {dirty ? "有未保存修改" : state ? `版本 ${state.revision} · ${ready ? "可人工复核" : "待处理"}` : "补充工程条件"}
+              </span>
+            </div>
+            {leftFormContent}
           </div>
         </div>
       )}

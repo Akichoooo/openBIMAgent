@@ -75,6 +75,7 @@ class CustomType(StrEnum):
     RUN_INTERRUPTED = "run_interrupted"
     RUN_RESUMED = "run_resumed"
     CONSTRAINT_OVERRIDE_AUDIT = "constraint_override_audit"
+    MUNICIPAL_CHECKPOINT = "municipal_checkpoint"
 
 
 class MessagePayload(BaseModel):

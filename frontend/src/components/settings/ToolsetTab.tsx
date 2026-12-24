@@ -1,19 +1,14 @@
 import React, { useEffect, useState } from "react"
 import { api, HostStatus } from "@/services/api"
+import { emit } from "@/lib/events"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import {
-  Wrench,
   RefreshCw,
-  Layers,
-  ShieldCheck,
   Compass,
   Hammer,
   MessageSquare,
   Server,
-  Box,
-  Check,
-  Terminal,
   Cpu,
 } from "lucide-react"
 import { toast } from "sonner"
@@ -52,17 +47,29 @@ const FOUNDATIONAL_ENGINES: FoundationalEngine[] = [
 
 export const ToolsetTab: React.FC = () => {
   const [preset, setPreset] = useState<"minimal" | "modeling" | "full">("modeling")
+  const [savedPreset, setSavedPreset] = useState<"minimal" | "modeling" | "full">("modeling")
+  const [openscadAvailable, setOpenscadAvailable] = useState<boolean | null>(null)
   const [hosts, setHosts] = useState<HostStatus[]>([])
   const [loadingHosts, setLoadingHosts] = useState(false)
   const [restartingId, setRestartingId] = useState<string | null>(null)
   const [savingPreset, setSavingPreset] = useState(false)
+  const presetDirty = preset !== savedPreset
 
   const loadData = async () => {
     try {
-      const ts = await api.getToolset().catch(() => ({ preset: "modeling" as const }))
-      if (ts && ts.preset) setPreset(ts.preset)
+      const ts = await api.getToolset().catch(() => null)
+      if (ts && ts.preset) {
+        setPreset(ts.preset)
+        setSavedPreset(ts.preset)
+      }
+      if (ts && (ts as any).engines?.openscad) {
+        setOpenscadAvailable(!!(ts as any).engines.openscad.available)
+      } else {
+        setOpenscadAvailable(null)
+      }
     } catch (e) {
       console.error(e)
+      setOpenscadAvailable(null)
     }
 
     setLoadingHosts(true)
@@ -80,22 +87,24 @@ export const ToolsetTab: React.FC = () => {
     loadData()
   }, [])
 
-  const handleSelectPreset = async (val: "minimal" | "modeling" | "full") => {
-    setPreset(val)
+  const handleSavePreset = async () => {
     setSavingPreset(true)
     try {
-      await api.setToolset(val)
-      toast.success(`求解权限已设为: ${val.toUpperCase()}`)
-    } catch (e) {
+      await api.setToolset(preset)
+      setSavedPreset(preset)
+      emit("wb-toolset-change", { preset })
+      const labelMap = { minimal: "精简只读", modeling: "建模自愈", full: "全量工具" }
+      toast.success(`工具集预设已保存并生效：${labelMap[preset]}`)
+    } catch (e: any) {
       console.error(e)
-      toast.error("设置失败")
+      toast.error("工具集保存失败：" + (e?.message || "网络错误"))
     } finally {
       setSavingPreset(false)
     }
   }
 
-  const handleResetDefault = async () => {
-    handleSelectPreset("modeling")
+  const handleResetDefault = () => {
+    setPreset("modeling")
   }
 
   const handleRestartHost = async (hostId: string) => {
@@ -115,23 +124,23 @@ export const ToolsetTab: React.FC = () => {
   const presetOptions = [
     {
       id: "minimal" as const,
-      title: "Ask (极简方案与答疑)",
-      desc: "仅挂载只读分析与规范检视算子。超低 Token 消耗，适合图纸核验、碰撞审图与答疑，严禁任何写盘或构件增删。",
-      badge: "只读低耗",
+      title: "精简只读工具集",
+      desc: "只挂载浏览、规范检视与导出所需的轻量工具算子。上下文开销最小，适合状态查询与图纸核验。",
+      badge: "低 Token",
       icon: MessageSquare,
     },
     {
       id: "modeling" as const,
-      title: "Plan (方案规划与追问)",
-      desc: "完整推演市政管线排布与规划设计，主动追问不确定参数，推演检查井跌水与标高规划。（默认生产推荐）",
-      badge: "推荐生产",
+      title: "建模自愈工具集",
+      desc: "挂载几何生成、领域规则校核与纠偏自愈所需工具（默认生产推荐）。",
+      badge: "默认推荐",
       icon: Compass,
     },
     {
       id: "full" as const,
-      title: "Build (直接建模与自愈)",
-      desc: "包含三维几何放样、IFC 构件写盘、几何布尔自愈与外部 DCC 宿主进程 (Blender/Vectorworks) IPC 联动。",
-      badge: "全能自主",
+      title: "全量扩展工具集",
+      desc: "在建模自愈基础上，追加规范深度检索、审图与全部扩展工具，覆盖复杂多宿主协同。",
+      badge: "全能力",
       icon: Hammer,
     },
   ]
@@ -156,18 +165,27 @@ export const ToolsetTab: React.FC = () => {
           </Button>
           <Button
             size="sm"
-            onClick={() => handleSelectPreset(preset)}
-            disabled={savingPreset}
-            className="h-8 px-4 text-xs font-medium bg-violet-600 hover:bg-violet-700 text-white rounded-lg shadow-sm transition-all"
+            onClick={handleSavePreset}
+            disabled={savingPreset || !presetDirty}
+            className={`h-8 px-4 text-xs font-medium rounded-lg shadow-sm transition-all ${
+              presetDirty
+                ? "bg-violet-600 hover:bg-violet-700 text-white"
+                : "bg-emerald-600/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30"
+            }`}
           >
-            {savingPreset ? "保存中..." : "保存生效"}
+            {savingPreset ? "保存中..." : presetDirty ? "保存并生效" : "已生效"}
           </Button>
         </div>
       </div>
 
-      {/* 权限预设卡片群 (精美紫罗兰选中态) */}
+      {/* 工具集预设卡片群 */}
       <div className="space-y-2.5">
-        <h3 className="text-sm font-semibold text-foreground">执行权限等级</h3>
+        <div className="space-y-1">
+          <h3 className="text-sm font-semibold text-foreground">Agent 工具集预设（工具挂载范围，非审批权限）</h3>
+          <p className="text-xs text-muted-foreground">
+            这里只决定模型可以调用哪些工具算子（全局生效，点击卡片选择后需点「保存并生效」）。「每次确认 / 关键确认 / 全程审批」等操作拦截严格程度，请在对话底部「审批档位」切换。
+          </p>
+        </div>
         <div className="grid grid-cols-1 gap-2.5">
           {presetOptions.map((opt) => {
             const Icon = opt.icon
@@ -175,7 +193,7 @@ export const ToolsetTab: React.FC = () => {
             return (
               <div
                 key={opt.id}
-                onClick={() => handleSelectPreset(opt.id)}
+                onClick={() => setPreset(opt.id)}
                 className={`flex items-start justify-between p-4 rounded-xl border cursor-pointer transition-all ${
                   isSelected
                     ? "border-violet-300 dark:border-violet-700 bg-violet-50/60 dark:bg-violet-950/25 shadow-2xs"
@@ -236,7 +254,13 @@ export const ToolsetTab: React.FC = () => {
             <Cpu className="h-4 w-4 text-violet-600 dark:text-violet-400" />
             <h3 className="text-sm font-semibold text-foreground">本地核心计算引擎</h3>
           </div>
-          <span className="text-xs text-neutral-400">全部开箱即用 · 纯本地沙箱托管运行</span>
+          <span className="text-xs text-neutral-400">
+            {openscadAvailable === false
+              ? "OpenSCAD 未检测到 · 视觉几何预览自动回退内置内核"
+              : openscadAvailable === true
+              ? "本地引擎就绪 · OpenSCAD 已检测可用"
+              : "本地引擎就绪 · OpenSCAD 状态检测中"}
+          </span>
         </div>
 
         <div className="rounded-xl border border-neutral-200/80 dark:border-neutral-800 overflow-hidden bg-white dark:bg-neutral-900 shadow-2xs">
@@ -265,12 +289,31 @@ export const ToolsetTab: React.FC = () => {
                   </div>
                 </div>
 
-                {/* 2. 状态：发光绿色圆点 */}
+                {/* 2. 状态：真实探测，不虚报绿灯 */}
                 <div className="col-span-3 flex items-center justify-center space-x-1.5">
-                  <span className="w-2 h-2 rounded-full bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.5)] shrink-0" />
-                  <span className="text-emerald-600 dark:text-emerald-400 text-xs font-medium">
-                    已就绪
-                  </span>
+                  {eng.name.includes("OpenSCAD") ? (
+                    openscadAvailable === null ? (
+                      <>
+                        <span className="w-2 h-2 rounded-full bg-neutral-400 shrink-0" />
+                        <span className="text-neutral-500 text-xs font-medium">检测中…</span>
+                      </>
+                    ) : openscadAvailable ? (
+                      <>
+                        <span className="w-2 h-2 rounded-full bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.5)] shrink-0" />
+                        <span className="text-emerald-600 dark:text-emerald-400 text-xs font-medium">已就绪</span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0" />
+                        <span className="text-amber-600 dark:text-amber-400 text-xs font-medium">未安装 · 回退内置</span>
+                      </>
+                    )
+                  ) : (
+                    <>
+                      <span className="w-2 h-2 rounded-full bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.5)] shrink-0" />
+                      <span className="text-emerald-600 dark:text-emerald-400 text-xs font-medium">已就绪</span>
+                    </>
+                  )}
                 </div>
 
                 {/* 3. 调用类型 */}

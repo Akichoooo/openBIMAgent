@@ -92,27 +92,27 @@ describe("buildSessionEventsStreamUrl — EventSource 鉴权（?token=）", () =
   })
 
   it("无令牌（vite dev）时返回裸地址", () => {
-    expect(buildSessionEventsStreamUrl("sess-1")).toBe("/api/v1/sessions/sess-1/events/stream")
+    expect(buildSessionEventsStreamUrl("sess-1")).toBe("/api/v1/sessions/sess-1/events/stream?follow=1")
   })
 
   it("window.__WB_TOKEN 存在时追加 ?token=", () => {
     window.__WB_TOKEN = "tok-abc"
     expect(buildSessionEventsStreamUrl("sess-1")).toBe(
-      "/api/v1/sessions/sess-1/events/stream?token=tok-abc"
+      "/api/v1/sessions/sess-1/events/stream?follow=1&token=tok-abc"
     )
   })
 
   it("window.__WB_TOKEN 缺失时回退 localStorage 缓存令牌", () => {
     localStorage.setItem("openbimagent_token", "tok-cached")
     expect(buildSessionEventsStreamUrl("sess-1")).toBe(
-      "/api/v1/sessions/sess-1/events/stream?token=tok-cached"
+      "/api/v1/sessions/sess-1/events/stream?follow=1&token=tok-cached"
     )
   })
 
   it("令牌含特殊字符时正确编码", () => {
     window.__WB_TOKEN = "a+b/c="
     expect(buildSessionEventsStreamUrl("sess-1")).toBe(
-      "/api/v1/sessions/sess-1/events/stream?token=a%2Bb%2Fc%3D"
+      "/api/v1/sessions/sess-1/events/stream?follow=1&token=a%2Bb%2Fc%3D"
     )
   })
 })

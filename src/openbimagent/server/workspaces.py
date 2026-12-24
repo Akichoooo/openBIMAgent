@@ -47,7 +47,7 @@ def _load() -> dict[str, Any]:
     data.setdefault("items", [])
     for it in data.get("items", []):
         it.setdefault("execution_mode", "agent")
-        it.setdefault("outside_file_access", "allow")
+        it.setdefault("outside_file_access", "ask")
         it.setdefault("terminal_auto_exec", "ask")
         it.setdefault("artifact_review_policy", "proceed")
         it.setdefault("folders", [it.get("path")] if it.get("path") else [])
@@ -124,6 +124,7 @@ def register_workspace_routes(app: FastAPI) -> None:
         return {
             "status": "success",
             "current": data.get("current"),
+            "repo_root": str(_REPO_ROOT),
             "items": [{**it, "session_count": counts.get(str(it.get("id")), 0)} for it in items],
         }
 
@@ -160,7 +161,7 @@ def register_workspace_routes(app: FastAPI) -> None:
                     "created_at": now,
                     "last_opened": now,
                     "execution_mode": "agent",
-                    "outside_file_access": "allow",
+                    "outside_file_access": "ask",
                     "terminal_auto_exec": "ask",
                     "artifact_review_policy": "proceed",
                     "folders": [resolved],

@@ -208,7 +208,10 @@ export interface MunicipalState {
 export interface SessionEvent {
   id: string
   type: string
+  event_type?: string
   created_at: string
+  timestamp?: string
+  parentId?: string | null
   payload?: any
 }
 
@@ -237,9 +240,21 @@ export interface ProviderItem {
   models: ProviderModel[]
 }
 
+export interface BaselineModelInfo {
+  model: string
+  base_url: string
+  api_key_set: boolean
+  source: "baseline" | "custom_fallback" | string
+  effective_model: string
+  effective_base_url: string
+  llm_ready: boolean
+}
+
 export interface ModelsSettingsData {
   providers: ProviderItem[]
   current: string
+  llm_ready?: boolean
+  baseline?: BaselineModelInfo
 }
 
 export type LocalPermissionMode = "request_review" | "default" | "auto" | "turbo"
@@ -419,9 +434,9 @@ if (typeof window !== "undefined" && window.__WB_TOKEN) {
  * 由后端改为接受 ?token= 查询参数；无令牌（vite dev）时保持裸地址。
  */
 export function buildSessionEventsStreamUrl(sessionId: string): string {
-  const base = `/api/v1/sessions/${encodeURIComponent(sessionId)}/events/stream`
+  const base = `/api/v1/sessions/${encodeURIComponent(sessionId)}/events/stream?follow=1`
   const token = getWorkbenchToken()
-  return token ? `${base}?token=${encodeURIComponent(token)}` : base
+  return token ? `${base}&token=${encodeURIComponent(token)}` : base
 }
 
 /** 事件是否暗示 compiled_utility_ir 产物已新建/更新（驱动 3D 视口免手动刷新） */
@@ -497,6 +512,7 @@ export type ThreadItem =
   | { kind: "message"; ev: SessionEvent }
   | { kind: "tool"; card: ToolCardModel }
   | { kind: "marker"; marker: LifecycleMarkerModel }
+  | { kind: "checkpoint"; ev: SessionEvent }
 
 function isResultPhase(p: any): boolean {
   return p.phase === "result" || p.status != null || p.result_llm_view != null || p.result_ui_view != null
@@ -587,6 +603,10 @@ export function deriveThreadView(events: SessionEvent[]): ThreadItem[] {
     if (ev.type === "custom") {
       const p = ev.payload || {}
       const ct = p.customType
+      if (ct === "municipal_checkpoint") {
+        items.push({ kind: "checkpoint", ev })
+        continue
+      }
       const rid = p.request_id ? String(p.request_id) : ""
       if (SUBAGENT_TERMINAL_TYPES.has(ct)) {
         if (rid && claimed.has(rid)) continue // 卡已翻终态徽章
@@ -666,6 +686,41 @@ function getHeaders(custom: Record<string, string> = {}): Record<string, string>
   }
 }
 
+function parseErrorResponse(text: string, status: number, statusText: string): Error {
+  let msg = text
+  let code: string | undefined
+  try {
+    const j = JSON.parse(text)
+    const rawDetail = j.detail
+    if (j.code) code = String(j.code)
+    else if (rawDetail && typeof rawDetail === "object" && !Array.isArray(rawDetail) && rawDetail.code) {
+      code = String(rawDetail.code)
+    }
+    if (typeof j.error === "string" && j.error) {
+      msg = j.error
+    } else if (typeof rawDetail === "string" && rawDetail) {
+      msg = rawDetail
+    } else if (Array.isArray(rawDetail) && rawDetail.length > 0) {
+      msg = rawDetail
+        .map((d: any) => {
+          const loc = Array.isArray(d?.loc) ? d.loc.filter((x: any) => x !== "body").join(".") : ""
+          return loc ? `${loc}: ${d?.msg || "参数格式不正确"}` : String(d?.msg || d)
+        })
+        .join("；")
+    } else if (rawDetail && typeof rawDetail === "object" && typeof rawDetail.error === "string") {
+      msg = rawDetail.error
+    } else if (typeof j.message === "string" && j.message) {
+      msg = j.message
+    }
+  } catch {
+    // keep raw text
+  }
+  const err = new Error(msg || `HTTP ${status} ${statusText}`) as Error & { status?: number; code?: string }
+  err.status = status
+  if (code) err.code = code
+  return err
+}
+
 async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
   const headers = getHeaders((options.headers as Record<string, string>) || {})
   const resp = await fetch(url, {
@@ -674,15 +729,7 @@ async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
   })
   if (!resp.ok) {
     const text = await resp.text().catch(() => "")
-    let errDetail = text
-    try {
-      const j = JSON.parse(text)
-      const detail = j.detail || j.error || j.message
-      errDetail = typeof detail === "string" ? detail : detail ? JSON.stringify(detail) : text
-    } catch {
-      // fallback
-    }
-    throw new Error(errDetail || `HTTP ${resp.status} ${resp.statusText}`)
+    throw parseErrorResponse(text, resp.status, resp.statusText)
   }
   return resp.json()
 }
@@ -711,7 +758,14 @@ export const api = {
 
   async getSessionEvents(sessionId: string, tail = 300): Promise<SessionEvent[]> {
     const res = await request<any>(`/api/v1/sessions/${sessionId}/events?tail=${tail}`)
-    return res.events || []
+    const raw = Array.isArray(res) ? res : (res?.events || res?.data?.items || [])
+    return raw.map((ev: any) => ({
+      ...ev,
+      id: ev.id || ev.event_id || `${ev.seq ?? Math.random()}`,
+      type: ev.type || ev.event_type || "",
+      created_at: ev.created_at || ev.timestamp || "",
+      timestamp: ev.timestamp || ev.created_at || "",
+    }))
   },
 
   async renameSession(sessionId: string, title: string): Promise<any> {
@@ -1047,9 +1101,15 @@ export const api = {
   },
 
   // Toolset
-  async getToolset(): Promise<{ preset: "minimal" | "modeling" | "full" }> {
+  async getToolset(): Promise<{
+    preset: "minimal" | "modeling" | "full"
+    engines?: { openscad?: { available: boolean; path?: string | null; fallback?: string } }
+  }> {
     const res = await request<any>("/api/v1/toolset")
-    return { preset: res.current || res.preset || "modeling" }
+    return {
+      preset: res.current || res.preset || "modeling",
+      engines: res.engines,
+    }
   },
 
   async setToolset(preset: "minimal" | "modeling" | "full"): Promise<any> {
@@ -1247,7 +1307,8 @@ export const api = {
     signal?: AbortSignal,
     effort?: string,
     mode?: string,
-    refs?: Array<{ kind: string; name: string }>
+    refs?: Array<{ kind: string; name: string }>,
+    permissionMode?: LocalPermissionMode
   ): Promise<void> {
     const resp = await fetch("/api/v1/chat/stream", {
       method: "POST",
@@ -1258,27 +1319,21 @@ export const api = {
         ...(effort ? { effort } : {}),
         ...(mode ? { mode } : {}),
         ...(refs && refs.length ? { refs } : {}),
+        ...(permissionMode ? { permission_mode: permissionMode } : {}),
       }),
       signal,
     })
     if (!resp.ok || !resp.body) {
-      // 4xx/5xx（如 422 未配置基线 LLM）返回 JSONResponse 而非 SSE，解析 error 文案
       const text = await resp.text().catch(() => "")
-      let msg = text
-      try {
-        const j = JSON.parse(text)
-        msg = j.error || text
-      } catch {
-        // 保留原始文本
-      }
-      throw new Error(msg || `HTTP ${resp.status} ${resp.statusText}`)
+      throw parseErrorResponse(text, resp.status, resp.statusText)
     }
     const reader = resp.body.getReader()
     const decoder = new TextDecoder()
     let buffer = ""
+    let doneReceived = false
     for (;;) {
       const { done, value } = await reader.read()
-      if (done) break
+      if (done || doneReceived) break
       buffer += decoder.decode(value, { stream: true })
       const frames = buffer.split("\n\n")
       buffer = frames.pop() ?? "" // 末尾不完整帧留待下次拼接
@@ -1311,13 +1366,40 @@ export const api = {
             break
           case "done":
             handlers.onDone?.(data)
+            doneReceived = true
             break
-          case "error":
-            handlers.onError?.(data.error ?? "流式对话出错")
-            break
+          case "error": {
+            const errMsg = data.error ?? "流式对话出错"
+            handlers.onError?.(errMsg)
+            const err = new Error(errMsg) as Error & { code?: string; inStream?: boolean }
+            if (data.code) err.code = String(data.code)
+            err.inStream = true
+            // 不 await cancel()：底层 chunked 关闭握手可能挂起十余秒，导致 catch/finally 延迟、界面假死「推理中」
+            void reader.cancel().catch(() => {})
+            try { reader.releaseLock() } catch {}
+            throw err
+          }
         }
+        if (doneReceived) break
       }
     }
+    try { reader.releaseLock() } catch {}
+  },
+
+  async saveBaselineModel(payload: { model: string; base_url: string; api_key: string }): Promise<any> {
+    return request("/api/v1/settings/llm", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    })
+  },
+
+  async clearBaselineModel(): Promise<{ status: string; message?: string; llm_ready?: boolean }> {
+    return request("/api/v1/settings/models/baseline/clear", { method: "POST" })
+  },
+
+  async probeBaselineModel(): Promise<{ status: string; model?: string; base_url?: string; latency_ms?: number; error?: string }> {
+    return request("/api/v1/settings/models/baseline/probe", { method: "POST" })
   },
 
   async getSessionArtifact(sessionId: string, name = "compiled_utility_ir.json"): Promise<any> {

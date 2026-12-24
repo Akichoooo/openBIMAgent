@@ -38,7 +38,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
     workspace.execution_mode || "agent"
   )
   const [outsideFileAccess, setOutsideFileAccess] = useState<"allow" | "ask" | "deny">(
-    workspace.outside_file_access || "allow"
+    workspace.outside_file_access || "ask"
   )
   const [terminalAutoExec, setTerminalAutoExec] = useState<"proceed" | "ask">(
     workspace.terminal_auto_exec || "ask"
@@ -56,7 +56,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
   useEffect(() => {
     setName(workspace.name)
     setExecutionMode(workspace.execution_mode || "agent")
-    setOutsideFileAccess(workspace.outside_file_access || "allow")
+    setOutsideFileAccess(workspace.outside_file_access || "ask")
     setTerminalAutoExec(workspace.terminal_auto_exec || "ask")
     setArtifactReviewPolicy(workspace.artifact_review_policy || "proceed")
     setFolders(
@@ -238,7 +238,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
               className="w-full py-2 flex items-center justify-center space-x-1.5 rounded-lg border border-dashed border-border/80 hover:border-primary/60 hover:bg-muted/30 text-xs text-muted-foreground hover:text-foreground transition-all"
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>+ Add Folder（添加关联目录）</span>
+              <span>添加关联目录</span>
             </button>
           )}
         </div>
@@ -248,9 +248,9 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
       <div className="space-y-3">
         <h3 className="text-sm font-semibold text-foreground">智能体执行预设</h3>
         <div className="divide-y divide-border/50 rounded-xl border border-border/70 bg-card/40 overflow-hidden">
-          {/* 重点: Security Preset / 执行模式 */}
-          <div className="flex items-center justify-between p-4 hover:bg-muted/20 transition-colors">
-            <div className="space-y-0.5 max-w-[65%]">
+          {/* 重点: 工程默认执行档位 */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 hover:bg-muted/20 transition-colors">
+            <div className="space-y-0.5 sm:max-w-[62%]">
               <div className="text-xs font-medium text-foreground flex items-center gap-1.5">
                 {executionMode === "agent" ? (
                   <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
@@ -259,33 +259,33 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
                 ) : (
                   <Eye className="h-3.5 w-3.5 text-sky-500" />
                 )}
-                <span>Security Preset（安全与执行模式）</span>
+                <span>工程默认执行模式</span>
               </div>
               <p className="text-[11px] text-muted-foreground leading-relaxed">
-                控制智能体在该项目下的执行权限：审批模式需人工确认关键操作，自主执行自动放行。
+                作为本工程新建任务的初始执行档位；单次任务仍可在对话底部切换审批严格程度。
               </p>
             </div>
             <Select value={executionMode} onValueChange={handleModeChange}>
-              <SelectTrigger className="w-52 h-8 text-xs">
+              <SelectTrigger className="w-full sm:w-48 h-8 text-xs shrink-0">
                 <SelectValue placeholder="选择执行模式" />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="agent" className="text-xs">
                   <div className="flex items-center space-x-2">
                     <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
-                    <span>审批模式 (推荐安全)</span>
+                    <span>标准智能体（含审批拦截）</span>
                   </div>
                 </SelectItem>
                 <SelectItem value="yolo" className="text-xs text-rose-500">
                   <div className="flex items-center space-x-2">
                     <Hammer className="h-3.5 w-3.5 text-rose-500" />
-                    <span>自主执行 (Autonomous)</span>
+                    <span>高自主执行（少拦截）</span>
                   </div>
                 </SelectItem>
                 <SelectItem value="plan" className="text-xs text-sky-500">
                   <div className="flex items-center space-x-2">
                     <Eye className="h-3.5 w-3.5 text-sky-500" />
-                    <span>只读方案 (Plan-only)</span>
+                    <span>只读规划（禁止写操作）</span>
                   </div>
                 </SelectItem>
               </SelectContent>
@@ -293,44 +293,44 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
           </div>
 
           {/* Outside of folders file access policy */}
-          <div className="flex items-center justify-between p-4 hover:bg-muted/20 transition-colors">
-            <div className="space-y-0.5 max-w-[65%]">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 hover:bg-muted/20 transition-colors">
+            <div className="space-y-0.5 sm:max-w-[62%]">
               <div className="text-xs font-medium text-foreground">
-                Outside of folders file access policy（跨目录文件访问策略）
+                跨目录文件访问策略
               </div>
               <p className="text-[11px] text-muted-foreground leading-relaxed">
-                配置智能体访问该工作目录以外的磁盘文件时的安全约束。
+                配置智能体访问该工作目录以外的磁盘文件时的安全约束（默认逐次审批）。
               </p>
             </div>
             <Select value={outsideFileAccess} onValueChange={handleOutsideAccessChange}>
-              <SelectTrigger className="w-52 h-8 text-xs">
+              <SelectTrigger className="w-full sm:w-48 h-8 text-xs shrink-0">
                 <SelectValue placeholder="选择策略" />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="allow" className="text-xs">Allow（允许跨目录读写）</SelectItem>
-                <SelectItem value="ask" className="text-xs">Ask（跨目录必须审批）</SelectItem>
-                <SelectItem value="deny" className="text-xs">Deny（严禁越界访问）</SelectItem>
+                <SelectItem value="allow" className="text-xs">允许（直接跨目录读写）</SelectItem>
+                <SelectItem value="ask" className="text-xs">询问（跨目录必须审批）</SelectItem>
+                <SelectItem value="deny" className="text-xs">禁止（严禁越界访问）</SelectItem>
               </SelectContent>
             </Select>
           </div>
 
           {/* Terminal Command Auto Execution */}
-          <div className="flex items-center justify-between p-4 hover:bg-muted/20 transition-colors">
-            <div className="space-y-0.5 max-w-[65%]">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 hover:bg-muted/20 transition-colors">
+            <div className="space-y-0.5 sm:max-w-[62%]">
               <div className="text-xs font-medium text-foreground">
-                Terminal Command Auto Execution（终端命令自动执行）
+                终端命令自动执行
               </div>
               <p className="text-[11px] text-muted-foreground leading-relaxed">
                 控制终端 Shell/Python 执行命令在运行前是否必须经过人工批准。
               </p>
             </div>
             <Select value={terminalAutoExec} onValueChange={handleTerminalExecChange}>
-              <SelectTrigger className="w-52 h-8 text-xs">
+              <SelectTrigger className="w-full sm:w-48 h-8 text-xs shrink-0">
                 <SelectValue placeholder="选择执行策略" />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="ask" className="text-xs">Always Ask（总是人工审批）</SelectItem>
-                <SelectItem value="proceed" className="text-xs">Always Proceed（自动直接放行）</SelectItem>
+                <SelectItem value="ask" className="text-xs">总是人工审批</SelectItem>
+                <SelectItem value="proceed" className="text-xs">自动直接放行</SelectItem>
               </SelectContent>
             </Select>
           </div>

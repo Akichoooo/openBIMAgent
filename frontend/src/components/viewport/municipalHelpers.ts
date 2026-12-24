@@ -197,6 +197,25 @@ export function buildPreviewIrFromPatches(
  * 内/外径缺失时退化为参考线，绝不把 DN 当外径，也绝不补造高程。
  * originalCandidate 用于判定哪些管段被补丁改动（预览只画改动段）。
  */
+/**
+ * 解析市政模型在画布（2D / 纵断面 / 3D）上的展示几何：
+ * 1. 校核通过时优先使用真实 compiled_ir（实体几何）；
+ * 2. 校核未通过（compiled_ir 为 null，存在待修正问题）时，回退到候选草稿 candidate 的全量预览几何，
+ *    避免「越有问题需要看图定位，画布越空白」；仅使用真实坐标、锚点标高与坡度推算，绝不编造尺寸/标高，
+ *    并通过 preview_from_candidate 标记供界面如实提示。
+ */
+export function resolveMunicipalDisplayIr(state: MunicipalState | null | undefined): any | null {
+  if (!state) return null
+  const collision = state.candidate?.collision_context
+  if (state.validation?.compiled_ir) {
+    return { ...state.validation.compiled_ir, preview_collision_context: collision }
+  }
+  if (!state.candidate) return null
+  const draftIr = buildIrFromCandidate(state.candidate)
+  if (!draftIr) return null
+  return { ...draftIr, preview_from_candidate: true, preview_collision_context: collision }
+}
+
 export function buildIrFromCandidate(candidate: any, baseIr?: any, originalCandidate?: any): any | null {
   if (!candidate) return null
   try {

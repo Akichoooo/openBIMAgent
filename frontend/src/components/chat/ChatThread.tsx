@@ -92,12 +92,28 @@ const SLASH_COMMANDS = [
 
 const fmtK = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n))
 
+function normalizeModelError(err: any, streamFrameError?: string): string {
+  const code = String(err?.code || "")
+  const status = Number(err?.status || 0)
+  const raw = String(streamFrameError || err?.message || err || "网络连接异常")
+  if (code === "llm_not_configured" || (status === 422 && /模型|Key|API/i.test(raw))) {
+    return "未配置模型 API Key（或 Key 已被清除）。请到「模型服务」配置基线 API Key，系统不会运行离线模板冒充模型。"
+  }
+  if (status === 401 || status === 403 || /401|403|invalid.*key|unauthorized/i.test(raw)) {
+    return "模型服务鉴权失败：请检查 API Key 是否有效、是否过期，或在「模型服务」重新填写 Key。"
+  }
+  if (/fetch failed|Failed to fetch|ECONNREFUSED|ConnectError|连接拒绝/i.test(raw)) {
+    return "无法连接模型服务地址（请检查 Base URL、网络代理或本地模型端点是否已启动）。"
+  }
+  return raw.replace(/^Error:\s*/i, "").slice(0, 400)
+}
+
 // 「对话设置」面板的选项：与输入框下方的权限芯片、模型选择器同源，集中一处便于查找
 const PERMISSION_MODE_OPTIONS: Array<{ id: LocalPermissionMode; label: string; desc: string }> = [
-  { id: "request_review", label: "Review", desc: "全程审批" },
-  { id: "default", label: "Default", desc: "标准" },
-  { id: "auto", label: "Auto", desc: "工作区自治" },
-  { id: "turbo", label: "Turbo", desc: "极速" },
+  { id: "request_review", label: "每次确认", desc: "所有写操作逐条审批" },
+  { id: "default", label: "关键确认", desc: "关键操作审批" },
+  { id: "auto", label: "工作区自治", desc: "工作区内自主执行" },
+  { id: "turbo", label: "极速直通", desc: "自动批准写操作" },
 ]
 
 const EFFORT_OPTIONS: Array<{ id: ReasoningLevel; label: string }> = [
@@ -154,7 +170,7 @@ interface ChatThreadProps {
   onOpenSettings?: (tab?: string, modelId?: string) => void
   onUsageChange?: (used: number, ctx: number) => void
   onEventsChange?: (events: SessionEvent[]) => void
-  onStatusChange?: (status: { running: boolean; currentModel: string; pendingApprovals: number }) => void
+  onStatusChange?: (status: { running: boolean; currentModel: string; pendingApprovals: number; pendingQuestions?: number }) => void
   onSessionCreated?: (sessionId: string) => void
   isExpanded?: boolean
   onToggleExpand?: () => void
@@ -208,6 +224,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const [decidingId, setDecidingId] = useState<string | null>(null)
   const [showIR, setShowIR] = useState(false)
   const [runActive, setRunActive] = useState(false)
+  const [questions, setQuestions] = useState<InteractiveQuestionItem[]>([])
   const [stopping, setStopping] = useState(false)
 
   // Current model selection
@@ -273,8 +290,9 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       running: runActive || sending,
       currentModel,
       pendingApprovals: approvals.length,
+      pendingQuestions: questions.filter((q) => !q.status || q.status === "pending").length,
     })
-  }, [runActive, sending, currentModel, approvals.length])
+  }, [runActive, sending, currentModel, approvals.length, questions])
   const [voiceOn, setVoiceOn] = useState(false)
   const [showCommands, setShowCommands] = useState(false)
   // 长 assistant 消息折叠(默认收起显示总结)+ 展开态
@@ -293,8 +311,20 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const [runPermission, setRunPermission] = useState<{ sessionId: string; mode: LocalPermissionMode } | null>(null)
   const permissionMode: LocalPermissionMode =
     (runPermission && runPermission.sessionId === sessionId ? runPermission.mode : null) ?? globalPermissionMode
-  const chatMode: "plan" | "agent" | "yolo" =
-    permissionMode === "request_review" ? "plan" : permissionMode === "turbo" ? "yolo" : "agent"
+  // 只读规划 / 智能执行 与 工具审批权限档位 彻底解耦：切换审批强度不会把对话意外变成只读
+  const [chatTurnMode, setChatTurnMode] = useState<"plan" | "agent">(() =>
+    readStored("wb_chat_turn_mode") === "plan" ? "plan" : "agent"
+  )
+  const chatMode: "plan" | "agent" = chatTurnMode
+  const [modelGateNotice, setModelGateNotice] = useState<string | null>(null)
+  const [lastSendError, setLastSendError] = useState<{
+    message: string
+    code?: string
+    status?: number
+    text: string
+    sessionId: string | null
+    ts: number
+  } | null>(null)
   useEffect(() => {
     api
       .getPermissionMode()
@@ -349,10 +379,10 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
   const handlePermissionModeChange = async (next: LocalPermissionMode) => {
     const labelMap: Record<LocalPermissionMode, string> = {
-      request_review: "Requests Review（全程逐条人工审批）",
-      default: "Default（标准读写与脚本门禁）",
-      auto: "Auto（工作区自治 · 高危脚本/外部目录仍审批）",
-      turbo: "Turbo（极速全放行 · 保留组织 DENY 锁）",
+      request_review: "每次确认（所有写操作与高风险工具逐条审批）",
+      default: "关键确认（关键操作审批，常规读取放行）",
+      auto: "工作区自治（工作区内自主执行，越界/高危仍需审批）",
+      turbo: "极速直通（自动批准写操作，仍受系统安全边界约束）",
     }
     const targetSid = sessionId
     if (runActive && targetSid) {
@@ -387,7 +417,6 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   }
 
   // 对话内交互式问题卡片 (多选 + 自定义文本) & 打断续跑态
-  const [questions, setQuestions] = useState<InteractiveQuestionItem[]>([])
   const [customQuestionInputs, setCustomQuestionInputs] = useState<Record<string, string>>({})
   const [answeringQuestionId, setAnsweringQuestionId] = useState<string | null>(null)
   const [approvalInstructions, setApprovalInstructions] = useState<Record<string, string>>({})
@@ -412,6 +441,8 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   // 流式对话：正在生成的 assistant 消息（打字机效果）+ 中断控制器
   const [streamingMsg, setStreamingMsg] = useState<{ content: string; reasoning: string } | null>(null)
   const abortRef = useRef<AbortController | null>(null)
+  const abortOwnerRef = useRef<string | null>(null)
+  const prevEffectSessionIdRef = useRef<string | null | undefined>(sessionId)
 
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
@@ -420,7 +451,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     sessionIdRef.current = sessionId
   }, [sessionId])
 
-  // Load events
+  // Load events（合并服务端真实账本 + 尚未落盘的乐观用户消息，绝不把刚发出的提问覆盖消失）
   const loadEvents = async () => {
     const targetSid = sessionId
     if (!targetSid) {
@@ -431,14 +462,26 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       const evs = await api.getSessionEvents(targetSid)
       if (sessionIdRef.current !== targetSid) return
       setEvents((prev) => {
-        if (prev.length === evs.length) {
-          const lastPrev = prev[prev.length - 1]
-          const lastEvs = evs[evs.length - 1]
-          if (lastPrev?.id === lastEvs?.id && JSON.stringify(lastPrev?.payload) === JSON.stringify(lastEvs?.payload)) {
-            return prev
-          }
+        const serverUsers = new Set(
+          evs
+            .filter((e) => e.type === "message" && e.payload?.role === "user")
+            .map((e) => String(e.payload?.content || "").trim())
+        )
+        const stillPending = prev.filter((e) => {
+          if (!String(e.id || "").startsWith("opt-")) return false
+          const content = String(e.payload?.content || "").trim()
+          if (serverUsers.has(content)) return false
+          const age = Date.now() - Date.parse(String(e.created_at || ""))
+          return !Number.isFinite(age) || age < 60000
+        })
+        const merged = [...evs, ...stillPending]
+        if (
+          prev.length === merged.length &&
+          prev.every((p, i) => p.id === merged[i]?.id)
+        ) {
+          return prev
         }
-        return evs
+        return merged
       })
     } catch (e) {
       console.error(e)
@@ -467,18 +510,21 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     }
   }
 
-  // Load models config
+  // Load models config（真实 llm_ready 判定：基线 TOML 或已启用且有 Key 的自定义供应商）
   const loadModels = async () => {
     try {
       const res = await api.getModelsSettings().catch(() => null)
       if (res) {
         setModelsData(res)
-        const hasModels = (res.providers || []).some(
-          (p) => (p.models || []).length > 0 && p.enabled !== false
-        )
-        if (hasModels && res.current) {
-          setCurrentModel(res.current)
-          setContextWindow(resolveContextWindow(res.providers, res.current))
+        const ready = typeof res.llm_ready === "boolean"
+          ? res.llm_ready
+          : (typeof res.baseline?.llm_ready === "boolean"
+              ? res.baseline.llm_ready
+              : (res.providers || []).some((p) => p.enabled !== false && (p.key_set || p.api_key) && (p.models || []).length > 0))
+        const effectiveModel = res.baseline?.effective_model || res.current || ""
+        if (ready && effectiveModel) {
+          setCurrentModel(effectiveModel)
+          setContextWindow(resolveContextWindow(res.providers || [], effectiveModel))
         } else {
           setCurrentModel("")
         }
@@ -487,6 +533,23 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       console.error(e)
     }
   }
+
+  const llmReady = modelsData
+    ? (typeof modelsData.llm_ready === "boolean"
+        ? modelsData.llm_ready
+        : (typeof modelsData.baseline?.llm_ready === "boolean"
+            ? modelsData.baseline.llm_ready
+            : (modelsData.providers || []).some((p) => p.enabled !== false && (p.key_set || p.api_key) && (p.models || []).length > 0)))
+    : null
+
+  useEffect(() => {
+    if (llmReady === true) setModelGateNotice(null)
+  }, [llmReady])
+
+  useEffect(() => {
+    setLastSendError(null)
+    setModelGateNotice(null)
+  }, [sessionId])
 
   // 设置弹层或其他视图保存模型配置后广播重拉,避免 modelsData/currentModel/contextWindow 陈旧
   // (loadModels 不读组件 state,空依赖闭包安全)
@@ -534,9 +597,10 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
     if (!sessionId) {
       const timer = setInterval(() => {
+        if (document.hidden) return
         loadApprovals()
         loadQuestions()
-      }, 3000)
+      }, 12000)
       return () => clearInterval(timer)
     }
 
@@ -544,6 +608,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     let fallbackTimer: ReturnType<typeof setInterval> | null = null
     let retryTimer: ReturnType<typeof setInterval> | null = null
     let es: EventSource | null = null
+    let lastErrorSyncAt = 0
 
     const stopFallback = () => {
       if (fallbackTimer) clearInterval(fallbackTimer)
@@ -555,11 +620,11 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     }
     const startFallback = () => {
       if (!fallbackTimer) {
+        // SSE 断开时的兜底只补拉事件流；approvals/questions 统一由下方 8s approvalTimer 负责，避免双份重复请求
         fallbackTimer = setInterval(() => {
+          if (document.hidden) return
           loadEvents()
-          loadApprovals()
-          loadQuestions()
-        }, 3000)
+        }, 10000)
       }
       if (!retryTimer) {
         retryTimer = setInterval(connect, 30000)
@@ -578,25 +643,36 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         es.onmessage = (msg) => {
           try {
             const ev = JSON.parse(msg.data) as SessionEvent
-            setEvents((prev) =>
-              prev.some((p) => p.id && p.id === ev.id) ? prev : [...prev, ev]
-            )
+            if (!ev.created_at && (ev as any).timestamp) {
+              ev.created_at = (ev as any).timestamp
+            }
+            setEvents((prev) => {
+              if (ev.id && prev.some((p) => p.id === ev.id)) return prev
+              // 服务端真实 user 事件到达：自动移除同内容的乐观 opt- 占位，避免气泡重复
+              const filtered = ev.type === "message" && ev.payload?.role === "user"
+                ? prev.filter((p) => !(String(p.id || "").startsWith("opt-") && String(p.payload?.content || "").trim() === String(ev.payload?.content || "").trim()))
+                : prev
+              return [...filtered, ev]
+            })
             // 审批请求/交互问题信号：立即刷新决策门卡片
             if (isApprovalSignal(ev)) loadApprovals()
             const ct = ev.payload?.customType
             if (ct === "interactive_question" || ct === "interactive_answer") loadQuestions()
-            if (ct === "run_interrupted" || ct === "run_resumed") checkRunActive()
+            if (ct === "run_interrupted" || ct === "run_resumed" || ct === "run_completed" || ct === "run_started") checkRunActive()
           } catch {}
         }
         es.onerror = () => {
-          // 运行结束后服务端主动关流（或鉴权失败/网络断开）：立即排空尾部事件并刷新运行态，
-          // 回退 3s 轮询兜底，避免尾事件延迟与「running」状态滞留
+          // 服务端寿命到期关流或网络断开：关闭旧实例并启动 10s 低频事件兜底 + 30s SSE 重连；
+          // 立即补拉做 10s 节流，防止抖动重连时请求风暴
           es?.close()
           es = null
           if (disposed) return
-          loadEvents()
-          checkRunActive()
-          loadQuestions()
+          const now = Date.now()
+          if (!document.hidden && now - lastErrorSyncAt > 10000) {
+            lastErrorSyncAt = now
+            loadEvents()
+            checkRunActive()
+          }
           startFallback()
         }
       } catch {
@@ -606,9 +682,10 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     connect()
 
     const approvalTimer = setInterval(() => {
+      if (document.hidden) return
       loadApprovals()
       loadQuestions()
-    }, 3000)
+    }, 8000)
     return () => {
       disposed = true
       es?.close()
@@ -618,16 +695,19 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     }
   }, [sessionId])
 
-  // 运行状态轮询：初次 + 10s 周期 + 新事件到达即时复查
+  // 运行状态轮询：仅随会话或发送态切换刷新 + 8s 低频巡检（不再随 events.length 每条事件打一次接口）
   useEffect(() => {
     if (!sessionId) {
       setRunActive(false)
       return
     }
     checkRunActive()
-    const timer = setInterval(checkRunActive, 10000)
+    const timer = setInterval(() => {
+      if (document.hidden) return
+      checkRunActive()
+    }, 8000)
     return () => clearInterval(timer)
-  }, [sessionId, events.length])
+  }, [sessionId, sending])
 
   const handleStopRun = async () => {
     if (!sessionId || stopping) return
@@ -754,15 +834,24 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
   // 会话切换：中止旧流式响应并重置所有会话作用域瞬态，避免跨会话残留
   useEffect(() => {
-    abortRef.current?.abort()
+    const prevSid = prevEffectSessionIdRef.current
+    prevEffectSessionIdRef.current = sessionId
+    // 草稿会话首次发送自动建会话时：sessionId 从 null -> 新 ID 是在「收养当前新会话」，
+    // 正在进行的流正属于这个新 sessionId，绝不能当作「用户切换会话」中止或清空！
+    const isAdoptingNewlyCreatedSession =
+      !prevSid && !!sessionId && abortOwnerRef.current === sessionId
+    if (!isAdoptingNewlyCreatedSession) {
+      abortRef.current?.abort()
+      abortOwnerRef.current = null
+      setSending(false)
+      setStreamingMsg(null)
+    }
     runStartedRef.current = null
     prevRunActiveRef.current = false
     stoppedRef.current = false
     lastEscAtRef.current = 0
     setWrapUp(null)
     setStopping(false)
-    setSending(false)
-    setStreamingMsg(null)
     setHistoryCursor(-1)
     setDraftBeforeHistory("")
     setShowCommands(false)
@@ -855,6 +944,11 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     // 本地斜杠命令（/solve 除外）直接分派，避免污染模型对话流
     if (text.startsWith("/")) {
       const head = text.split(/\s+/)[0].toLowerCase()
+      if (head === "/model") {
+        if (!overrideText) setInputText("")
+        onOpenSettings?.("models")
+        return
+      }
       if (head !== "/solve" && SLASH_COMMANDS.some((c) => c.cmd === head)) {
         if (!overrideText) setInputText("")
         runCommand(text)
@@ -874,39 +968,69 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       toast.info(`已加入排队：当前任务完成后自动执行 (第 ${queuedMsgs.length + 1} 条)`)
       return
     }
+    // 模型引擎预检：未配置 API Key 时前端直接拦截并引导去「模型服务」，输入草稿完整保留，绝不降级跑离线模板
+    const keyConfigured = modelsData
+      ? (typeof modelsData.llm_ready === "boolean"
+          ? modelsData.llm_ready
+          : (typeof modelsData.baseline?.llm_ready === "boolean"
+              ? modelsData.baseline.llm_ready
+              : (modelsData.providers || []).some((p) => p.enabled !== false && (p.key_set || p.api_key))))
+      : llmReady
+    if (keyConfigured === false) {
+      const notice = "未配置模型 API Key：Harness 必须由真实大模型驱动，不会运行离线模板。你的输入已保留，请在「模型服务」填写 Key 后直接发送。"
+      setModelGateNotice(notice)
+      toast.error("请先配置模型 API Key（已保留你的输入）", { duration: 4000 })
+      onOpenSettings?.("models")
+      return
+    }
+
     setInputText("")
+    setModelGateNotice(null)
+    setLastSendError(null)
     setShowIR(false)
     setSessionPrompts((prev) => (prev[prev.length - 1] === text ? prev : [...prev.slice(-49), text]))
     setSending(true)
 
-    // 乐观插入用户消息（即时反馈；done 后 loadEvents 用后端落盘的真实事件覆盖）
+    // 乐观插入用户消息（即时可见；流式结束或失败重拉时用服务端账本合并替换）
     const fakeEvent: SessionEvent = {
       id: "opt-" + Date.now(),
       type: "message",
       created_at: new Date().toISOString(),
       payload: { role: "user", content: text },
     }
-    setEvents((prev) => [...prev, fakeEvent])
+    setEvents((prev) => [...prev.filter((p) => p.id !== fakeEvent.id), fakeEvent])
 
-    // /solve 明确指令走 batch pipeline 批量求解运行（HTTP /runs 必须走 agent + permissionMode）
+    // /solve 明确指令走市政 Harness 完整工具循环（HTTP /runs 走 agent + permissionMode，无 Key 后端返回 422）
     if (text.startsWith("/solve")) {
       try {
         const res = await api.startRun(text, playbook || "municipal_utility", "agent", undefined, permissionMode)
         if (res?.session_id && res.session_id !== sessionId) {
+          sessionIdRef.current = res.session_id
           onSessionCreated?.(res.session_id)
         } else {
           await loadEvents()
         }
+        toast.success("模型 Harness 任务已启动（规划 → 工具校核 → 门禁确认），可在上方查看实时事件")
       } catch (err: any) {
         console.error(err)
-        toast.error("任务启动失败: " + err.message)
+        const msg = normalizeModelError(err)
+        setLastSendError({
+          message: msg,
+          code: String(err?.code || ""),
+          status: Number(err?.status || 0),
+          text,
+          sessionId: sessionIdRef.current || null,
+          ts: Date.now(),
+        })
+        setInputText(text)
+        toast.error("模型 Harness 启动失败：" + msg, { duration: 5000 })
       } finally {
         setSending(false)
       }
       return
     }
 
-    // 若当前无 session_id，先自动建会话并通知父级
+    // 若当前无 session_id，先自动建真实会话并同步 ref（保证乐观消息与流式事件都落在同一 sessionId 下）
     let effectiveSessionId = sessionId
     if (!effectiveSessionId) {
       try {
@@ -919,6 +1043,13 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         onSessionCreated?.(created.session_id)
       } catch (e: any) {
         console.error("自动建会话失败:", e)
+        const msg = "创建会话失败：" + (e?.message || String(e))
+        setSending(false)
+        setEvents((prev) => prev.filter((p) => p.id !== fakeEvent.id))
+        setInputText(text)
+        setLastSendError({ message: msg, text, sessionId: null, ts: Date.now() })
+        toast.error(msg)
+        return
       }
     }
 
@@ -926,11 +1057,13 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     const outgoingRefs = refs
     if (outgoingRefs.length > 0) setRefs([])
 
-    // 普通对话 → 流式打字机（对齐 Codex/ZCode：思考态 + 逐字正文 + 光标 + 可中断）
+    // 普通对话 → 流式打字机（思考态 + 逐字正文 + 光标 + 可中断；失败由 catch 统一收尾）
     setStreamingMsg({ content: "", reasoning: "" })
     let streamedReplyText = ""
+    let streamFrameError = ""
     const ctrl = new AbortController()
     abortRef.current = ctrl
+    abortOwnerRef.current = effectiveSessionId || null
     try {
       await api.streamChat(
         text,
@@ -943,29 +1076,30 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
           onReasoning: (t) =>
             setStreamingMsg((prev) => (prev ? { ...prev, reasoning: prev.reasoning + t } : prev)),
           onUsage: (u) => setUsedTokens((prev) => prev + (u.total_tokens || u.completion_tokens || 0)),
-          onError: (m) => toast.error(m),
+          onError: (m) => { streamFrameError = m || "模型流式输出返回错误" },
         },
         ctrl.signal,
         effort,
         chatMode,
-        outgoingRefs
+        outgoingRefs,
+        permissionMode
       )
-      if ((sessionIdRef.current || null) !== (effectiveSessionId || null)) {
+      if (sessionIdRef.current !== (effectiveSessionId || null)) {
         return
       }
-      // done：后端已成对落盘 user+assistant，拉真实事件替换乐观/流式态
+      // done：后端已落盘 user+assistant，拉真实事件替换乐观/流式态
       let latestEvs: SessionEvent[] = []
       if (effectiveSessionId) {
         latestEvs = await api.getSessionEvents(effectiveSessionId)
-        if ((sessionIdRef.current || null) !== (effectiveSessionId || null)) {
+        if (sessionIdRef.current !== (effectiveSessionId || null)) {
           return
         }
         setEvents(latestEvs)
       } else {
         await loadEvents()
       }
-      if (onAutoSyncCandidate && (sessionIdRef.current || null) === (effectiveSessionId || null)) {
-        const lastAssistant = [...latestEvs].reverse().find((e) => e.type === "message" && e.payload?.role === "assistant")?.payload?.content
+      if (onAutoSyncCandidate && sessionIdRef.current === (effectiveSessionId || null)) {
+        const lastAssistant = [...latestEvs].reverse().find((e) => e.type === "message" && e.payload?.role === "assistant" && !e.payload?.is_error)?.payload?.content
         const candidateText = streamedReplyText || (typeof lastAssistant === "string" ? lastAssistant : "")
         const extracted = extractMunicipalCandidateFromReply(candidateText)
         if (extracted) {
@@ -977,19 +1111,89 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         }
       }
     } catch (err: any) {
-      if (err?.name !== "AbortError") {
-        console.error(err)
-        toast.error("消息发送失败: " + err.message)
+      const isAbort = err?.name === "AbortError" || ctrl.signal.aborted
+      if (sessionIdRef.current !== (effectiveSessionId || null)) {
+        return
+      }
+      if (isAbort) {
+        // 用户主动打断：后端 finally 已把已生成部分落盘，重拉展示部分回复
+        if (effectiveSessionId) {
+          try {
+            const latest = await api.getSessionEvents(effectiveSessionId)
+            setEvents(latest)
+          } catch { /* ignore */ }
+        }
+        toast.info("已停止生成，已产出的内容已保留并落盘")
+      } else {
+        const msg = normalizeModelError(err, streamFrameError)
+        const errCode = String(err?.code || "")
+        const errStatus = Number(err?.status || 0)
+        let serverHasUser = false
+        let serverPersistedErrorCard = false
+        // 发送前已存在的持久错误卡指纹（闭包 events 即本轮发起前快照），防止历史旧红卡误吞本次断网兜底卡
+        const prevErrSigs = new Set(
+          events
+            .filter((e) => e.type === "message" && e.payload?.is_error)
+            .map((e) => `${(e as any).timestamp || e.created_at || ""}|${String(e.payload?.content || "")}`)
+        )
+        if (effectiveSessionId) {
+          try {
+            const latest = await api.getSessionEvents(effectiveSessionId)
+            serverHasUser = latest.some((e) => e.type === "message" && e.payload?.role === "user" && String(e.payload?.content || "").trim() === text)
+            serverPersistedErrorCard = latest.some(
+              (e) =>
+                e.type === "message" &&
+                e.payload?.role === "assistant" &&
+                !!e.payload?.is_error &&
+                !prevErrSigs.has(`${(e as any).timestamp || e.created_at || ""}|${String(e.payload?.content || "")}`)
+            )
+            if (serverHasUser) {
+              // 服务端已把 user + is_error assistant 成对落盘：直接展示真实账本
+              setEvents(latest)
+            } else {
+              // 服务端未写入（如 422 前置拦截或断网）：保留乐观提问气泡并加失败标记
+              setEvents((prev) => {
+                const rest = prev.filter((p) => p.id !== fakeEvent.id)
+                return [...rest, { ...fakeEvent, payload: { ...fakeEvent.payload, failed: true } }]
+              })
+            }
+          } catch {
+            setEvents((prev) => {
+              const rest = prev.filter((p) => p.id !== fakeEvent.id)
+              return [...rest, { ...fakeEvent, payload: { ...fakeEvent.payload, failed: true } }]
+            })
+          }
+        }
+        // 草稿回填空输入框（若用户在等待期间输入了新内容则不覆盖）
+        setInputText((cur) => (cur.trim() ? cur : text))
+        if (serverPersistedErrorCard) {
+          // 对话流中已有持久化红色失败卡（含重试与检查配置入口），不再叠一张重复的临时大卡
+          setLastSendError(null)
+        } else {
+          setLastSendError({
+            message: msg,
+            code: errCode,
+            status: errStatus,
+            text,
+            sessionId: effectiveSessionId || null,
+            ts: Date.now(),
+          })
+        }
+        toast.error("模型调用失败（已保留提问，可重试）：" + msg, { duration: 5000 })
       }
     } finally {
       setStreamingMsg(null)
-      abortRef.current = null
+      if (abortRef.current === ctrl) {
+        abortRef.current = null
+        abortOwnerRef.current = null
+      }
       setSending(false)
     }
   }
 
   // 停止流式生成：中断上游 fetch；已生成内容由后端 worker finally 成对落盘，不丢
   const handleStopStream = () => {
+    abortOwnerRef.current = null
     abortRef.current?.abort()
   }
 
@@ -1045,14 +1249,13 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     }
   }
 
-  const handleRegenerateFromAssistant = async (assistantIdx: number) => {
+  const handleRegenerateFromAssistant = async (assistantEventId: string) => {
     if (!sessionId) return
+    const evIdx = events.findIndex((e) => e.id === assistantEventId)
     let userMsg: any = null
-    let userMsgIdx = -1
-    for (let i = assistantIdx - 1; i >= 0; i--) {
+    for (let i = (evIdx >= 0 ? evIdx : events.length) - 1; i >= 0; i--) {
       if (events[i]?.type === "message" && events[i]?.payload?.role === "user") {
         userMsg = events[i]
-        userMsgIdx = i
         break
       }
     }
@@ -1060,8 +1263,12 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       toast.error("未找到对应的提问消息")
       return
     }
-    const userEventId = userMsg.id || String(userMsgIdx)
+    const userEventId = userMsg.id
     const promptText = String(userMsg.payload?.content || "")
+    if (String(userEventId || "").startsWith("opt-")) {
+      await handleSendMessage(undefined, promptText)
+      return
+    }
     try {
       toast.loading("正在重新生成...", { id: "regen" })
       await api.rewindSession(sessionId, userEventId)
@@ -1071,6 +1278,17 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     } catch (e: any) {
       toast.error("重新生成失败: " + e.message, { id: "regen" })
     }
+  }
+
+  // 失败卡「重试最近提问」：按事件定位前面最近一条用户提问，不抹掉失败审计记录直接重试
+  const findPrecedingUserPrompt = (ev: SessionEvent): string => {
+    const idx = events.findIndex((e) => e.id === ev.id)
+    for (let i = (idx >= 0 ? idx : events.length) - 1; i >= 0; i--) {
+      if (events[i]?.type === "message" && events[i]?.payload?.role === "user" && !String(events[i].id || "").startsWith("opt-")) {
+        return String(events[i].payload?.content || "")
+      }
+    }
+    return lastSendError?.text || ""
   }
 
   const handleApproval = async (id: string, decision: "approved" | "rejected", instruction?: string) => {
@@ -1579,13 +1797,53 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             )}
           </div>
         ) : events.length === 0 ? (
-          <div className="flex-1 flex flex-col items-center justify-center p-8 select-none my-auto">
-            <div className="w-12 h-12 rounded-2xl bg-neutral-100 dark:bg-neutral-800/60 border border-neutral-200/80 dark:border-neutral-700/60 flex items-center justify-center text-neutral-400 dark:text-neutral-500 shadow-2xs mb-4">
-              <Sparkles className="h-6 w-6 stroke-[1.4]" />
-            </div>
-            <h1 className="text-2xl font-bold tracking-tight text-neutral-900 dark:text-neutral-100 font-sans">
-              你想构建什么？
-            </h1>
+          <div className="flex-1 flex flex-col items-center justify-center p-6 sm:p-8 select-none my-auto space-y-4">
+            {modelsData && !llmReady ? (
+              <div className="w-full max-w-md rounded-2xl border border-amber-500/40 bg-amber-500/5 p-5 text-center space-y-3 select-text shadow-xs">
+                <div className="mx-auto w-11 h-11 rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-400 flex items-center justify-center">
+                  <Bot className="h-5 w-5" />
+                </div>
+                <h2 className="text-base font-semibold text-foreground">先配置模型 API Key，启动真正的 Harness</h2>
+                <p className="text-xs text-muted-foreground leading-relaxed">
+                  我们坚持以模型驱动核心闭环：未配置 API Key 时不会运行离线模板冒充模型。填入 Key 后，即可体验「模型规划 → 工具调用 → 确定性校核 → 失败自愈 → 人工确认交付」。
+                </p>
+                <Button size="sm" className="w-full sm:w-auto" onClick={() => onOpenSettings?.("models")}>
+                  去「模型服务」配置 API Key
+                </Button>
+              </div>
+            ) : (
+              <div className="text-center space-y-4 w-full max-w-lg">
+                <div className="mx-auto w-12 h-12 rounded-2xl bg-neutral-100 dark:bg-neutral-800/60 border border-neutral-200/80 dark:border-neutral-700/60 flex items-center justify-center text-neutral-500 dark:text-neutral-400 shadow-2xs">
+                  <Sparkles className="h-6 w-6 stroke-[1.4]" />
+                </div>
+                <div>
+                  <h1 className="text-2xl font-bold tracking-tight text-neutral-900 dark:text-neutral-100 font-sans">
+                    你想构建什么？
+                  </h1>
+                  <p className="mt-1.5 text-xs text-muted-foreground">
+                    模型对话规划 · 工具校核 · 失败自愈 · 人工确认交付（模型：{currentModel || "已就绪"}）
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-left">
+                  {[
+                    { title: "重力雨水管网规划", prompt: "帮我规划一段 3 座检查井的重力雨水管网，说明坡度与覆土要求，并给出市政 IR 参数" },
+                    { title: "解释坡度与碰撞校核", prompt: "市政排水管网最小设计坡度如何确定？遇到管线碰撞时工程上怎么处理？" },
+                    { title: "启动市政 Harness 求解", prompt: "/solve 按当前管网参数执行水力与碰撞校核并给出修复建议" },
+                    { title: "分析当前门禁卡点", prompt: "分析当前管网工程版本，说明离可交付 IFC 还差哪些确认与检查步骤" },
+                  ].map((ex) => (
+                    <button
+                      key={ex.title}
+                      type="button"
+                      onClick={() => setInputText(ex.prompt)}
+                      className="rounded-xl border border-border/70 bg-muted/20 hover:bg-muted/50 hover:border-primary/40 px-3 py-2.5 text-xs transition-all cursor-pointer group"
+                    >
+                      <div className="font-medium text-foreground group-hover:text-primary">{ex.title}</div>
+                      <p className="mt-0.5 text-[11px] text-muted-foreground line-clamp-2">{ex.prompt}</p>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         ) : (
           <>
@@ -1593,10 +1851,11 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             <div className="p-3 rounded-xl border border-border/60 bg-muted/20 text-xs text-muted-foreground space-y-1">
               <div className="flex items-center space-x-1.5 text-foreground font-medium">
                 <Sparkles className="h-3.5 w-3.5 text-primary" />
-                <span>市政自愈智能体已就绪</span>
+                <span>模型引擎已就绪 · 市政 Harness 协同</span>
+                {currentModel && <Badge variant="outline" className="text-[10px] h-4 font-mono">{currentModel}</Badge>}
               </div>
               <p className="leading-relaxed">
-                输入工程设计指令（如“重力雨水管网放样与碰撞自愈”），智能体将自动调用 Headless 几何管道并实时投影到左侧视口。
+                直接提问与模型对话并自动抽取管网参数；输入 <code className="font-mono text-primary">/solve ...</code> 或点击顶部「新建任务」启动完整 Harness 工具循环；关键版本节点与门禁结论会实时记入下方对话流和证据轨迹。
               </p>
             </div>
 
@@ -1629,7 +1888,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                         : `${mkRole} 已取消`}
                     </span>
                     <span className="ml-auto text-[9px] text-muted-foreground/50">
-                      {formatMessageTime(mk.ev.created_at)}
+                      {formatMessageTime(mk.ev.created_at || (mk.ev as any).timestamp)}
                     </span>
                   </div>
                 )
@@ -1638,16 +1897,53 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               const p = item.kind === "tool"
                 ? { ...(item.card.callEv.payload || {}), ...(item.card.resultEv?.payload || {}) }
                 : ev.payload || {}
+              if (item.kind === "checkpoint") {
+                const cp = (ev.payload || {}) as Record<string, any>
+                const executable = cp.executable ?? cp.gate_executable
+                return (
+                  <div key={ev.id || `cp-${idx}`} className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.04] px-3 py-2.5 space-y-1.5 text-xs shadow-2xs">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <ShieldCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                      <span className="font-semibold text-foreground">Harness 工程门禁节点</span>
+                      {cp.revision != null && <Badge variant="outline" className="text-[10px] h-4 font-mono">v{cp.revision}</Badge>}
+                      {executable !== undefined && (
+                        <Badge className={`text-[10px] h-4 border ${executable ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30" : "bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30"}`}>
+                          {executable ? "门禁可执行" : "待修正门禁项"}
+                        </Badge>
+                      )}
+                      {cp.confirmed != null && <span className="text-[10px] text-muted-foreground">{cp.confirmed ? "已人工确认" : "待人工确认"}</span>}
+                      <span className="ml-auto text-[10px] text-muted-foreground font-mono">{formatMessageTime(ev.created_at || (ev as any).timestamp)}</span>
+                    </div>
+                    {cp.title && <p className="text-[11px] font-medium text-foreground/90">{String(cp.title)}</p>}
+                    {cp.summary && <p className="text-[11px] text-muted-foreground leading-relaxed break-words">{typeof cp.summary === "string" ? cp.summary : JSON.stringify(cp.summary)}</p>}
+                    {(() => {
+                      const conflicts = cp.fail_count ?? (Array.isArray(cp.conflicts) ? cp.conflicts.length : cp.conflicts);
+                      const missing = cp.unknown_count ?? (Array.isArray(cp.missing) ? cp.missing.length : cp.missing);
+                      const patches = cp.patch_count ?? (Array.isArray(cp.patches) ? cp.patches.length : cp.patches);
+                      const hasAny = Number(conflicts) > 0 || Number(missing) > 0 || Number(patches) > 0;
+                      if (!hasAny) return null;
+                      return (
+                        <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] font-mono">
+                          {Number(conflicts) > 0 && <span className="text-rose-600 dark:text-rose-400">冲突 {conflicts}</span>}
+                          {Number(missing) > 0 && <span className="text-amber-600 dark:text-amber-400">待补充 {missing}</span>}
+                          {Number(patches) > 0 && <span className="text-sky-600 dark:text-sky-400">补丁 {patches} 处</span>}
+                        </div>
+                      );
+                    })()}
+                  </div>
+                )
+              }
               if (item.kind === "message") {
                 const isUser = p.role === "user"
+                const isErrorMsg = !isUser && !!p.is_error
                 const content = String(p.content || "")
                 const msgKey = ev.id || String(idx)
                 // 长消息一律折叠：用户长提问不再是一整块紫色气泡，展开后再看全文
                 const long = content.length > (isUser ? 240 : 200)
                 const expanded = !!expandedMsgs[msgKey]
                 const shown = long && !expanded ? content.slice(0, isUser ? 160 : 80).replace(/\s+\S*$/, "") + " …" : content
-                const usage = !isUser ? (p.usage || null) : null
-                const msgTime = formatMessageTime(ev.created_at || (p as any).timestamp || (p as any).created_at)
+                const usage = !isUser && !isErrorMsg ? (p.usage || null) : null
+                const msgTime = formatMessageTime(ev.created_at || (ev as any).timestamp || (p as any).timestamp || (p as any).created_at)
 
                 return (
                   <div
@@ -1655,12 +1951,22 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                     className={`group relative flex flex-col ${isUser ? "items-end" : "items-start"} gap-1`}
                   >
                     <div
-                      className={`max-w-[85%] rounded-2xl px-3.5 py-2 text-xs leading-relaxed ${
+                      className={`max-w-[88%] rounded-2xl px-3.5 py-2 text-xs leading-relaxed ${
                         isUser
-                          ? "bg-primary text-primary-foreground font-normal rounded-tr-none shadow-sm"
+                          ? p.failed
+                            ? "bg-primary/85 text-primary-foreground font-normal rounded-tr-none shadow-sm ring-1 ring-rose-500/50"
+                            : "bg-primary text-primary-foreground font-normal rounded-tr-none shadow-sm"
+                          : isErrorMsg
+                          ? "bg-rose-500/10 text-rose-900 dark:text-rose-200 border border-rose-500/40 rounded-tl-none shadow-xs"
                           : "bg-muted/60 text-foreground border border-border/60 rounded-tl-none shadow-xs"
                       }`}
                     >
+                      {isErrorMsg && (
+                        <div className="flex flex-wrap items-center gap-1.5 mb-1.5 text-[11px] font-semibold text-rose-600 dark:text-rose-300">
+                          <XCircle className="h-3.5 w-3.5 shrink-0" />
+                          <span>模型调用失败 · 已记录账本（不计入后续模型上下文）</span>
+                        </div>
+                      )}
                       {(() => {
                         const steps = !isUser ? parsePlanSteps(content) : null
                         if (steps) {
@@ -1739,6 +2045,30 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                           <GitBranch className="h-3 w-3" />
                         </button>
                       </div>
+                    ) : isErrorMsg ? (
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] px-1 pt-0.5">
+                        {msgTime && <span className="text-muted-foreground font-mono text-[10px]">{msgTime}</span>}
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="h-6 px-2 text-[11px] border-rose-500/40 text-rose-700 dark:text-rose-300 hover:bg-rose-500/10"
+                          disabled={sending}
+                          onClick={() => {
+                            const prompt = findPrecedingUserPrompt(ev) || lastSendError?.text || ""
+                            if (prompt) void handleSendMessage(undefined, prompt)
+                          }}
+                        >
+                          重试最近提问
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-6 px-2 text-[11px]"
+                          onClick={() => onOpenSettings?.("models")}
+                        >
+                          去模型服务检查配置
+                        </Button>
+                      </div>
                     ) : (
                       /* 模型回答外部左下方：时间 + 复制 + 重新生成 + 分叉 */
                       <div className="flex items-center gap-2 text-[10px] text-muted-foreground font-mono select-none px-1 opacity-0 group-hover:opacity-100 transition-opacity">
@@ -1757,7 +2087,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                         <button
                           type="button"
                           title="重新生成此回答"
-                          onClick={() => handleRegenerateFromAssistant(idx)}
+                          onClick={() => handleRegenerateFromAssistant(ev.id || String(msgKey))}
                           className="p-1 rounded hover:bg-muted hover:text-emerald-500 text-muted-foreground transition-colors cursor-pointer"
                         >
                           <RefreshCw className="h-3 w-3" />
@@ -1947,6 +2277,43 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                   )}
                   <span className="whitespace-pre-wrap">{streamingMsg.content}</span>
                   <span className="inline-block w-1.5 h-3 ml-0.5 bg-primary/70 animate-pulse align-text-bottom" />
+                </div>
+              </div>
+            )}
+
+            {/* 本轮发送失败卡（服务端未写入时展示，保留原始提问 + 一键重试 + 直达模型配置） */}
+            {lastSendError && !sending && (
+              <div className="rounded-xl border border-rose-500/40 bg-rose-500/[0.06] p-3.5 space-y-2.5 text-xs shadow-xs">
+                <div className="flex items-center gap-2 font-semibold text-rose-700 dark:text-rose-300">
+                  <XCircle className="h-4 w-4 shrink-0" />
+                  <span>本轮模型调用未完成</span>
+                  {(lastSendError.status ? <span className="text-[10px] font-mono font-normal opacity-75">HTTP {lastSendError.status}</span> : null)}
+                </div>
+                <p className="text-rose-800 dark:text-rose-200/90 leading-relaxed break-words">{lastSendError.message}</p>
+                <p className="text-[11px] text-muted-foreground bg-background/60 rounded-lg px-2.5 py-1.5 line-clamp-2">
+                  原始提问：{lastSendError.text}
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  {(lastSendError.code === "llm_not_configured" || lastSendError.status === 422) && (
+                    <Button size="sm" className="h-7 text-xs" onClick={() => onOpenSettings?.("models")}>
+                      去「模型服务」配置 Key
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-7 text-xs"
+                    onClick={() => void handleSendMessage(undefined, lastSendError.text)}
+                  >
+                    立即重试
+                  </Button>
+                  <button
+                    type="button"
+                    className="ml-auto text-[11px] text-muted-foreground hover:text-foreground underline underline-offset-4"
+                    onClick={() => setLastSendError(null)}
+                  >
+                    收起
+                  </button>
                 </div>
               </div>
             )}
@@ -2507,6 +2874,20 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         )}
 
         {/* 视觉主角：双层输入框（外框 21px + 内容卡 20px） */}
+        {modelGateNotice && (
+          <div role="alert" className="mb-2 rounded-xl border border-amber-500/50 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2 shadow-xs">
+            <ShieldCheck className="h-4 w-4 text-amber-500 shrink-0 mt-0.5" />
+            <p className="flex-1 leading-relaxed">{modelGateNotice}</p>
+            <div className="flex items-center gap-1 shrink-0">
+              <Button size="sm" className="h-6 px-2 text-[11px] bg-amber-600 hover:bg-amber-700 text-white" onClick={() => onOpenSettings?.("models")}>
+                去配置 Key
+              </Button>
+              <button type="button" aria-label="关闭提示" className="p-0.5 rounded hover:bg-amber-500/20" onClick={() => setModelGateNotice(null)}>
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
         <div className="onyx-composer relative">
           <div className="onyx-composer-card relative p-2.5 space-y-2">
           <textarea
@@ -2735,7 +3116,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             </div>
           )}
 
-          <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-border/40">
+          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 pt-1.5 border-t border-border/40">
             {/* 左侧：附件 + 语音 */}
             <div className="flex items-center gap-1 shrink-0">
               {/* 附件上传 */}
@@ -2765,44 +3146,73 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               </button>
             </div>
 
-            {/* 右侧：四档本地权限切换 + 模型选择器 + 发送/停止按钮 */}
-            <div className="flex items-center gap-1.5 shrink-0">
-              {/* 四档本地运行权限切换 (Review / Default / Auto / Turbo, Shift+Tab 循环) */}
+            {/* 右侧：执行/规划模式 + 四档审批权限 + 模型选择器 + 发送/停止按钮 */}
+            <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5">
+              {/* 对话模式（只读规划 vs 智能执行），与工具审批权限解耦 */}
               <div
                 className="inline-flex items-center rounded-lg border border-border/60 bg-muted/30 p-0.5 text-[10px]"
-                title="本地 Harness 权限档位切换 (Shift+Tab 循环)：Review(全程审批) / Default(标准) / Auto(工作区自治) / Turbo(极速)"
+                title="对话模式与审批权限解耦：智能执行允许模型按权限调用工具；只读规划仅讨论与输出方案，禁止写操作"
               >
-                {(
-                  [
-                    { id: "request_review", label: "Review" },
-                    { id: "default", label: "Default" },
-                    { id: "auto", label: "Auto" },
-                    { id: "turbo", label: "Turbo" },
-                  ] as Array<{ id: LocalPermissionMode; label: string }>
-                ).map((item) => {
-                  const active = permissionMode === item.id
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => handlePermissionModeChange(item.id)}
-                      className={`px-1.5 py-0.5 rounded-md transition-colors cursor-pointer font-medium ${
-                        active
-                          ? item.id === "turbo"
-                            ? "bg-rose-500/20 text-rose-600 dark:text-rose-300"
-                            : item.id === "auto"
-                            ? "bg-emerald-500/20 text-emerald-700 dark:text-emerald-300"
-                            : item.id === "request_review"
-                            ? "bg-amber-500/20 text-amber-700 dark:text-amber-300"
-                            : "bg-background text-foreground shadow-2xs"
-                          : "text-muted-foreground hover:text-foreground"
-                      }`}
-                    >
-                      {item.label}
-                    </button>
-                  )
-                })}
+                {([{ id: "agent", label: "智能执行" }, { id: "plan", label: "只读规划" }] as const).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => {
+                      setChatTurnMode(m.id)
+                      writeStored("wb_chat_turn_mode", m.id)
+                      if (m.id === "plan") toast.info("已切换为只读规划：本轮只输出方案与建议，不执行写操作")
+                    }}
+                    className={`px-1.5 py-0.5 rounded-md transition-colors cursor-pointer font-medium ${
+                      chatTurnMode === m.id ? "bg-primary/15 text-primary" : "text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                ))}
               </div>
+              {/* 四档审批权限下拉（仅控制工具执行审批强度，不改只读模式；带说明不占横向宽度） */}
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <button
+                    type="button"
+                    className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10px] font-medium transition-colors cursor-pointer max-w-[140px] truncate ${
+                      permissionMode === "turbo"
+                        ? "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+                        : permissionMode === "auto"
+                        ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                        : permissionMode === "request_review"
+                        ? "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                        : "border-border/60 bg-muted/30 text-foreground hover:bg-muted"
+                    }`}
+                    title="工具执行审批强度（Shift+Tab 循环，仅决定何时请求你确认工具调用，不改变对话是否只读）"
+                    aria-label="工具执行审批强度"
+                  >
+                    <span className="truncate">{PERMISSION_MODE_OPTIONS.find((o) => o.id === permissionMode)?.label || "关键确认"}</span>
+                    <span className="text-[9px] opacity-60 shrink-0">▾</span>
+                  </button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-60 text-xs z-[130]">
+                  <div className="px-2 py-1.5 text-[10px] text-muted-foreground">工具执行审批强度（不改只读/执行模式，Shift+Tab 循环）</div>
+                  <DropdownMenuSeparator />
+                  {PERMISSION_MODE_OPTIONS.map((item) => {
+                    const active = permissionMode === item.id;
+                    return (
+                      <DropdownMenuItem
+                        key={item.id}
+                        onSelect={() => void handlePermissionModeChange(item.id)}
+                        className={`flex flex-col items-start gap-0.5 py-1.5 cursor-pointer ${active ? "bg-primary/10 text-primary" : ""}`}
+                      >
+                        <span className="font-medium text-xs flex items-center gap-1.5">
+                          {active && <span className="text-primary">●</span>}
+                          {item.label}
+                          {item.id === "turbo" && <span className="text-[10px] text-rose-500 font-normal">（慎用）</span>}
+                        </span>
+                        <span className="text-[10px] text-muted-foreground pl-0">{item.desc}</span>
+                      </DropdownMenuItem>
+                    );
+                  })}
+                </DropdownMenuContent>
+              </DropdownMenu>
 
               {/* 模型+思考+上下文 三合一选择器 */}
               <ModelPicker
@@ -2848,7 +3258,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                   ((sending || runActive)
                     ? "点击立即打断中止任务"
                     : sendShortcut === "cmd_enter"
-                      ? "点击或按 ⌘/Ctrl+Enter 发送指令"
+                      ? "点击或按 Ctrl+Enter 发送指令"
                       : "按 Enter 发送指令")
                 }
               >
@@ -2893,8 +3303,8 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                   <button
                     type="button"
                     onClick={handleStopAll}
-                    className="h-6 w-6 rounded-full bg-rose-500 text-white hover:bg-rose-600 flex items-center justify-center shadow-xs transition-all cursor-pointer z-10 hover:scale-110 active:scale-95 animate-pulse"
-                    title="立即打断中止当前任务 (Stop)"
+                    className="h-6 w-6 shrink-0 rounded-full bg-rose-500 text-white hover:bg-rose-600 flex items-center justify-center shadow-xs transition-all cursor-pointer z-10 hover:scale-110 active:scale-95 animate-pulse"
+                    title="停止生成（已输出内容会自动保留并落盘）"
                   >
                     <Square className="h-2.5 w-2.5 fill-current" />
                   </button>
@@ -2903,7 +3313,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                     type="button"
                     disabled={!inputText.trim()}
                     onClick={handleSendMessage}
-                    className={`h-6 w-6 rounded-full flex items-center justify-center transition-all z-10 ${
+                    className={`h-6 w-6 shrink-0 rounded-full flex items-center justify-center transition-all z-10 ${
                       inputText.trim()
                         ? "onyx-send-active bg-primary text-primary-foreground hover:bg-primary/90 cursor-pointer scale-105"
                         : "bg-muted/70 text-muted-foreground/50 cursor-not-allowed"

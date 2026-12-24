@@ -271,3 +271,24 @@ def test_read_jsonl_increment_partial_line_and_rewind(tmp_path: Path) -> None:
     frames, new_offset = read_jsonl_increment(path, offset)
     assert len(frames) == 1 and "rewound-1" in frames[0]
     assert new_offset < offset
+
+
+def test_persistent_follow_param_keeps_non_run_session_stream_alive(client, monkeypatch: pytest.MonkeyPatch) -> None:
+    """follow=1 工作台常驻订阅：普通非 /runs 会话 is_active 恒 True；默认模式仍按 _runs 活性关闭。"""
+    test_client, tmp_path = client
+    _write_session(tmp_path, "sess-follow-mode", _events(1))
+    import openbimagent.server.runs as runs_mod
+
+    captured: list[bool] = []
+
+    async def _fake_follow(path, *, start_offset=0, is_active, **kwargs):
+        captured.append(bool(is_active()))
+        return
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(runs_mod, "follow_session_jsonl", _fake_follow)
+    r_default = test_client.get(f"/api/v1/sessions/sess-follow-mode/events/stream?token={TOKEN}")
+    assert r_default.status_code == 200
+    r_watch = test_client.get(f"/api/v1/sessions/sess-follow-mode/events/stream?follow=1&token={TOKEN}")
+    assert r_watch.status_code == 200
+    assert captured == [False, True]
