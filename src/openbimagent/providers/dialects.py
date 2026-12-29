@@ -261,6 +261,7 @@ def chat(
     (google-genai 方言走 SDK,忽略 extra_params)。
     """
     from openbimagent.harness.spec import active_run_context, assert_online_provider_allowed
+    from openbimagent.providers.dialect_adapters import DialectChatRequest, default_dialect_registry
 
     assert_online_provider_allowed(f"dialects.chat:{dialect}")
     ctx = active_run_context()
@@ -270,8 +271,10 @@ def chat(
             req_bytes = len(json.dumps({"messages": messages, "tools": tools}, ensure_ascii=False).encode("utf-8"))
         except Exception:
             req_bytes = None
-    if dialect is Dialect.OPENAI_COMPLETIONS:
-        result = _chat_openai_completions(
+    registry = kwargs.get("dialect_registry") or default_dialect_registry()
+    adapter = registry.resolve(dialect)
+    result = adapter.chat(
+        DialectChatRequest(
             model=model,
             messages=messages,
             base_url=base_url,
@@ -286,55 +289,7 @@ def chat(
             on_delta=on_delta,
             diagnostics=diagnostics,
         )
-    elif dialect is Dialect.GOOGLE_GENAI:
-        result = _chat_google_genai(
-            model=model,
-            messages=messages,
-            base_url=base_url,
-            api_key=api_key,
-            tools=tools,
-            tool_choice=tool_choice,
-            timeout_s=timeout_s,
-            cancel_event=cancel_event,
-            cancel_reason=cancel_reason,
-            default_headers=default_headers,
-            on_delta=on_delta,
-            diagnostics=diagnostics,
-        )
-    elif dialect is Dialect.ANTHROPIC:
-        result = _chat_anthropic(
-            model=model,
-            messages=messages,
-            base_url=base_url,
-            api_key=api_key,
-            tools=tools,
-            tool_choice=tool_choice,
-            timeout_s=timeout_s,
-            cancel_event=cancel_event,
-            cancel_reason=cancel_reason,
-            default_headers=default_headers,
-            extra_params=extra_params,
-            on_delta=on_delta,
-            diagnostics=diagnostics,
-        )
-    elif dialect is Dialect.OPENAI_RESPONSES:
-        result = _chat_openai_responses(
-            model=model,
-            messages=messages,
-            base_url=base_url,
-            api_key=api_key,
-            tools=tools,
-            tool_choice=tool_choice,
-            timeout_s=timeout_s,
-            cancel_event=cancel_event,
-            cancel_reason=cancel_reason,
-            default_headers=default_headers,
-            extra_params=extra_params,
-            on_delta=on_delta,
-            diagnostics=diagnostics,
-        )
-    else:
-        raise DialectError(f"不支持的方言: {dialect!r}")
+    )
     if ctx is not None and isinstance(result, dict):
         ctx.ledger.record(
             result.get("usage") if isinstance(result.get("usage"), dict) else None,
@@ -342,7 +297,6 @@ def chat(
             request_utf8_bytes=req_bytes,
         )
     return result
-    raise NotImplementedError(f"未实现的方言: {dialect}")
 
 
 def _chat_google_genai(

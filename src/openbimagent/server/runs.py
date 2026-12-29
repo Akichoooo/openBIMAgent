@@ -32,7 +32,17 @@ from openbimagent.server.paths import (
     _sessions_dir,
     get_default_workflow_store,
 )
-from openbimagent.server.sse_endpoint import M2_SSE_MAX_ACTIVE_STREAMS, M2SseStreamBudget, follow_session_jsonl
+from openbimagent.server.runs_pkg import (
+    DN_PATTERN as _DN_PATTERN,  # noqa: F401
+    DOMAIN_KEYWORDS as _DOMAIN_KEYWORDS,  # noqa: F401
+    MAX_TERMINATED_RUNS as _MAX_TERMINATED_RUNS,
+    TERMINAL_RUN_STATUSES as _TERMINAL_RUN_STATUSES,  # noqa: F401
+    RunStateRegistry,
+    bigrams as _bigrams,
+    ir_features as _ir_features,
+    text_features as _text_features,
+)
+from openbimagent.server.sse_endpoint import M2_SSE_MAX_ACTIVE_STREAMS, follow_session_jsonl
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _PLAYBOOKS = {
@@ -40,79 +50,31 @@ _PLAYBOOKS = {
     "single_asset_hero": _REPO_ROOT / "domain_packs" / "single_asset_hero" / "playbook.md",
 }
 
-_run_lock = threading.Lock()
-_runs: dict[str, dict[str, Any]] = {}
-_run_cancel_events: dict[str, threading.Event] = {}
-_run_threads: dict[str, threading.Thread] = {}
-_resumable_runs: dict[str, dict[str, Any]] = {}
-_session_sse_budget = M2SseStreamBudget()
-_MAX_TERMINATED_RUNS = 200
-_TERMINAL_RUN_STATUSES = frozenset({"done", "completed", "failed", "cancelled", "interrupted", "partial"})
+_DEFAULT_RUN_REGISTRY = RunStateRegistry(max_terminated=_MAX_TERMINATED_RUNS)
+_run_lock = _DEFAULT_RUN_REGISTRY.lock
+_runs = _DEFAULT_RUN_REGISTRY.runs
+_run_cancel_events = _DEFAULT_RUN_REGISTRY.cancel_events
+_run_threads = _DEFAULT_RUN_REGISTRY.threads
+_resumable_runs = _DEFAULT_RUN_REGISTRY.resumable_runs
+_session_sse_budget = _DEFAULT_RUN_REGISTRY.sse_budget
 
 
 def _evict_terminated_runs_locked() -> None:
     """在持有 _run_lock 时按结束时间淘汰超限的已终结 run，防内存泄漏。"""
-    terminated = [
-        (str(r.get("done_at") or r.get("started_at") or ""), sid)
-        for sid, r in _runs.items()
-        if not r.get("active") and r.get("status") in _TERMINAL_RUN_STATUSES
-    ]
-    if len(terminated) <= _MAX_TERMINATED_RUNS:
-        return
-    terminated.sort(key=lambda item: item[0])
-    for _, sid in terminated[: len(terminated) - _MAX_TERMINATED_RUNS]:
-        _runs.pop(sid, None)
-        _run_cancel_events.pop(sid, None)
+    _DEFAULT_RUN_REGISTRY.evict_terminated_locked()
 
 
 def _consume_steer_queue(session_id: str, store: Any | None = None, *, phase: str = "") -> tuple[str, ...]:
     """取出当前 run 中待消费的 steer 指令；传入 store 时落盘收据与用户纠偏消息。"""
-    with _run_lock:
-        run = _runs.get(session_id)
-        if run is None:
-            return ()
-        queue = run.get("steer_queue")
-        if not queue:
-            return ()
-        drained = tuple(str(item).strip() for item in queue if str(item).strip())
-        queue.clear()
-        if drained:
-            run.setdefault("consumed_steers", []).extend(drained)
-    if store is not None and drained:
-        from openbimagent.session.schema import CustomType, EventType
-
-        for instruction in drained:
-            try:
-                store.append_new(
-                    EventType.MESSAGE,
-                    {"role": "user", "content": f"[steer] {instruction}", "steer": True},
-                )
-                store.append_new(
-                    EventType.CUSTOM,
-                    {
-                        "customType": CustomType.STEER_RECEIPT,
-                        "instruction": instruction,
-                        "phase": phase or "runtime",
-                    },
-                )
-            except Exception:  # noqa: BLE001 — 事件落盘失败不影响队列消费状态
-                pass
-    return drained
+    return _DEFAULT_RUN_REGISTRY.consume_steer_queue(session_id, store, phase=phase)
 
 
 def _update_run(session_id: str, **fields: Any) -> None:
-    with _run_lock:
-        entry = _runs.get(session_id)
-        if entry is not None:
-            entry.update(fields)
-        if fields.get("active") is False:
-            _evict_terminated_runs_locked()
+    _DEFAULT_RUN_REGISTRY.update(session_id, **fields)
 
 
 def _get_run_snapshot(session_id: str) -> dict[str, Any] | None:
-    with _run_lock:
-        entry = _runs.get(session_id)
-        return dict(entry) if entry is not None else None
+    return _DEFAULT_RUN_REGISTRY.snapshot(session_id)
 
 
 def _call_run_pipeline(run_pipeline_fn: Any, /, **kwargs: Any) -> Any:
@@ -147,63 +109,6 @@ def _run_timeout_s() -> int:
 def _run_llm_enabled() -> bool:
     """Web run 是否接工作台 LLM；测试沙箱置 OPENBIMAGENT_RUN_LLM=0 强制模板路径（不真调 API）。"""
     return os.environ.get("OPENBIMAGENT_RUN_LLM", "1").strip().lower() not in {"0", "false", "off"}
-
-
-def _bigrams(text: str) -> set[str]:
-    """CJK 友好的二元 token 集（英文按词、其余按字 bigram），用于归档相似度检索。"""
-    tokens: set[str] = set()
-    word = ""
-    for ch in text.lower():
-        if ch.isascii() and ch.isalnum():
-            word += ch
-            continue
-        if word:
-            tokens.add(word)
-            word = ""
-        if not ch.isspace():
-            tokens.add(ch)
-    if word:
-        tokens.add(word)
-    return tokens
-
-
-_DOMAIN_KEYWORDS: dict[str, str] = {
-    "污水": "domain:sewage",
-    "雨水": "domain:storm",
-    "给水": "domain:water_supply",
-    "再生水": "domain:reclaimed",
-    "电力": "domain:power",
-    "通信": "domain:telecom",
-    "燃气": "domain:gas",
-}
-"""brief 与归档 IR 共用的领域关键词特征表(结构化对齐,E5)。"""
-
-_DN_PATTERN = re.compile(r"dn\s*(\d{3,4})")
-
-
-def _text_features(text: str) -> set[str]:
-    """从文本提取结构化特征:领域标签 + DN 管径值(确定性,无向量)。"""
-    low = text.lower()
-    features = {tag for keyword, tag in _DOMAIN_KEYWORDS.items() if keyword in low}
-    features.update(f"dn:{m.group(1)}" for m in _DN_PATTERN.finditer(low))
-    return features
-
-
-def _ir_features(ir_path: Path) -> set[str]:
-    """从归档 compiled_utility_ir.json 提取特征:领域/DN(全文扫描,形状无关)+ rule_id。
-
-    IR 归档体量小(数 KB),全量确定性扫描即可;读取失败返回空集(检索降级为纯词法)。
-    """
-    try:
-        data = json.loads(ir_path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return set()
-    features = _text_features(json.dumps(data, ensure_ascii=False))
-    for evidence in data.get("evidence") or []:
-        rule_id = evidence.get("rule_id")
-        if rule_id:
-            features.add(f"rule:{rule_id}")
-    return features
 
 
 def _retrieve_exemplars(

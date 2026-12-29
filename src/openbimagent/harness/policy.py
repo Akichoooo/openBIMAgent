@@ -15,7 +15,7 @@ import concurrent.futures
 import json
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,6 +33,12 @@ from openbimagent.harness.gates import (
     evaluate_stagnation_gate,
     evaluate_stop_gate_policy,
 )
+from openbimagent.harness.policy_rules import (
+    ActionPolicyRule,
+    ActionRuleContext,
+    ForbiddenAction,
+    default_action_policy_rules,
+)
 from openbimagent.harness.spec import (
     BudgetExceededError,
     ExecutionMandate,
@@ -47,14 +53,6 @@ def _utc_now() -> str:
 
 
 # ---------- H-5 PolicyEngine ----------
-
-
-class ForbiddenAction(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    action: str
-    reason: str
-    gate_id: str = "policy_engine"
 
 
 class ActionPolicySnapshot(BaseModel):
@@ -92,7 +90,23 @@ ALL_MUNICIPAL_ACTIONS: tuple[str, ...] = (
 
 
 class PolicyEngine:
-    """确定性策略引擎：纯函数评估当前状态与授权，绝不信任模型自报状态。"""
+    """确定性策略引擎：组合多态 ActionPolicyRule 评估当前状态与授权，绝不信任模型自报状态。"""
+
+    def __init__(self, *, rules: Sequence[ActionPolicyRule] | None = None) -> None:
+        raw_rules = list(rules) if rules is not None else list(default_action_policy_rules())
+        self._rules: tuple[ActionPolicyRule, ...] = tuple(
+            sorted(raw_rules, key=lambda r: (r.priority, r.rule_id))
+        )
+
+    @property
+    def rules(self) -> tuple[ActionPolicyRule, ...]:
+        return self._rules
+
+    def with_rule(self, rule: ActionPolicyRule) -> "PolicyEngine":
+        """开闭原则扩展点：返回加入/替换同 rule_id 规则的新 PolicyEngine 实例。"""
+        merged = [r for r in self._rules if r.rule_id != rule.rule_id]
+        merged.append(rule)
+        return PolicyEngine(rules=merged)
 
     def evaluate(
         self,
@@ -115,20 +129,15 @@ class PolicyEngine:
         )
         delivery = state.get("delivery") if isinstance(state.get("delivery"), dict) else {}
         delivery_running = delivery.get("status") == "running"
-        pending_locks = [
+        pending_locks = tuple(
             item for item in (state.get("pending_lock_resolutions") or []) if isinstance(item, dict)
-        ]
+        )
         has_lock_conflicts = any(item.get("status") == "conflict_requires_human" for item in pending_locks)
         req_rev = int(state.get("requirement_revision", 1)) if state else 1
         cand_sha = str(state.get("candidate_sha256") or "") or None
 
-        allowed: list[str] = []
-        forbidden: list[ForbiddenAction] = []
         required_human: list[str] = []
-
-        if has_lock_conflicts:
-            required_human.append("reconfirm_locks")
-        elif pending_locks:
+        if has_lock_conflicts or pending_locks:
             required_human.append("reconfirm_locks")
         if executable and not blocking and not confirmed_current and not has_lock_conflicts:
             required_human.append("confirm")
@@ -142,56 +151,43 @@ class PolicyEngine:
                 rule_context_sha256=validation.get("rule_context_sha256"),
             )
 
+        ctx = ActionRuleContext(
+            state=state,
+            validation=validation,
+            has_candidate=has_candidate,
+            executable=executable,
+            blocking_count=len(blocking),
+            confirmed_current=confirmed_current,
+            delivery=delivery,
+            delivery_running=delivery_running,
+            pending_locks=pending_locks,
+            has_lock_conflicts=has_lock_conflicts,
+            requirement_revision=req_rev,
+            candidate_sha256=cand_sha,
+            mandate=mandate,
+            mandate_valid=mandate_valid,
+            mandate_reason=mandate_reason,
+            offline=offline,
+            allow_experience_read=allow_experience_read,
+        )
+
+        allowed: list[str] = []
+        forbidden: list[ForbiddenAction] = []
         for action in ALL_MUNICIPAL_ACTIONS:
-            reason: str | None = None
-            gate_id = "policy_engine"
-
-            if mandate is not None and action not in mandate.allowed_actions:
-                reason = f"当前 ExecutionMandate（depth={mandate.depth}）未授权动作 {action}"
-                gate_id = "execution_mandate"
-            elif mandate is not None and not mandate_valid and action not in {"clarify", "stop", "escalate", "reconfirm_locks"}:
-                reason = mandate_reason
-                gate_id = "execution_mandate"
-            elif delivery_running and action not in {"stop", "escalate"}:
-                reason = "当前版本正在执行宿主写操作，完成前禁止修改或重复提交"
-                gate_id = "host_mutex"
-            elif action == "retrieve_experience" and not allow_experience_read:
-                reason = "当前实验组/配置禁止检索经验库（P0-8/E-10 隔离门）"
-                gate_id = "experiment_isolation"
-            elif action in {"deterministic_repair", "global_optimize", "sandbox_branch", "render_views", "visual_critic"} and not has_candidate:
-                reason = "尚未保存有效管网候选草稿"
-            elif action == "visual_critic" and offline:
-                reason = "engine=offline 禁止调用真实视觉模型（P0-5）"
-                gate_id = "experiment_isolation"
-            elif action == "invoke_subagent" and mandate is not None and mandate.depth >= 1:
-                reason = "子 Agent 深度已达上限 1 层，禁止嵌套派发"
-                gate_id = "subagent_depth_cap"
-            elif action == "reconfirm_locks" and not pending_locks:
-                reason = "当前没有待复核的需求变更旧锁"
-            elif action == "confirm":
-                if has_lock_conflicts:
-                    reason = "存在未解决的需求变更锁冲突，必须先完成旧锁复核"
-                    gate_id = "lock_compatibility"
-                elif not executable or blocking:
-                    reason = f"存在 {len(blocking)} 项未解决阻断违规（含 FAIL/UNKNOWN），禁止人工确认"
-                    gate_id = "domain_gate"
-            elif action == "export_host":
-                if mandate is not None and not mandate.can_write_host:
-                    reason = "当前授权禁止直接写宿主（子 Agent 不可写宿主）"
-                    gate_id = "execution_mandate"
-                elif not confirmed_current:
-                    reason = "必须先对当前修订版完成人工确认并绑定 review_token 后才能导出宿主"
-                    gate_id = "human_confirmation_gate"
-            elif action == "retry_ifc":
-                if not confirmed_current:
-                    reason = "重试 IFC 需要当前版本已人工确认"
-                    gate_id = "human_confirmation_gate"
-                elif not delivery.get("receipt"):
-                    reason = "缺少可复用的宿主回执，请先执行导出"
-                    gate_id = "delivery_gate"
-
-            if reason is not None:
-                forbidden.append(ForbiddenAction(action=action, reason=reason, gate_id=gate_id))
+            verdict: ForbiddenAction | None = None
+            for rule in self._rules:
+                try:
+                    verdict = rule.check(action, ctx)
+                except Exception as exc:  # fail-closed：策略规则异常一律视作禁止
+                    verdict = ForbiddenAction(
+                        action=action,
+                        reason=f"策略规则 {getattr(rule, 'rule_id', 'unknown')} 执行异常（fail-closed）：{exc}",
+                        gate_id="policy_engine",
+                    )
+                if verdict is not None:
+                    break
+            if verdict is not None:
+                forbidden.append(verdict)
             else:
                 allowed.append(action)
 

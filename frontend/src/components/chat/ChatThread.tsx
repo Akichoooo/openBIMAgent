@@ -19,6 +19,8 @@ import {
 } from "@/services/api"
 import { GateStatusRail } from "./GateStatusRail"
 import { PinnedActionSlot } from "./PinnedActionSlot"
+import { ChatHeaderBar } from "./ChatHeaderBar"
+import { defaultCardRendererRegistry } from "./cardRenderers"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import {
@@ -41,7 +43,6 @@ import {
   Sparkles,
   Bot,
   ShieldCheck,
-  StopCircle,
   Square,
   Mic,
   MicOff,
@@ -49,9 +50,6 @@ import {
   X,
   MessageSquare,
   ArrowLeft,
-  FileText,
-  Maximize2,
-  Minimize2,
   Copy,
   RotateCcw,
   RefreshCw,
@@ -60,9 +58,6 @@ import {
   PackageCheck,
   Loader2,
   Ban,
-  PanelRightClose,
-  Settings,
-  Check,
 } from "lucide-react"
 import type { WorkspaceViewMode } from "@/components/layout/FloatingTopChrome"
 import {
@@ -1587,222 +1582,41 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       style={!isExpanded && !floatingMode ? { width: width ? `${width}px` : undefined, ...style } : style}
       className={containerClasses}
     >
-      {/* 线程顶部信息条（Stitch / Figma UI3 玻璃态极简顶栏 + 三档视图密度切换） */}
-      <div className="h-11 border-b border-border/70 px-3 flex items-center justify-between gap-1.5 shrink-0 bg-background/60 backdrop-blur-md overflow-hidden">
-        <div className="flex items-center space-x-1.5 min-w-0 flex-1">
-          <Bot className="h-4 w-4 text-primary shrink-0" />
-          <span className="text-xs font-semibold truncate text-foreground">
-            {sessionTitle}
-          </span>
-          {playbook && !floatingMode && (
-            <Badge variant="secondary" className="text-[10px] px-1.5 py-0 shrink-0 font-mono">
-              {playbook}
-            </Badge>
-          )}
-        </div>
-
-        {/* 三档过程回显密度：工程决策 / 工程审计 / 开发者 */}
-        <div
-          className="hidden sm:inline-flex items-center rounded-lg border border-border/70 bg-muted/40 p-0.5 text-[10px] shrink-0"
-          role="tablist"
-          aria-label="视图信息密度"
-        >
-          {(
-            [
-              { id: "engineering", label: "工程" },
-              { id: "audit", label: "审计" },
-              { id: "dev", label: "开发" },
-            ] as const
-          ).map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={viewDensity === tab.id}
-              onClick={() => setViewDensity(tab.id)}
-              className={`px-1.5 py-0.5 rounded-md transition-colors cursor-pointer ${
-                viewDensity === tab.id
-                  ? "bg-background text-foreground font-semibold shadow-2xs"
-                  : "text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
-        </div>
-
-        <div className="flex items-center space-x-1.5 shrink-0">
-          {runActive && (
-            <>
-              <button
-                onClick={handleInterruptRun}
-                disabled={stopping}
-                className="px-2 py-1 rounded text-[11px] font-medium text-amber-600 dark:text-amber-400 border border-amber-500/40 hover:bg-amber-500/10 transition-colors flex items-center gap-1"
-                title="优雅打断当前任务并保留检查点，支持随时续跑"
-              >
-                <RotateCcw className="h-3.5 w-3.5" />
-                打断
-              </button>
-              <button
-                onClick={handleStopRun}
-                disabled={stopping}
-                className="px-2 py-1 rounded text-[11px] font-medium text-rose-500 border border-rose-500/40 hover:bg-rose-500/10 transition-colors flex items-center gap-1"
-                title="停止当前运行（在下一个审批门处安全中止）"
-              >
-                <StopCircle className="h-3.5 w-3.5" />
-                {stopping ? "停止中" : "停止"}
-              </button>
-            </>
-          )}
-
-          {/* IR 查看切换按钮（对话模式下呈现；IR 模式由卡片内单一返回按钮控制） */}
-          {!showIR && (
-            <button
-              onClick={() => setShowIR(true)}
-              className="px-2 py-1 rounded-lg text-[11px] font-mono text-muted-foreground hover:text-foreground hover:bg-muted/70 border border-border/60 transition-colors flex items-center gap-1"
-              title="查看 CompiledUtilityIR 规范数据"
-            >
-              <FileCode className="h-3.5 w-3.5 text-primary" />
-              <span>IR</span>
-            </button>
-          )}
-
-          {/* 对话设置：权限档位 / 思考档位 / 工具集 / 会话导出集中一处（原「…」菜单并入） */}
-          <DropdownMenu open={settingsOpen} onOpenChange={setSettingsOpen}>
-            <DropdownMenuTrigger asChild>
-              <button
-                className="p-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
-                title="对话设置（权限 / 思考档位 / 工具集 / 导出）"
-                aria-label="对话设置"
-              >
-                <Settings className="h-3.5 w-3.5" />
-              </button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-72 text-xs">
-              <div className="px-2 py-1 text-[10px] font-medium text-muted-foreground">运行权限档位</div>
-              <div className="grid grid-cols-4 gap-1 px-2 pb-1.5">
-                {PERMISSION_MODE_OPTIONS.map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    title={item.desc}
-                    onClick={() => {
-                      handlePermissionModeChange(item.id)
-                      setSettingsOpen(false)
-                    }}
-                    className={`px-1 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
-                      permissionMode === item.id
-                        ? "bg-primary/10 text-primary"
-                        : "text-muted-foreground hover:bg-muted hover:text-foreground"
-                    }`}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </div>
-
-              <div className="px-2 py-1 text-[10px] font-medium text-muted-foreground">思考档位</div>
-              <div className="grid grid-cols-5 gap-1 px-2 pb-1.5">
-                {EFFORT_OPTIONS.map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => {
-                      setEffort(item.id)
-                      setSettingsOpen(false)
-                    }}
-                    className={`px-1 py-1 rounded-md text-[11px] font-mono transition-colors cursor-pointer ${
-                      effort === item.id
-                        ? "bg-amber-500/15 text-amber-600 dark:text-amber-400 font-semibold"
-                        : "text-muted-foreground hover:bg-muted hover:text-foreground"
-                    }`}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </div>
-
-              <DropdownMenuSeparator />
-              <div className="px-2 py-1 text-[10px] font-medium text-muted-foreground">工具集预设（全局）</div>
-              {TOOLSET_OPTIONS.map((item) => (
-                <DropdownMenuItem
-                  key={item.id}
-                  onClick={() => handleToolsetChange(item.id)}
-                  className="cursor-pointer justify-between gap-2"
-                >
-                  <span className={toolsetPreset === item.id ? "font-semibold text-primary" : ""}>{item.label}</span>
-                  <span className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
-                    {item.desc}
-                    {toolsetPreset === item.id && <Check className="h-3.5 w-3.5 text-primary" />}
-                  </span>
-                </DropdownMenuItem>
-              ))}
-
-              <DropdownMenuSeparator />
-              <div className="px-2 py-1 text-[10px] font-medium text-muted-foreground">会话历史记录导出</div>
-              <DropdownMenuItem
-                onClick={() =>
-                  sessionId &&
-                  api.exportSession(sessionId, "md").catch((e) => toast.error("导出失败: " + e.message))
-                }
-                className="cursor-pointer"
-              >
-                <FileText className="h-3.5 w-3.5 mr-2 text-primary" />
-                导出 Markdown 纪要
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                onClick={() =>
-                  sessionId &&
-                  api.exportSession(sessionId, "jsonl").catch((e) => toast.error("导出失败: " + e.message))
-                }
-                className="cursor-pointer"
-              >
-                <FileCode className="h-3.5 w-3.5 mr-2 text-primary" />
-                导出 JSONL 原始事件流
-              </DropdownMenuItem>
-
-              <DropdownMenuSeparator />
-              <div className="px-2 py-1.5 text-[10px] leading-relaxed text-muted-foreground">
-                卡片宽度：拖拽卡片左边缘调整，双击复位。
-              </div>
-              <DropdownMenuItem
-                onClick={() => onOpenSettings?.("toolset")}
-                className="cursor-pointer"
-              >
-                <Settings className="h-3.5 w-3.5 mr-2 text-muted-foreground" />
-                更多设置（执行模式与权限）...
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-
-          {/* 展开全宽主台 / 分屏视口切换按钮 */}
-          {onToggleExpand && (
-            <button
-              onClick={onToggleExpand}
-              className="p-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
-              title={isExpanded ? "收起为分屏视口" : "展开为全宽对话工坊"}
-            >
-              {isExpanded ? (
-                <Minimize2 className="h-3.5 w-3.5" />
-              ) : (
-                <Maximize2 className="h-3.5 w-3.5" />
-              )}
-            </button>
-          )}
-          {onCollapseChat && !isExpanded && (
-            <button
-              type="button"
-              onClick={onCollapseChat}
-              className="inline-flex items-center gap-1 px-1.5 py-1 rounded-lg text-[11px] font-medium text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
-              title="收起对话卡片"
-              aria-label="收起对话卡片"
-            >
-              <PanelRightClose className="h-3.5 w-3.5" />
-              {!runActive && <span className="hidden sm:inline">收起</span>}
-            </button>
-          )}
-        </div>
-      </div>
+      {/* 线程顶部信息条（独立抽离的 Stitch / Figma UI3 顶栏组件） */}
+      <ChatHeaderBar
+        sessionId={sessionId}
+        sessionTitle={sessionTitle}
+        playbook={playbook}
+        floatingMode={floatingMode}
+        viewDensity={viewDensity}
+        onViewDensityChange={setViewDensity}
+        runActive={runActive}
+        stopping={stopping}
+        onInterruptRun={handleInterruptRun}
+        onStopRun={handleStopRun}
+        showIR={showIR}
+        onOpenIR={() => setShowIR(true)}
+        settingsOpen={settingsOpen}
+        onSettingsOpenChange={setSettingsOpen}
+        permissionMode={permissionMode}
+        permissionOptions={PERMISSION_MODE_OPTIONS}
+        onPermissionModeChange={handlePermissionModeChange}
+        effort={effort}
+        effortOptions={EFFORT_OPTIONS}
+        onEffortChange={setEffort}
+        toolsetPreset={toolsetPreset}
+        toolsetOptions={TOOLSET_OPTIONS}
+        onToolsetChange={handleToolsetChange}
+        onExportSession={(fmt) => {
+          if (sessionId) {
+            api.exportSession(sessionId, fmt).catch((e) => toast.error("导出失败: " + e.message))
+          }
+        }}
+        onOpenSettings={onOpenSettings}
+        isExpanded={isExpanded}
+        onToggleExpand={onToggleExpand}
+        onCollapseChat={onCollapseChat}
+      />
 
       {/* 特色 8+5 全链路门禁状态带（常驻悬浮顶栏下方，点击展开凭证与飞镜 3D） */}
       {(() => {
@@ -2001,80 +1815,20 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               </p>
             </div>
 
-            {/* 动态事件渲染（deriveThreadView：消息原样 / tool_call 按 toolCallId 配对成卡 / 子代理生命周期内联标记） */}
+            {/* 动态事件渲染（多态 CardRendererRegistry 优先派发 marker/checkpoint/gate_receipt 等非消息/工具卡片） */}
             {threadItems.map((item, idx) => {
-              if (item.kind === "marker") {
-                const mk = item.marker
-                const mkRole = mk.role
-                  ? SUBAGENT_ROLES[mk.role]?.title || mk.role
-                  : "子代理"
-                const MkIcon =
-                  mk.status === "completed" ? CheckCircle2
-                  : mk.status === "failed" ? XCircle
-                  : mk.status === "cancelled" ? Ban
-                  : PackageCheck
-                const mkColor =
-                  mk.status === "completed" || mk.status === "delivery" ? "text-emerald-500"
-                  : mk.status === "failed" ? "text-rose-500"
-                  : "text-muted-foreground"
-                return (
-                  <div key={mk.ev.id || `mk-${idx}`} className="flex items-center gap-1.5 px-1 text-[10px] font-mono text-muted-foreground/80 select-none">
-                    <MkIcon className={`h-3 w-3 shrink-0 ${mkColor}`} />
-                    <span>
-                      {mk.status === "delivery"
-                        ? `${mkRole} 交付清单已提交`
-                        : mk.status === "completed"
-                        ? `${mkRole} 完成${mk.receipt ? " · 交付清单已提交" : ""}`
-                        : mk.status === "failed"
-                        ? `${mkRole} 失败${mk.error ? ` · ${String(mk.error).slice(0, 60)}` : ""}`
-                        : `${mkRole} 已取消`}
-                    </span>
-                    <span className="ml-auto text-[9px] text-muted-foreground/50">
-                      {formatMessageTime(mk.ev.created_at || (mk.ev as any).timestamp)}
-                    </span>
-                  </div>
-                )
+              if (item.kind !== "message" && item.kind !== "tool") {
+                return defaultCardRendererRegistry.render(item, {
+                  index: idx,
+                  formatTime: formatMessageTime,
+                  roleLabel: (role) => (role ? SUBAGENT_ROLES[role]?.title || role : "子代理"),
+                  onFocusObject,
+                })
               }
               const ev = item.kind === "tool" ? (item.card.resultEv ?? item.card.callEv) : item.ev
               const p = item.kind === "tool"
                 ? { ...(item.card.callEv.payload || {}), ...(item.card.resultEv?.payload || {}) }
                 : ev.payload || {}
-              if (item.kind === "checkpoint") {
-                const cp = (ev.payload || {}) as Record<string, any>
-                const executable = cp.executable ?? cp.gate_executable
-                return (
-                  <div key={ev.id || `cp-${idx}`} className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.04] px-3 py-2.5 space-y-1.5 text-xs shadow-2xs">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <ShieldCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                      <span className="font-semibold text-foreground">Harness 工程门禁节点</span>
-                      {cp.revision != null && <Badge variant="outline" className="text-[10px] h-4 font-mono">v{cp.revision}</Badge>}
-                      {executable !== undefined && (
-                        <Badge className={`text-[10px] h-4 border ${executable ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30" : "bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30"}`}>
-                          {executable ? "门禁可执行" : "待修正门禁项"}
-                        </Badge>
-                      )}
-                      {cp.confirmed != null && <span className="text-[10px] text-muted-foreground">{cp.confirmed ? "已人工确认" : "待人工确认"}</span>}
-                      <span className="ml-auto text-[10px] text-muted-foreground font-mono">{formatMessageTime(ev.created_at || (ev as any).timestamp)}</span>
-                    </div>
-                    {cp.title && <p className="text-[11px] font-medium text-foreground/90">{String(cp.title)}</p>}
-                    {cp.summary && <p className="text-[11px] text-muted-foreground leading-relaxed break-words">{typeof cp.summary === "string" ? cp.summary : JSON.stringify(cp.summary)}</p>}
-                    {(() => {
-                      const conflicts = cp.fail_count ?? (Array.isArray(cp.conflicts) ? cp.conflicts.length : cp.conflicts);
-                      const missing = cp.unknown_count ?? (Array.isArray(cp.missing) ? cp.missing.length : cp.missing);
-                      const patches = cp.patch_count ?? (Array.isArray(cp.patches) ? cp.patches.length : cp.patches);
-                      const hasAny = Number(conflicts) > 0 || Number(missing) > 0 || Number(patches) > 0;
-                      if (!hasAny) return null;
-                      return (
-                        <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] font-mono">
-                          {Number(conflicts) > 0 && <span className="text-rose-600 dark:text-rose-400">冲突 {conflicts}</span>}
-                          {Number(missing) > 0 && <span className="text-amber-600 dark:text-amber-400">待补充 {missing}</span>}
-                          {Number(patches) > 0 && <span className="text-sky-600 dark:text-sky-400">补丁 {patches} 处</span>}
-                        </div>
-                      );
-                    })()}
-                  </div>
-                )
-              }
               if (item.kind === "message") {
                 const isUser = p.role === "user"
                 const isErrorMsg = !isUser && !!p.is_error

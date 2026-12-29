@@ -19,6 +19,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException
 
 from openbimagent.harness.experience import ExperienceService
+from openbimagent.harness.gate_chain import GateChain
 from openbimagent.harness.gates import build_gate_status_rail, summarize_gate_interceptions
 from openbimagent.harness.policy import (
     IntentReceiptLedger,
@@ -28,6 +29,7 @@ from openbimagent.harness.policy import (
 )
 from openbimagent.harness.projection import project_run
 from openbimagent.harness.spec import ExecutionMandate, RunContext
+from openbimagent.ports.domain_engines import DomainEngineRegistry
 from openbimagent.server.paths import WorkflowError, _sessions_dir, get_or_create_workflow_store
 
 
@@ -42,6 +44,9 @@ class MunicipalApplicationService:
         experience_service: ExperienceService | None = None,
         intent_ledger: IntentReceiptLedger | None = None,
         policy_engine: PolicyEngine | None = None,
+        gate_chain: GateChain | None = None,
+        domain_engines: DomainEngineRegistry | None = None,
+        run_registry: Any | None = None,
         subagent_runtime: Any | None = None,
     ) -> None:
         self._sessions_root = Path(sessions_dir) if sessions_dir is not None else None
@@ -49,6 +54,9 @@ class MunicipalApplicationService:
         self._experience_service = experience_service
         self._intent_ledger = intent_ledger
         self.policy_engine = policy_engine or PolicyEngine()
+        self.gate_chain = gate_chain or GateChain.default_municipal_chain()
+        self.domain_engines = domain_engines or DomainEngineRegistry.default()
+        self._run_registry = run_registry
         self.controller = RunController(policy_engine=self.policy_engine)
         self._subagent_runtime = subagent_runtime
 
@@ -167,9 +175,12 @@ class MunicipalApplicationService:
 
         active_run = None
         try:
-            from openbimagent.server.runs import _get_run_snapshot
+            if self._run_registry is not None:
+                active_run = self._run_registry.snapshot(session_id)
+            else:
+                from openbimagent.server.runs import _get_run_snapshot
 
-            active_run = _get_run_snapshot(session_id)
+                active_run = _get_run_snapshot(session_id)
         except Exception:
             active_run = None
 
@@ -217,8 +228,6 @@ class MunicipalApplicationService:
         }
 
     def optimize_global(self, session_id: str, body: dict[str, Any]) -> dict[str, Any]:
-        from openbimagent.utility.global_optimizer import optimize_municipal_network_globally
-
         state = self.workflow_store.get(session_id)
         if not state:
             raise WorkflowError("请先保存管网条件。", 404)
@@ -227,14 +236,15 @@ class MunicipalApplicationService:
             for item in (state.get("locks") or [])
             if isinstance(item, dict) and item.get("path")
         ]
-        result = optimize_municipal_network_globally(
+        optimizer = self.domain_engines.optimizers.resolve(preferred=body.get("optimizer"))
+        result = optimizer.optimize(
             state["candidate"],
             locked_paths=locked_paths,
             allow_tier2_encasement=bool(body.get("allow_tier2_encasement", False)),
             max_burial_depth_m=float(body.get("max_burial_depth_m", 12.0)),
             max_drop_height_m=float(body.get("max_drop_height_m", 2.0)),
         )
-        return result.model_dump(mode="json")
+        return result.model_dump(mode="json") if hasattr(result, "model_dump") else dict(result)
 
     def run_sandbox_branching(self, session_id: str, body: dict[str, Any]) -> dict[str, Any]:
         state = self.workflow_store.get(session_id)
@@ -247,34 +257,35 @@ class MunicipalApplicationService:
                 if isinstance(item, dict):
                     branches.append((str(item.get("strategy") or f"branch-{idx + 1}"), list(item.get("patches") or [])))
         else:
-            # 自动构建两条候选探索分支：1. 常规确定性修复  2. HiGHS 全局 MILP 求解
+            # 自动构建两条候选探索分支：1. 常规确定性修复  2. 多态全局优化引擎（默认 HiGHS MILP）
             from openbimagent.server.municipal_actions import propose_repairs
-            from openbimagent.utility.global_optimizer import optimize_municipal_network_globally
 
             det_patches = propose_repairs(deepcopy(state))
             if det_patches:
                 branches.append(("deterministic_cegis", det_patches))
             locked_paths = [str(item.get("path")) for item in (state.get("locks") or []) if isinstance(item, dict) and item.get("path")]
-            glob = optimize_municipal_network_globally(state["candidate"], locked_paths=locked_paths)
-            if glob.feasible and glob.patches:
-                branches.append(("global_milp_optimal", glob.patches))
+            optimizer = self.domain_engines.optimizers.resolve(preferred=body.get("optimizer"))
+            glob = optimizer.optimize(state["candidate"], locked_paths=locked_paths)
+            glob_feasible = bool(getattr(glob, "feasible", False) if not isinstance(glob, dict) else glob.get("feasible"))
+            glob_patches = getattr(glob, "patches", []) if not isinstance(glob, dict) else (glob.get("patches") or [])
+            if glob_feasible and glob_patches:
+                branches.append(("global_milp_optimal", list(glob_patches)))
         return fork_sandbox_candidates(state, validator=self.workflow_store.validator, branches=branches)
 
     def run_hydraulic_check(self, session_id: str, body: dict[str, Any]) -> dict[str, Any]:
-        from openbimagent.utility.swmm_hydraulic import run_dynamic_hydraulic_verification
-
         state = self.workflow_store.get(session_id)
         if not state:
             raise WorkflowError("请先保存管网条件。", 404)
         out_dir = self.sessions_dir / "municipal" / session_id / "hydraulics"
-        report = run_dynamic_hydraulic_verification(
+        engine = self.domain_engines.hydraulics.resolve(preferred=body.get("hydraulic_engine"))
+        report = engine.verify(
             state["candidate"],
             segment_flows_m3_s=body.get("segment_flows_m3_s"),
             default_flow_m3_s=float(body.get("default_flow_m3_s", 0.015)),
             manning_n=float(body.get("manning_n", 0.013)),
             work_dir=out_dir,
         )
-        return report.model_dump(mode="json")
+        return report.model_dump(mode="json") if hasattr(report, "model_dump") else dict(report)
 
     def prepare_visual_qa(self, session_id: str, body: dict[str, Any]) -> dict[str, Any]:
         from openbimagent.vision.municipal_qa import generate_verification_questions, render_clash_cross_section_2d
@@ -307,9 +318,14 @@ class MunicipalApplicationService:
         }
 
 
-def add_harness_routes(app: FastAPI) -> MunicipalApplicationService:
+def add_harness_routes(app: FastAPI, *, container: Any | None = None) -> MunicipalApplicationService:
     """将统一应用服务与 Projection / Policy / 建模精度 / 经验门禁端点挂载到 FastAPI。"""
-    service = MunicipalApplicationService()
+    resolved_container = container or getattr(app.state, "container", None)
+    service = (
+        resolved_container.municipal_service
+        if resolved_container is not None and getattr(resolved_container, "municipal_service", None) is not None
+        else MunicipalApplicationService()
+    )
     app.state.municipal_service = service
     # H-12 启动期被动核对孤儿副作用 intent（无常驻守护线程）
     try:
