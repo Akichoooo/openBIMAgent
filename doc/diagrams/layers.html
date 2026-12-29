@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>openBIMAgent · 分层架构</title>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  body{background:#f5f5f5;color:#2d3142;font-family:'Geist','Noto Sans SC',sans-serif;margin:0;padding:2.5rem 3rem;max-width:1560px;}
+  .eyebrow{font-family:'Geist Mono',monospace;font-size:11px;letter-spacing:.18em;text-transform:uppercase;color:#7a8399;margin:0;}
+  h1{font-family:'Instrument Serif','Noto Serif SC',serif;font-weight:400;font-size:1.75rem;margin:.35rem 0 .2rem;}
+  .sub{color:#4f5d75;font-size:14px;margin:0;max-width:880px;}
+  .diagram{margin:1.25rem 0 0;}
+  svg{width:100%;height:auto;display:block;}
+  .insight{font-family:'Instrument Serif','Noto Serif SC',serif;font-style:italic;font-size:15px;color:#4f5d75;border-left:2px solid #eb6c36;padding-left:14px;margin:1.1rem 0 0;max-width:920px;}
+  footer{margin-top:2rem;border-top:1px solid rgba(45,49,66,.12);padding-top:.8rem;font-family:'Geist Mono',monospace;font-size:10px;color:#7a8399;letter-spacing:.08em;}
+</style>
+</head>
+<body>
+<header>
+  <p class="eyebrow">OPENBIMAGENT · ARCHITECTURE</p>
+  <h1>分层架构 — L1 接口到 L6 交付的六层栈</h1>
+  <p class="sub">自上而下:接口 → 编排 → 装配 → 求解 → 主机 → 交付;每层列真实模块,右侧标注跨层设计约束(C2 / C5 / artifact-as-protocol)。</p>
+</header>
+<figure class="diagram">
+<svg role="img" aria-labelledby="layers-title layers-desc" viewBox="0 0 1400 1068" xmlns="http://www.w3.org/2000/svg">
+<title id="layers-title">openBIMAgent 分层架构</title>
+<desc id="layers-desc">六层架构栈,展示接口、编排、装配、求解、主机与交付各层的真实模块以及层间的数据流与设计约束。</desc>
+<defs>
+  <marker id="layers-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+  <marker id="layers-arrow-up" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#7a8399"/></marker>
+</defs>
+<rect width="100%" height="100%" fill="#f5f5f5"/>
+
+<!-- ===== layer bands (L1..L6, top→down) ===== -->
+<g fill="#ffffff" stroke="rgba(45,49,66,0.12)" stroke-width="1">
+  <rect x="200" y="80"  width="1000" height="140" rx="4"/>
+  <rect x="200" y="224" width="1000" height="140" rx="4"/>
+  <rect x="200" y="368" width="1000" height="140" rx="4"/>
+</g>
+<!-- L4 focal -->
+<rect x="200" y="512" width="1000" height="140" rx="4" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1.2"/>
+<g fill="#ffffff" stroke="rgba(45,49,66,0.12)" stroke-width="1">
+  <rect x="200" y="656" width="1000" height="140" rx="4"/>
+  <rect x="200" y="800" width="1000" height="140" rx="4"/>
+</g>
+
+<!-- ===== layer index + name ===== -->
+<g font-family="'Geist Mono',monospace" font-size="9" fill="#7a8399" letter-spacing="0.14em">
+  <text x="220" y="104">L1 · INTERFACE</text>
+  <text x="220" y="248">L2 · ORCHESTRATION</text>
+  <text x="220" y="392">L3 · ASSEMBLY</text>
+  <text x="220" y="536" fill="#eb6c36">L4 · SOLVER</text>
+  <text x="220" y="680">L5 · HOST</text>
+  <text x="220" y="824">L6 · DELIVERY</text>
+</g>
+<g font-family="'Geist','Noto Sans SC',sans-serif" font-size="15" font-weight="600" fill="#2d3142">
+  <text x="220" y="128">接口层</text>
+  <text x="220" y="272">编排层</text>
+  <text x="220" y="416">装配层</text>
+  <text x="220" y="560" fill="#eb6c36">求解层</text>
+  <text x="220" y="704">主机层</text>
+  <text x="220" y="848">交付层</text>
+</g>
+
+<!-- ===== module chips per layer ===== -->
+<g font-family="'Geist Mono',monospace" font-size="9.5" fill="#4f5d75" text-anchor="middle">
+  <!-- L1 -->
+  <rect x="360" y="112" width="180" height="76" rx="4" fill="#f5f5f5" stroke="rgba(45,49,66,0.20)"/>
+  <text x="450" y="138" font-family="'Geist','Noto Sans SC',sans-serif" font-size="12" font-weight="600" fill="#2d3142">CLI 入口</text>
+  <text x="450" y="156">cli.py</text>
+  <text x="450" y="172">playbook / run / resume</text>
+  <rect x="560" y="112" width="200" height="76" rx="4" fill="#f5f5f5" stroke="rgba(45,49,66,0.20)"/>
+  <text x="660" y="138" font-family="'Geist','Noto Sans SC',sans-serif" font-size="12" font-weight="600" fill="#2d3142">Operator 控制台</text>
+  <text x="660" y="156">operator console</text>
+  <text x="660" y="172">审批 UI / 会话树视图</text>
+  <rect x="780" y="112" width="200" height="76" rx="4" fill="#f5f5f5" stroke="rgba(45,49,66,0.20)"/>
+  <text x="880" y="138" font-family="'Geist','Noto Sans SC',sans-serif" font-size="12" font-weight="600" fill="#2d3142">SSE + OpenAPI 服务</text>
+  <text x="880" y="156">server/ · M2</text>
+  <text x="880" y="172">事件流 + 分页 + 幂等</text>
+
+  <!-- L2 -->
+  <rect x="360" y="256" width="220" height="76" rx="4" fill="#f5f5f5" stroke="rgba(45,49,66,0.20)"/>
+  <text x="470" y="282" font-family="'Geist','Noto Sans SC',sans-serif" font-size="12" font-weight="600" fill="#2d3142">Orchestrator 运行时</text>
+  <text x="470" y="300">orchestrator/ · ≤4 并发</text>
+  <text x="470" y="316">control plane · IPC</text>
+  <rect x="600" y="256" width="200" height="76" rx="4" fill="#f5f5f5" stroke="rgba(45,49,66,0.20)"/>
+  <text x="700" y="282" font-family="'Geist','Noto Sans SC',sans-serif" font-size="12" font-weight="600" fill="#2d3142">审批控制</text>
+  <text x="700" y="300">approvals</text>
+  <text x="700" y="316">HITL 队列 / 超时策略</text>
+  <rect x="820" y="256" width="180" height="76" rx="4" fill="#f5f5f5" stroke="rgba(45,49,66,0.20)"/>
+  <text x="910" y="282" font-family="'Geist','Noto Sans SC',sans-serif" font-size="12" font-weight="600" fill="#2d3142">LLM 注册表</text>
+  <text x="910" y="300">providers/</text>
+  <text x="910" y="316">GLM / Gemini / router</text>
+
+  <!-- L3 -->
+  <rect x="360" y="400" width="220" height="76" rx="4" fill="#f5f5f5" stroke="rgba(45,49,66,0.20)"/>
+  <text x="470" y="426" font-family="'Geist','Noto Sans SC',sans-serif" font-size="12" font-weight="600" fill="#2d3142">装配管线</text>
+  <text x="470" y="444">assembly/pipeline.py</text>
+  <text x="470" y="460">run_pipeline · 生命周期</text>
+  <rect x="600" y="400" width="220" height="76" rx="4" fill="#f5f5f5" stroke="rgba(45,49,66,0.20)"/>
+  <text x="710" y="426" font-family="'Geist','Noto Sans SC',sans-serif" font-size="12" font-weight="600" fill="#2d3142">批次执行器</text>
+  <text x="710" y="444">batch_executor.py</text>
+  <text x="710" y="460">approval gates 前置</text>
+  <rect x="840" y="400" width="200" height="76" rx="4" fill="#f5f5f5" stroke="rgba(45,49,66,0.20)"/>
+  <text x="940" y="426" font-family="'Geist','Noto Sans SC',sans-serif" font-size="12" font-weight="600" fill="#2d3142">语义快照对比</text>
+  <text x="940" y="444">semantic_snapshot.py</text>
+  <text x="940" y="460">双主机一致性 (G3)</text>
+
+  <!-- L4 focal -->
+  <rect x="360" y="544" width="300" height="76" rx="4" fill="#f5f5f5" stroke="#eb6c36" stroke-width="1"/>
+  <text x="510" y="570" font-family="'Geist','Noto Sans SC',sans-serif" font-size="12" font-weight="600" fill="#2d3142">CompiledUtilityIR 编译中间表示</text>
+  <text x="510" y="588">utility/ · 唯一坐标契约</text>
+  <text x="510" y="604">LLM 语义 → 求解器坐标 (C2)</text>
+  <rect x="680" y="544" width="120" height="76" rx="4" fill="#f5f5f5" stroke="rgba(45,49,66,0.20)"/>
+  <text x="740" y="570" font-family="'Geist','Noto Sans SC',sans-serif" font-size="11.5" font-weight="600" fill="#2d3142">network</text>
+  <text x="740" y="588">拓扑求解</text>
+  <text x="740" y="604">T1</text>
+  <rect x="820" y="544" width="120" height="76" rx="4" fill="#f5f5f5" stroke="rgba(45,49,66,0.20)"/>
+  <text x="880" y="570" font-family="'Geist','Noto Sans SC',sans-serif" font-size="11.5" font-weight="600" fill="#2d3142">route</text>
+  <text x="880" y="588">路径求解</text>
+  <text x="880" y="604">T2</text>
+  <rect x="960" y="544" width="120" height="76" rx="4" fill="#f5f5f5" stroke="rgba(45,49,66,0.20)"/>
+  <text x="1020" y="570" font-family="'Geist','Noto Sans SC',sans-serif" font-size="11.5" font-weight="600" fill="#2d3142">hydraulic</text>
+  <text x="1020" y="588">水力求解</text>
+  <text x="1020" y="604">T3</text>
+  <rect x="1100" y="544" width="80" height="76" rx="4" fill="#f5f5f5" stroke="rgba(45,49,66,0.20)"/>
+  <text x="1140" y="570" font-family="'Geist','Noto Sans SC',sans-serif" font-size="11.5" font-weight="600" fill="#2d3142">gravity</text>
+  <text x="1140" y="588">坡度</text>
+  <text x="1140" y="604">T4</text>
+
+  <!-- L5 -->
+  <rect x="360" y="688" width="280" height="76" rx="4" fill="#f5f5f5" stroke="rgba(45,49,66,0.20)"/>
+  <text x="500" y="714" font-family="'Geist','Noto Sans SC',sans-serif" font-size="12" font-weight="600" fill="#2d3142">Blender MCP 主机</text>
+  <text x="500" y="732">mcp_servers/blender_mcp</text>
+  <text x="500" y="748">typed tools · 渲染回检</text>
+  <rect x="660" y="688" width="280" height="76" rx="4" fill="#f5f5f5" stroke="rgba(45,49,66,0.20)"/>
+  <text x="800" y="714" font-family="'Geist','Noto Sans SC',sans-serif" font-size="12" font-weight="600" fill="#2d3142">Vectorworks MCP 主机</text>
+  <text x="800" y="732">mcp_servers/vectorworks_mcp</text>
+  <text x="800" y="748">typed plans · 双主机对比</text>
+  <rect x="960" y="688" width="200" height="76" rx="4" fill="#f5f5f5" stroke="rgba(45,49,66,0.20)"/>
+  <text x="1060" y="714" font-family="'Geist','Noto Sans SC',sans-serif" font-size="12" font-weight="600" fill="#2d3142">视觉回路</text>
+  <text x="1060" y="732">vision/ · VLMCritic</text>
+  <text x="1060" y="748">SCAD → render 循环</text>
+
+  <!-- L6 -->
+  <rect x="360" y="832" width="180" height="76" rx="4" fill="#f5f5f5" stroke="rgba(45,49,66,0.20)"/>
+  <text x="450" y="858" font-family="'Geist','Noto Sans SC',sans-serif" font-size="12" font-weight="600" fill="#2d3142">IFC / IDS 交付</text>
+  <text x="450" y="876">deliver/ · ifc + ids</text>
+  <text x="450" y="892">G4 验收目标</text>
+  <rect x="560" y="832" width="200" height="76" rx="4" fill="#f5f5f5" stroke="rgba(45,49,66,0.20)"/>
+  <text x="660" y="858" font-family="'Geist','Noto Sans SC',sans-serif" font-size="12" font-weight="600" fill="#2d3142">ArtifactManifest</text>
+  <text x="660" y="876">deliver/manifest.py</text>
+  <text x="660" y="892">G6 · 交付唯一凭据</text>
+  <rect x="780" y="832" width="200" height="76" rx="4" fill="#f5f5f5" stroke="rgba(45,49,66,0.20)"/>
+  <text x="880" y="858" font-family="'Geist','Noto Sans SC',sans-serif" font-size="12" font-weight="600" fill="#2d3142">会话存储</text>
+  <text x="880" y="876">session/ · JSONL tree</text>
+  <text x="880" y="892">checkpoint / resume</text>
+  <rect x="1000" y="832" width="180" height="76" rx="4" fill="#f5f5f5" stroke="rgba(45,49,66,0.20)"/>
+  <text x="1090" y="858" font-family="'Geist','Noto Sans SC',sans-serif" font-size="12" font-weight="600" fill="#2d3142">Schema 协议</text>
+  <text x="1090" y="876">schemas/</text>
+  <text x="1090" y="892">版本化 JSON Schema</text>
+</g>
+
+<!-- ===== cross-layer flow arrows (right side, L2→L3→L4→L5→L6) ===== -->
+<g stroke="#4f5d75" stroke-width="1.2" fill="none">
+  <line x1="1210" y1="220" x2="1210" y2="256" marker-end="url(#layers-arrow)"/>
+  <line x1="1210" y1="364" x2="1210" y2="400" marker-end="url(#layers-arrow)"/>
+  <line x1="1210" y1="508" x2="1210" y2="544" marker-end="url(#layers-arrow)"/>
+  <line x1="1210" y1="652" x2="1210" y2="688" marker-end="url(#layers-arrow)"/>
+  <line x1="1210" y1="796" x2="1210" y2="832" marker-end="url(#layers-arrow)"/>
+</g>
+<g font-family="'Geist Mono',monospace" font-size="7.5" fill="#7a8399">
+  <rect x="1220" y="224" width="104" height="12" rx="2" fill="#f5f5f5"/>
+  <text x="1224" y="233">dispatch · IPC</text>
+  <rect x="1220" y="368" width="96" height="12" rx="2" fill="#f5f5f5"/>
+  <text x="1224" y="377">PLAN / TODO</text>
+  <rect x="1220" y="512" width="118" height="12" rx="2" fill="#f5f5f5"/>
+  <text x="1224" y="521">semantic spec</text>
+  <rect x="1220" y="656" width="118" height="12" rx="2" fill="#f5f5f5"/>
+  <text x="1224" y="665">typed host plans</text>
+  <rect x="1220" y="800" width="120" height="12" rx="2" fill="#f5f5f5"/>
+  <text x="1224" y="809">committed artifacts</text>
+</g>
+
+<!-- ===== constraint side labels (left margin) ===== -->
+<g font-family="'Geist Mono',monospace" font-size="8" fill="#eb6c36" letter-spacing="0.10em">
+  <text x="24" y="150" fill="#2d3142">无 LangGraph</text>
+  <text x="24" y="164" fill="#2d3142">内核 ≤8 工具</text>
+  <text x="24" y="430" fill="#2d3142">C2 边界:</text>
+  <text x="24" y="444" fill="#2d3142">装配只产语义</text>
+  <text x="24" y="580" fill="#eb6c36">C2 核心:</text>
+  <text x="24" y="594" fill="#eb6c36">求解器唯一</text>
+  <text x="24" y="608" fill="#eb6c36">坐标来源</text>
+  <text x="24" y="880" fill="#2d3142">C5: 交付门只</text>
+  <text x="24" y="894" fill="#2d3142">收 manifest 提交物</text>
+</g>
+<!-- artifact-as-protocol side tag -->
+<rect x="24" y="96" width="150" height="26" rx="4" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+<text x="99" y="113" text-anchor="middle" font-family="'Geist Mono',monospace" font-size="8" fill="#4f5d75" letter-spacing="0.08em">ARTIFACT-AS-PROTOCOL</text>
+
+<!-- ===== legend ===== -->
+<line x1="24" y1="1000" x2="1378" y2="1000" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+<text x="24" y="1016" fill="#4f5d75" font-size="8" font-family="'Geist Mono',monospace" letter-spacing="0.14em">LEGEND</text>
+<g font-family="'Geist Mono',monospace" font-size="9" fill="#4f5d75">
+  <rect x="140" y="1006" width="28" height="12" rx="3" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1.2"/>
+  <text x="176" y="1016">焦点层 L4 求解层</text>
+  <rect x="330" y="1006" width="28" height="12" rx="3" fill="#f5f5f5" stroke="rgba(45,49,66,0.20)" stroke-width="1"/>
+  <text x="366" y="1016">模块</text>
+  <rect x="440" y="1006" width="28" height="12" rx="3" fill="#ffffff" stroke="rgba(45,49,66,0.12)" stroke-width="1"/>
+  <text x="476" y="1016">层容器</text>
+  <line x1="580" y1="1012" x2="632" y2="1012" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#layers-arrow)"/>
+  <text x="644" y="1016">下行数据流</text>
+  <text x="790" y="1016">C2=语义/坐标分界 · C5=manifest 交付门</text>
+</g>
+</svg>
+</figure>
+<p class="insight">洞察:L4 求解层(珊瑚焦点)是整栈的技术分水岭 —— 上方 L1–L3 全部只处理语义与调度,下方 L5–L6 只消费坐标与产物;两层之间唯一通行证是 CompiledUtilityIR 与 ArtifactManifest 两个版本化 schema 文件(artifact-as-protocol),这正是 C2 与 C5 约束的交汇点。</p>
+<footer>OPENBIMAGENT · doc/diagrams/layers.html · 6 layers · constraints C2 / C5 / artifact-as-protocol</footer>
+</body>
+</html>

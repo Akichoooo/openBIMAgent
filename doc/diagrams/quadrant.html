@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>openBIMAgent 子任务优先级矩阵</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper:   #f5f5f5;
+      --color-ink:     #2d3142;
+      --color-muted:   #4f5d75;
+      --color-accent:  #eb6c36;
+      --font-sans:     'Geist', 'Noto Sans SC', system-ui, sans-serif;
+      --font-serif:    'Instrument Serif', 'Noto Serif', serif;
+      --font-mono:     'Geist Mono', ui-monospace, monospace;
+    }
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 3rem 2rem;
+    }
+    .frame { max-width: 1200px; width: 100%; }
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      font-weight: 500;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.5rem;
+    }
+    h1 {
+      font-family: var(--font-serif);
+      font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem);
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      color: var(--color-ink);
+      margin-bottom: 1.5rem;
+    }
+    svg { width: 100%; min-width: 900px; display: block; }
+    footer {
+      margin-top: 2rem;
+      padding-top: 1rem;
+      border-top: 1px solid rgba(45,49,66,0.12);
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      color: var(--color-muted);
+      letter-spacing: 0.08em;
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Quadrant · Diagram Design</p>
+    <h1>子任务优先级:自动化价值 × 实现难度</h1>
+
+    <svg viewBox="0 0 1200 760" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="quadrant-title quadrant-desc">
+      <title id="quadrant-title">子任务优先级矩阵</title>
+      <desc id="quadrant-desc">openBIMAgent 十一个子任务在自动化价值与实现难度二维矩阵上的优先级定位,Vision Loop 双检为最高优先项。</desc>
+      <defs>
+        <marker id="quadrant-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2d3142"/></marker>
+        <pattern id="quadrant-dots" width="22" height="22" patternUnits="userSpaceOnUse">
+          <circle cx="1" cy="1" r="0.9" fill="rgba(45,49,66,0.10)"/>
+        </pattern>
+      </defs>
+
+      <rect width="100%" height="100%" fill="#f5f5f5"/>
+      <rect width="100%" height="100%" fill="url(#quadrant-dots)" opacity="0.55"/>
+
+      <!-- axes: cross at (560,360), drawn as single-ended arrows -->
+      <line x1="560" y1="660" x2="560" y2="90" stroke="#2d3142" stroke-width="1.2" marker-end="url(#quadrant-arrow)"/>
+      <line x1="110" y1="360" x2="1030" y2="360" stroke="#2d3142" stroke-width="1.2" marker-end="url(#quadrant-arrow)"/>
+
+      <!-- axis labels: Jobs-minimal, one word per tip -->
+      <text x="560" y="70" fill="#2d3142" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.18em">价值</text>
+      <text x="560" y="690" fill="#2d3142" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.18em">低价值</text>
+      <text x="1046" y="364" fill="#2d3142" font-size="9" font-family="'Geist Mono', monospace" text-anchor="start" dominant-baseline="middle" letter-spacing="0.18em">易实现</text>
+      <text x="94" y="364" fill="#2d3142" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end" dominant-baseline="middle" letter-spacing="0.18em">难实现</text>
+
+      <!-- quadrant corner tags -->
+      <text x="600" y="120" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.18em">01 · 高价值 / 易实现</text>
+      <text x="120" y="120" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.18em">02 · 高价值 / 难实现</text>
+      <text x="600" y="620" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.18em">03 · 低价值 / 易实现</text>
+      <text x="120" y="620" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.18em">04 · 低价值 / 难实现</text>
+
+      <!-- items: dot r=4 + label -->
+      <!-- 01 do-first: coral focal -->
+      <circle cx="850" cy="180" r="4" fill="#eb6c36"/>
+      <text x="864" y="184" fill="#eb6c36" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif">Vision Loop 双检</text>
+
+      <circle cx="700" cy="240" r="4" fill="#2d3142"/>
+      <text x="714" y="244" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif">Schema Gate 校验</text>
+
+      <circle cx="920" cy="300" r="4" fill="#2d3142"/>
+      <text x="934" y="304" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif">IFC/IDS 导出</text>
+
+      <circle cx="680" cy="150" r="4" fill="#2d3142"/>
+      <text x="694" y="154" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif">会话断点续跑</text>
+
+      <!-- 02 high value, hard -->
+      <circle cx="300" cy="160" r="4" fill="#2d3142"/>
+      <text x="314" y="164" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif">水力/重力求解器</text>
+
+      <circle cx="360" cy="250" r="4" fill="#2d3142"/>
+      <text x="374" y="254" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif">Scene Graph IR 生成</text>
+
+      <circle cx="250" cy="320" r="4" fill="#2d3142"/>
+      <text x="264" y="324" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif">双宿主渲染对照</text>
+
+      <!-- 03 low value, easy -->
+      <circle cx="760" cy="520" r="4" fill="#2d3142"/>
+      <text x="774" y="524" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif">CLI 参数补全</text>
+
+      <circle cx="900" cy="460" r="4" fill="#2d3142"/>
+      <text x="914" y="464" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif">日志格式化</text>
+
+      <!-- 04 low value, hard -->
+      <circle cx="300" cy="500" r="4" fill="#2d3142"/>
+      <text x="314" y="504" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif">多风格域包扩展</text>
+
+      <circle cx="360" cy="570" r="4" fill="#2d3142"/>
+      <text x="374" y="574" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif">全管线自动排程</text>
+
+      <!-- legend -->
+      <line x1="60" y1="700" x2="1140" y2="700" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <text x="60" y="722" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">LEGEND</text>
+      <circle cx="140" cy="719" r="4" fill="#eb6c36"/>
+      <text x="154" y="723" fill="#4f5d75" font-size="10" font-family="'Geist','Noto Sans SC',sans-serif">优先启动项</text>
+      <circle cx="270" cy="719" r="4" fill="#2d3142"/>
+      <text x="284" y="723" fill="#4f5d75" font-size="10" font-family="'Geist','Noto Sans SC',sans-serif">子任务</text>
+    </svg>
+
+    <footer>openBIMAgent · 子任务优先级矩阵 · 11 items · quadrant</footer>
+  </div>
+</body>
+</html>

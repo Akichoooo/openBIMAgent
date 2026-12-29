@@ -1,0 +1,437 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>openBIMAgent 重构原型 v5 · N 纠偏对比台 / O 视角宫格 / P 汇报模式</title>
+<style>
+:root{
+  --bg:#f5f6f8; --panel:#ffffff; --border:#e2e5ea; --border-2:#eef0f3;
+  --text:#16191d; --muted:#6b7280; --faint:#9aa1ab;
+  --accent:#5468ff; --accent-soft:#eef0ff;
+  --warn:#e8890c; --warn-soft:#fff4e2;
+  --danger:#e5484d; --danger-soft:#fdecec;
+  --ok:#12a150; --ok-soft:#e7f7ee;
+  --wm-bg:#f2f4f7; --wm-ground:#eaeef3; --wm-stroke:#98a1ae;
+  --wm-pipe:#cdd4de; --wm-box:#e3e8ef; --wm-gas:#b3bac6;
+  --shadow:0 8px 28px rgba(16,24,40,.10), 0 1px 2px rgba(16,24,40,.06);
+  --shadow-s:0 2px 10px rgba(16,24,40,.08);
+  --radius:14px; --radius-s:10px;
+  --mono:"SF Mono","JetBrains Mono","Cascadia Mono",Consolas,"Noto Sans Mono CJK SC","Noto Sans CJK SC",monospace;
+  --sans:-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans CJK SC","Noto Sans SC",sans-serif;
+}
+body[data-mode="dark"]{
+  --bg:#0f1115; --panel:#171a20; --border:#272b33; --border-2:#20242b;
+  --text:#e8ebf0; --muted:#98a1ae; --faint:#6b7380;
+  --accent:#7c8bff; --accent-soft:#1c2142;
+  --warn:#f5a524; --warn-soft:#2c2210;
+  --danger:#ff6b6b; --danger-soft:#2e1718;
+  --ok:#3ecf8e; --ok-soft:#12261c;
+  --wm-bg:#14171c; --wm-ground:#1b1f26; --wm-stroke:#596270;
+  --wm-pipe:#3b4350; --wm-box:#2a303a; --wm-gas:#4a5361;
+  --shadow:0 10px 32px rgba(0,0,0,.45), 0 1px 2px rgba(0,0,0,.3);
+  --shadow-s:0 2px 12px rgba(0,0,0,.35);
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;font-family:var(--sans);background:var(--bg);color:var(--text);-webkit-font-smoothing:antialiased}
+button{font:inherit;color:inherit;border:0;background:none;cursor:pointer}
+
+/* ── 原型切换条（仅原型自身，不属于产品） ── */
+.switch{height:52px;background:#14161a;color:#c7ccd4;display:flex;align-items:center;gap:12px;padding:0 18px;font-size:13px;position:relative;z-index:50}
+.switch .lbl{color:#7b828d;font-size:12px;letter-spacing:.04em}
+.switch .seg{display:flex;gap:6px}
+.switch .seg button{height:30px;padding:0 13px;border-radius:8px;background:#22262d;color:#aeb5bf;font-size:12.5px}
+.switch .seg button.on{background:#5468ff;color:#fff}
+.switch .desc{margin-left:auto;max-width:560px;text-align:right;font-size:12px;line-height:1.45;color:#8d949f}
+
+/* ── 布局容器 ── */
+.lay{display:none;height:calc(100vh - 52px);position:relative;overflow:hidden}
+body[data-layout="N"] #N{display:block}
+body[data-layout="O"] #O{display:grid}
+body[data-layout="P"] #P{display:flex}
+
+/* ── 通用浮层 ── */
+.pill{height:34px;padding:0 14px;border-radius:999px;background:var(--panel);border:1px solid var(--border);box-shadow:var(--shadow-s);display:inline-flex;align-items:center;gap:8px;font-size:13px;white-space:nowrap}
+.pill b{font-weight:600}
+.pill .caret{color:var(--faint);font-size:10px}
+.segbar{display:inline-flex;align-items:center;gap:2px;height:34px;padding:3px;border-radius:999px;background:var(--panel);border:1px solid var(--border);box-shadow:var(--shadow-s)}
+.segbar span{height:28px;padding:0 12px;border-radius:999px;display:inline-flex;align-items:center;font-size:12.5px;color:var(--muted);cursor:pointer}
+.segbar span.on{background:var(--accent);color:#fff;font-weight:600}
+.btn{height:34px;padding:0 16px;border-radius:999px;background:var(--accent);color:#fff;font-size:13px;font-weight:600;box-shadow:var(--shadow-s);display:inline-flex;align-items:center;gap:6px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow)}
+.tag{position:absolute;height:28px;padding:0 11px;border-radius:8px;background:var(--panel);border:1px solid var(--border);box-shadow:var(--shadow-s);display:inline-flex;align-items:center;font-size:12px;color:var(--muted);font-family:var(--mono)}
+
+/* ── N 纠偏对比台 ── */
+#N .stage{position:absolute;inset:0;background:var(--wm-bg)}
+#N .layer{position:absolute;inset:0}
+#N .wm{width:100%;height:100%;display:block}
+#N #handle{position:absolute;top:0;bottom:0;left:50%;width:2px;background:var(--accent);box-shadow:0 0 0 1px rgba(255,255,255,.35)}
+#N #knob{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:38px;height:38px;border-radius:50%;background:var(--accent);color:#fff;display:flex;align-items:center;justify-content:center;font-size:13px;box-shadow:var(--shadow)}
+#N #range{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:ew-resize;margin:0}
+#N .top{position:absolute;top:16px;left:18px;right:18px;display:flex;align-items:center;gap:10px;pointer-events:none}
+#N .top > *{pointer-events:auto}
+#N .top .mid{margin:0 auto}
+#N .tagl{top:66px;right:calc(50% + 16px)}
+#N .tagr{top:66px;left:calc(50% + 16px)}
+#N .rec{position:absolute;top:104px;right:18px;width:300px;padding:16px}
+#N .rec h4{margin:0 0 12px;font-size:13.5px}
+#N .rec .it{border-left:3px solid var(--border);padding:8px 0 8px 10px;margin-bottom:10px}
+#N .rec .it.d{border-color:var(--danger)} #N .rec .it.w{border-color:var(--warn)} #N .rec .it.o{border-color:var(--ok)}
+#N .rec .it b{display:block;font-size:12.5px;margin-bottom:3px}
+#N .rec .it span{font-size:11.5px;color:var(--muted);line-height:1.5;display:block}
+#N .rec .kv{display:flex;justify-content:space-between;align-items:center;padding:9px 0;border-top:1px dashed var(--border);font-size:12px;color:var(--muted)}
+#N .rec .kv b{font-family:var(--mono);color:var(--text);font-size:12px}
+#N .diff{position:absolute;left:50%;bottom:18px;transform:translateX(-50%);display:flex;gap:10px}
+#N .diff .d{width:148px;padding:11px 13px;border-radius:var(--radius-s)}
+#N .diff .d i{font-style:normal;font-size:11.5px;color:var(--muted);display:block;margin-bottom:6px}
+#N .diff .d b{font-family:var(--mono);font-size:14px;display:block;margin-bottom:5px}
+#N .diff .d em{font-style:normal;font-size:11.5px;display:block}
+#N .diff .d em.up{color:var(--ok)} #N .diff .d em.mid{color:var(--warn)}
+
+/* ── O 视角宫格 ── */
+#O{grid-template-columns:1.35fr 1fr 1fr;grid-template-rows:1fr 1fr;gap:12px;padding:14px}
+#O .cell{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);overflow:hidden;display:flex;flex-direction:column;box-shadow:var(--shadow-s)}
+#O .cell.sel{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent),var(--shadow-s)}
+#O .ch{height:38px;padding:0 12px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--border-2);font-size:12.5px}
+#O .ch b{font-weight:600}
+#O .sc{font-family:var(--mono);font-size:11.5px;padding:2px 8px;border-radius:6px;background:var(--ok-soft);color:var(--ok)}
+#O .sc.bad{background:var(--warn-soft);color:var(--warn)}
+#O .cb{flex:1;position:relative;background:var(--wm-bg);min-height:0}
+#O .cb .wm{position:absolute;inset:0;width:100%;height:100%}
+#O .ft{position:absolute;left:10px;bottom:9px;font-size:11.5px;color:var(--muted);background:var(--panel);border:1px solid var(--border);border-radius:7px;padding:3px 8px}
+
+/* ── P 汇报模式 ── */
+#P{align-items:center;justify-content:center;padding:22px}
+.slide{width:min(1120px,100%);background:var(--panel);border:1px solid var(--border);border-radius:18px;box-shadow:var(--shadow);padding:26px 30px 22px}
+.slide h2{margin:0 0 6px;font-size:26px;letter-spacing:-.01em}
+.slide .sub{font-size:12.5px;color:var(--muted);margin-bottom:18px}
+.slide .kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:14px}
+.slide .kpi{border:1px solid var(--border);border-radius:var(--radius-s);padding:12px 14px;background:var(--bg)}
+.slide .kpi i{font-style:normal;font-size:11.5px;color:var(--muted);display:block;margin-bottom:6px}
+.slide .kpi b{font-family:var(--mono);font-size:22px}
+.slide .kpi span{font-size:11.5px;color:var(--muted);margin-left:6px}
+.slide .fig{height:300px;border:1px solid var(--border);border-radius:var(--radius);background:var(--wm-bg);overflow:hidden}
+.slide .fig .wm{width:100%;height:100%;display:block}
+.slide .risk{margin-top:14px;border-left:3px solid var(--warn);background:var(--warn-soft);border-radius:8px;padding:10px 14px;font-size:13px}
+.pager{display:flex;align-items:center;justify-content:center;gap:12px;margin-top:16px}
+.pager button{height:32px;padding:0 16px;border-radius:999px;border:1px solid var(--border);background:var(--panel);font-size:12.5px}
+.pager button.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+.pager .dots{display:flex;gap:5px}
+.pager .dots i{width:7px;height:7px;border-radius:50%;background:var(--border);display:block}
+.pager .dots i.on{background:var(--accent);width:18px;border-radius:4px}
+.pager .n{font-family:var(--mono);font-size:11.5px;color:var(--muted);border:1px solid var(--border);border-radius:7px;padding:4px 9px}
+.note{text-align:center;font-size:12px;color:var(--muted);margin-top:10px}
+</style>
+</head>
+<body data-layout="N" data-mode="light">
+
+<div class="switch">
+  <span class="lbl">结构</span>
+  <div class="seg" id="lseg">
+    <button data-l="N" class="on">N 纠偏对比台</button>
+    <button data-l="O">O 视角宫格</button>
+    <button data-l="P">P 汇报模式</button>
+  </div>
+  <span class="lbl" style="margin-left:10px">明暗</span>
+  <div class="seg" id="mseg">
+    <button data-m="light" class="on">浅</button>
+    <button data-m="dark">深</button>
+  </div>
+  <div class="desc" id="desc"></div>
+</div>
+
+<!-- ───────── N 纠偏对比台 ───────── -->
+<div class="lay" id="N">
+  <div class="stage">
+    <div class="layer" id="after"></div>
+    <div class="layer" id="before"></div>
+    <div id="handle"></div>
+    <div id="knob">⇔</div>
+    <input id="range" type="range" min="4" max="96" value="50">
+  </div>
+  <div class="top">
+    <span class="pill"><b>openBIMAgent</b><span class="caret">▾</span></span>
+    <span class="pill"><b>市政综合管网规划</b><span class="caret">▾</span></span>
+    <div class="segbar mid" id="nview">
+      <span data-v="iso" class="on">iso</span><span data-v="front">front</span><span data-v="top">top</span><span data-v="nbv">NBV 特写</span><span data-v="profile">纵断面</span>
+    </div>
+    <span class="pill" style="font-family:var(--mono);font-size:12px">iter2 → iter3</span>
+    <button class="btn">确认并导出</button>
+  </div>
+  <span class="tag tagl">纠偏前 · iter2</span>
+  <span class="tag tagr">纠偏后 · iter3</span>
+  <div class="card rec">
+    <h4>纠偏记录 · 3 轮</h4>
+    <div class="it d"><b>iter1 · 检出 2 处碰撞</b><span>P-2 与 1# 燃气干管 0.32 m；P-4 与地下室 0.45 m</span></div>
+    <div class="it w"><b>iter2 · 纠偏 2 处</b><span>P-2 平面偏移 0.42 m；P-4 绕行 1.10 m</span></div>
+    <div class="it o"><b>iter3 · 收敛</b><span>碰撞 0；P-2 净距 0.90 m 仍低于 1.50 m</span></div>
+    <div class="kv"><span>渲染耗时</span><b>312 ms / 视角</b></div>
+    <div class="kv"><span>图像来源</span><b>preview.images</b></div>
+  </div>
+  <div class="diff">
+    <div class="card d"><i>P-2 与燃气干管净距</i><b>0.32 → 0.90 m</b><em class="up">▲ 0.58 m（规范 1.50 m）</em></div>
+    <div class="card d"><i>碰撞处</i><b>2 → 0</b><em class="up">全部消除</em></div>
+    <div class="card d"><i>P-2 平面偏移</i><b>0.42 m</b><em class="mid">影响两处检查井</em></div>
+    <div class="card d"><i>评审得分</i><b>0.61 → 0.72</b><em class="up">▲ 0.11</em></div>
+  </div>
+</div>
+
+<!-- ───────── O 视角宫格 ───────── -->
+<div class="lay" id="O"></div>
+
+<!-- ───────── P 汇报模式 ───────── -->
+<div class="lay" id="P">
+  <div>
+    <div class="slide">
+      <h2>结论：方案可行，<span style="color:var(--warn)">P-2 一处需人工复核</span></h2>
+      <div class="sub">市政综合管网规划 · 版本 7 · 3 轮求解后收敛 · 生成于 10:42</div>
+      <div class="kpis">
+        <div class="kpi"><i>碰撞</i><b>0</b><span>处（iter1 为 2 处）</span></div>
+        <div class="kpi"><i>规范符合</i><b>5 / 6</b><span>条通过</span></div>
+        <div class="kpi"><i>最小净距</i><b>0.90</b><span>m · 规范 1.50 m</span></div>
+      </div>
+      <div class="fig" id="pfig"></div>
+      <div class="risk">风险：P-2 与 1# 燃气干管净距 0.90 m，低于 GB 50289-2016 第 4.2.3 条要求的 1.50 m；建议复核后再导出。</div>
+    </div>
+    <div class="pager">
+      <button>上一页</button>
+      <div class="dots"><i class="on"></i><i></i><i></i><i></i></div>
+      <button class="on">下一页</button>
+      <span class="n">1 / 4</span>
+    </div>
+    <div class="note">讲解：先说结论可行，再说唯一的风险点，最后给出复核建议。</div>
+  </div>
+</div>
+
+<script>
+const DESC = {
+  N: "N 纠偏对比台：同一视角两版渲染图左右拖动对比（iter2 vs iter3），底部四格差异，右侧纠偏记录。数据全部来自 preview.images + revision，不需要新后端能力。",
+  O: "O 视角宫格：iso / front / top / NBV 特写 / 纵断面 一屏五张，带 critic 评分与问题标注；哪张图出问题一眼可见，点开即放大。",
+  P: "P 汇报模式：一屏一个结论（大标题 + 三个指标 + 一张图 + 一句风险），翻页式，适合答辩和给评审看。"
+}
+
+/* ── 示意几何（与真实 IR 同构：管底线 zi / 地面线 zg / DN / 检查井） ── */
+const N3 = [
+  {id:"MH-0", x:-24, y:-14, zg:12.5, zi:10.8},
+  {id:"MH-1", x:10,  y:0,   zg:12.4, zi:10.6},
+  {id:"MH-2", x:58,  y:22,  zg:12.3, zi:10.4},
+  {id:"MH-3", x:118, y:4,   zg:12.0, zi:9.9},
+  {id:"MH-4", x:150, y:-18, zg:11.6, zi:9.5},
+  {id:"MH-5", x:104, y:46,  zg:12.2, zi:10.2},
+]
+const P3 = [
+  {id:"P-1", a:0, b:1, dn:400},
+  {id:"R-1", a:1, b:2, dn:400},
+  {id:"P-2", a:2, b:3, dn:300},
+  {id:"P-3", a:3, b:4, dn:300},
+  {id:"P-4", a:2, b:5, dn:300},
+]
+const GAS = [{x:31.8, y:42.3, z:10.2}, {x:108.2, y:-5.4, z:10.2}]
+const BOX = {x0:100, x1:140, y0:20, y1:50, z0:8.8, z1:11.6}
+
+// P-2 与燃气干管的真实交点（几何求交，不手写坐标）
+function cross(a, b, c, d){
+  const r = {x:b.x-a.x, y:b.y-a.y}, s = {x:d.x-c.x, y:d.y-c.y}
+  const den = r.x*s.y - r.y*s.x
+  const t = ((c.x-a.x)*s.y - (c.y-a.y)*s.x) / den
+  return {x:a.x + r.x*t, y:a.y + r.y*t, z:10.2}
+}
+const HIT = cross(N3[2], N3[3], GAS[0], GAS[1])
+
+function proj(view, p){
+  if (view === "top") return [p.x, -p.y]
+  if (view === "front") return [p.x, -p.z * 6]
+  const a = Math.PI / 6
+  return [(p.x - p.y) * Math.cos(a), (p.x + p.y) * Math.sin(a) - p.z * 2.2]
+}
+
+function profileSVG(W, H, iter){
+  const path = [N3[0], N3[1], N3[2], N3[3], N3[4]]
+  const ch = [0]
+  for (let i = 1; i < path.length; i++) ch.push(ch[i-1] + Math.hypot(path[i].x - path[i-1].x, path[i].y - path[i-1].y))
+  const zmin = 9.0, zmax = 12.9, padX = 66, padY = 46
+  const X = c => padX + (c / ch[ch.length-1]) * (W - padX*2)
+  const Y = z => H - padY - ((z - zmin) / (zmax - zmin)) * (H - padY*2)
+  let g = `<svg class="wm" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">`
+  g += `<rect width="${W}" height="${H}" fill="var(--wm-bg)"/>`
+  for (let z = 9; z <= 12.9; z += 1){
+    g += `<line x1="${padX}" y1="${Y(z).toFixed(1)}" x2="${W-padX}" y2="${Y(z).toFixed(1)}" stroke="var(--border)" stroke-width="1"/>`
+    g += `<text x="${padX-10}" y="${(Y(z)+4).toFixed(1)}" text-anchor="end" font-size="10" fill="var(--muted)" font-family="var(--mono)">${z.toFixed(1)} m</text>`
+  }
+  const gp = path.map((n,i) => `${X(ch[i]).toFixed(1)},${Y(n.zg).toFixed(1)}`).join(" ")
+  const ip = path.map((n,i) => `${X(ch[i]).toFixed(1)},${Y(n.zi).toFixed(1)}`).join(" ")
+  g += `<polyline points="${gp}" fill="none" stroke="var(--wm-stroke)" stroke-width="2.5"/>`
+  g += `<text x="${(X(ch[0])+8).toFixed(1)}" y="${(Y(path[0].zg)-10).toFixed(1)}" font-size="11" fill="var(--muted)" font-family="var(--mono)">地面线</text>`
+  g += `<polyline points="${ip}" fill="none" stroke="var(--wm-stroke)" stroke-width="14" stroke-linecap="round"/>`
+  g += `<polyline points="${ip}" fill="none" stroke="${iter === 2 ? "var(--warn)" : "var(--wm-pipe)"}" stroke-width="11" stroke-linecap="round"/>`
+  g += `<text x="${(X(ch[2])+10).toFixed(1)}" y="${(Y(path[2].zi)+28).toFixed(1)}" font-size="11" fill="var(--text)" font-family="var(--mono)">管内底</text>`
+  path.forEach((n,i) => {
+    const x = X(ch[i]).toFixed(1)
+    g += `<line x1="${x}" y1="${Y(n.zi).toFixed(1)}" x2="${x}" y2="${Y(n.zg).toFixed(1)}" stroke="var(--wm-stroke)" stroke-width="15"/>`
+    g += `<line x1="${x}" y1="${Y(n.zi).toFixed(1)}" x2="${x}" y2="${Y(n.zg).toFixed(1)}" stroke="var(--wm-box)" stroke-width="12"/>`
+    g += `<text x="${x}" y="${(Y(n.zg)-10).toFixed(1)}" text-anchor="middle" font-size="11" fill="var(--muted)" font-family="var(--mono)">${n.id}</text>`
+    g += `<text x="${x}" y="${H-16}" text-anchor="middle" font-size="10" fill="var(--muted)" font-family="var(--mono)">${ch[i].toFixed(0)} m</text>`
+  })
+  const cx = X((ch[2]+ch[3])/2), cy = Y((path[2].zi+path[3].zi)/2)
+  if (iter === 2){
+    g += `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="17" fill="var(--danger)" fill-opacity=".18" stroke="var(--danger)" stroke-width="2"/>`
+    g += `<text x="${(cx+24).toFixed(1)}" y="${(cy-14).toFixed(1)}" font-size="11" fill="var(--danger)" font-family="var(--mono)">碰撞 · 净距 0.32 m</text>`
+  } else {
+    g += `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="15" fill="var(--warn)" fill-opacity=".16" stroke="var(--warn)" stroke-width="2"/>`
+    g += `<text x="${(cx+22).toFixed(1)}" y="${(cy-14).toFixed(1)}" font-size="11" fill="var(--warn)" font-family="var(--mono)">净距 0.90 m &lt; 1.50 m</text>`
+  }
+  g += `<text x="16" y="22" font-family="var(--mono)" font-size="11" fill="var(--muted)">纵断面 · iter${iter} · 里程-高程 · 垂直放大</text>`
+  return g + `</svg>`
+}
+
+let lastT = null
+function whiteModel(view, iter, W, H, rs, comp){
+  if (view === "profile") return profileSVG(W, H, iter)
+  const R = rs || {t:30, b:30, l:30, r:30}
+  const CP = comp || {x:W-86, y:58}
+  const noLabel = view === "front" ? new Set(["P-2"]) : new Set()
+  const pts = []
+  N3.forEach(n => { pts.push(proj(view, {x:n.x, y:n.y, z:n.zi})); pts.push(proj(view, {x:n.x, y:n.y, z:n.zg})) })
+  GAS.forEach(p => pts.push(proj(view, p)))
+  const bx = [[BOX.x0,BOX.y0],[BOX.x1,BOX.y0],[BOX.x1,BOX.y1],[BOX.x0,BOX.y1]]
+  bx.forEach(c => { pts.push(proj(view, {x:c[0], y:c[1], z:BOX.z1})); pts.push(proj(view, {x:c[0], y:c[1], z:BOX.z0})) })
+  let minX=1e9,maxX=-1e9,minY=1e9,maxY=-1e9
+  pts.forEach(p => { minX=Math.min(minX,p[0]); maxX=Math.max(maxX,p[0]); minY=Math.min(minY,p[1]); maxY=Math.max(maxY,p[1]) })
+  if (view === "nbv"){
+    const c = proj("iso", HIT)
+    minX = c[0]-30; maxX = c[0]+30; minY = c[1]-19; maxY = c[1]+19
+  }
+  const sx = (W - R.l - R.r) / (maxX - minX), sy = (H - R.t - R.b) / (maxY - minY)
+  const s = Math.min(sx, sy)
+  const ox = R.l + (W - R.l - R.r - (maxX-minX)*s)/2 - minX*s
+  const oy = R.t + (H - R.t - R.b - (maxY-minY)*s)/2 - minY*s
+  const T = p => { const q = proj(view, p); return [q[0]*s + ox, q[1]*s + oy] }
+  lastT = T
+  const L = (a, b) => { const A = T(a), B = T(b); return `<line x1="${A[0].toFixed(1)}" y1="${A[1].toFixed(1)}" x2="${B[0].toFixed(1)}" y2="${B[1].toFixed(1)}"` }
+  const P = arr => arr.map(p => p.map(v => v.toFixed(1)).join(",")).join(" ")
+
+  let g = `<svg class="wm" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">`
+  g += `<rect width="${W}" height="${H}" fill="var(--wm-bg)"/>`
+  if (view === "iso" || view === "nbv"){
+    const q = [[-30,-40],[175,-40],[175,70],[-30,70]].map(c => T({x:c[0], y:c[1], z:11.4}))
+    g += `<polygon points="${P(q)}" fill="var(--wm-ground)" stroke="var(--wm-stroke)" stroke-width="1" opacity=".75"/>`
+  }
+  // building-1 地下室
+  const top = [[BOX.x0,BOX.y0],[BOX.x1,BOX.y0],[BOX.x1,BOX.y1],[BOX.x0,BOX.y1]]
+  const tq = top.map(c => T({x:c[0], y:c[1], z:BOX.z1})), bq = top.map(c => T({x:c[0], y:c[1], z:BOX.z0}))
+  g += `<polygon points="${P(tq)}" fill="var(--wm-box)" stroke="var(--wm-stroke)" stroke-width="1.2"/>`
+  if (view !== "top"){
+    g += `<polygon points="${P([tq[0],tq[1],bq[1],bq[0]])}" fill="var(--wm-box)" stroke="var(--wm-stroke)" stroke-width="1.2" opacity=".75"/>`
+    g += `<polygon points="${P([tq[1],tq[2],bq[2],bq[1]])}" fill="var(--wm-box)" stroke="var(--wm-stroke)" stroke-width="1.2" opacity=".55"/>`
+  }
+  const tc = T({x:(BOX.x0+BOX.x1)/2, y:(BOX.y0+BOX.y1)/2, z:BOX.z1})
+  if (view !== "front") g += `<text x="${tc[0].toFixed(1)}" y="${(tc[1]-6).toFixed(1)}" text-anchor="middle" font-size="11" fill="var(--muted)" font-family="var(--mono)">building-1 地下室</text>`
+  // 既有 1# 燃气干管
+  g += `${L(GAS[0], GAS[1])} stroke="var(--wm-gas)" stroke-width="9" stroke-linecap="round"/>`
+  const gm = T({x:GAS[0].x + (GAS[1].x-GAS[0].x)*0.06, y:GAS[0].y + (GAS[1].y-GAS[0].y)*0.06, z:GAS[0].z})
+  g += `<text x="${gm[0].toFixed(1)}" y="${(gm[1]-10).toFixed(1)}" text-anchor="middle" font-size="11" fill="var(--muted)" font-family="var(--mono)">1# 燃气干管 DN300</text>`
+  // 管段
+  P3.forEach(p => {
+    const a = N3[p.a], b = N3[p.b]
+    const A = {x:a.x, y:a.y, z:a.zi}, B = {x:b.x, y:b.y, z:b.zi}
+    const w = p.dn === 400 ? 11 : 8
+    const col = (iter === 2 && p.id === "P-2") ? "var(--warn)" : (iter === 3 && p.id === "P-2" ? "var(--accent)" : "var(--wm-pipe)")
+    g += `${L(A,B)} stroke="var(--wm-stroke)" stroke-width="${w+2.5}" stroke-linecap="round"/>`
+    g += `${L(A,B)} stroke="${col}" stroke-width="${w}" stroke-linecap="round"/>`
+    const m = T({x:(A.x+B.x)/2, y:(A.y+B.y)/2, z:(A.z+B.z)/2})
+    if (!noLabel.has(p.id)) g += `<text x="${m[0].toFixed(1)}" y="${(m[1]-12).toFixed(1)}" text-anchor="middle" font-size="11" fill="var(--text)" font-family="var(--mono)">${p.id} DN${p.dn}</text>`
+  })
+  // 检查井
+  N3.forEach(n => {
+    const c = T({x:n.x, y:n.y, z:n.zi}), t = T({x:n.x, y:n.y, z:n.zg})
+    g += `<line x1="${c[0].toFixed(1)}" y1="${c[1].toFixed(1)}" x2="${t[0].toFixed(1)}" y2="${t[1].toFixed(1)}" stroke="var(--wm-stroke)" stroke-width="13" stroke-linecap="round"/>`
+    g += `<line x1="${c[0].toFixed(1)}" y1="${c[1].toFixed(1)}" x2="${t[0].toFixed(1)}" y2="${t[1].toFixed(1)}" stroke="var(--wm-box)" stroke-width="10" stroke-linecap="round"/>`
+    g += `<ellipse cx="${t[0].toFixed(1)}" cy="${t[1].toFixed(1)}" rx="9" ry="5" fill="var(--wm-box)" stroke="var(--wm-stroke)" stroke-width="1.5"/>`
+    g += `<text x="${c[0].toFixed(1)}" y="${(c[1]+20).toFixed(1)}" text-anchor="middle" font-size="11" fill="var(--muted)" font-family="var(--mono)">${n.id}</text>`
+  })
+  // 碰撞 / 净距标注
+  const hit = T(HIT)
+  if (iter === 2){
+    g += `<circle cx="${hit[0].toFixed(1)}" cy="${hit[1].toFixed(1)}" r="18" fill="var(--danger)" fill-opacity=".18" stroke="var(--danger)" stroke-width="2"/>`
+    g += `<text x="${(hit[0]-24).toFixed(1)}" y="${(hit[1]-18).toFixed(1)}" text-anchor="end" font-size="11" fill="var(--danger)" font-family="var(--mono)">碰撞 · 净距 0.32 m</text>`
+  } else {
+    g += `<circle cx="${hit[0].toFixed(1)}" cy="${hit[1].toFixed(1)}" r="15" fill="var(--warn)" fill-opacity=".16" stroke="var(--warn)" stroke-width="2"/>`
+    g += `<text x="${(hit[0]+22).toFixed(1)}" y="${(hit[1]-14).toFixed(1)}" font-size="11" fill="var(--warn)" font-family="var(--mono)">净距 0.90 m &lt; 1.50 m</text>`
+    const a = T({x:HIT.x-16, y:HIT.y+10, z:10.2}), b = T({x:HIT.x+16, y:HIT.y-10, z:10.2})
+    g += `<line x1="${a[0].toFixed(1)}" y1="${a[1].toFixed(1)}" x2="${b[0].toFixed(1)}" y2="${b[1].toFixed(1)}" stroke="var(--accent)" stroke-width="1.5" stroke-dasharray="4 3"/>`
+  }
+  // 叠加层：方位罗盘（+X=E / +Y=N / +Z=Up）+ 米制标尺
+  g += `<g transform="translate(${CP.x},${CP.y})" font-family="var(--mono)" font-size="10" fill="var(--muted)">
+    <circle cx="0" cy="0" r="22" fill="var(--panel)" stroke="var(--border)"/>
+    <path d="M0 -18 L5 -4 L0 -8 L-5 -4 Z" fill="var(--accent)"/>
+    <text x="0" y="-25" text-anchor="middle">+Y=N</text>
+    <text x="30" y="4">+X=E</text>
+    <text x="0" y="37" text-anchor="middle">+Z=Up</text></g>`
+  g += `<g transform="translate(16,${H-22})" font-family="var(--mono)" font-size="10" fill="var(--muted)">
+    <line x1="0" y1="0" x2="${(20*s).toFixed(1)}" y2="0" stroke="var(--muted)" stroke-width="2"/>
+    <line x1="0" y1="-4" x2="0" y2="4" stroke="var(--muted)" stroke-width="2"/>
+    <line x1="${(20*s).toFixed(1)}" y1="-4" x2="${(20*s).toFixed(1)}" y2="4" stroke="var(--muted)" stroke-width="2"/>
+    <text x="${(20*s+8).toFixed(1)}" y="4">20 m</text></g>`
+  g += `<text x="16" y="${H-40}" font-family="var(--mono)" font-size="11" fill="var(--muted)">${view} · iter${iter} · OpenSCAD 白模</text>`
+  return g + `</svg>`
+}
+
+/* ── N：两版渲染图叠加 + 拖动对比 ── */
+let curView = "iso"
+const NRS = {t:78, b:112, l:40, r:40}
+const NCP = {x:1366-86, y:716-118}
+function drawN(){
+  document.getElementById("after").innerHTML = whiteModel(curView, 3, 1366, 716, NRS, NCP)
+  document.getElementById("before").innerHTML = whiteModel(curView, 2, 1366, 716, NRS, NCP)
+  // 默认把分割线对到纠偏点：同一位置左看纠偏前、右看纠偏后
+  const hx = (curView !== "profile" && lastT) ? lastT(HIT)[0] : 683
+  range.value = Math.max(6, Math.min(94, Math.round(hx / 1366 * 100)))
+  syncN()
+}
+document.querySelectorAll("#nview span").forEach(s => s.onclick = () => {
+  document.querySelectorAll("#nview span").forEach(x => x.classList.toggle("on", x === s))
+  curView = s.dataset.v
+  drawN()
+})
+const range = document.getElementById("range")
+function syncN(){
+  const v = range.value
+  document.getElementById("before").style.clipPath = `inset(0 ${100 - v}% 0 0)`
+  document.getElementById("handle").style.left = v + "%"
+  document.getElementById("knob").style.left = v + "%"
+}
+range.oninput = syncN
+syncN()
+
+/* ── O：五视角宫格 ── */
+const VIEWS = [
+  {v:"iso", name:"iso 轴测", score:"0.72", bad:false, note:"整体走向与埋深"},
+  {v:"front", name:"front 正视", score:"0.81", bad:false, note:"X–高程"},
+  {v:"top", name:"top 平面", score:"0.68", bad:true, note:"P-2 与燃气干管交叠"},
+  {v:"nbv", name:"NBV 特写", score:"0.55", bad:true, note:"净距 0.90 m 疑点"},
+  {v:"profile", name:"纵断面", score:"0.79", bad:false, note:"里程-高程"},
+]
+document.getElementById("O").innerHTML = VIEWS.map((x, i) => `
+  <div class="cell ${i === 0 ? "sel" : ""}" style="${i === 0 ? "grid-row:1 / span 2" : ""}">
+    <div class="ch"><b>${x.name}</b><span class="sc ${x.bad ? "bad" : ""}">critic ${x.score}</span></div>
+    <div class="cb">${whiteModel(x.v, 3, 620, 420)}<div class="ft">${x.note}</div></div>
+  </div>`).join("")
+
+/* ── P：汇报单页 ── */
+document.getElementById("pfig").innerHTML = whiteModel("iso", 3, 1060, 300, {t:26, b:32, l:30, r:30})
+
+/* ── 原型切换 ── */
+function refresh(){
+  const l = document.body.dataset.layout, m = document.body.dataset.mode
+  document.querySelectorAll("#lseg button").forEach(b => b.classList.toggle("on", b.dataset.l === l))
+  document.querySelectorAll("#mseg button").forEach(b => b.classList.toggle("on", b.dataset.m === m))
+  document.getElementById("desc").textContent = DESC[l]
+  document.documentElement.style.setProperty("--mode", m)
+}
+document.querySelectorAll("#lseg button").forEach(b => b.onclick = () => { document.body.dataset.layout = b.dataset.l; refresh() })
+document.querySelectorAll("#mseg button").forEach(b => b.onclick = () => { document.body.dataset.mode = b.dataset.m; refresh() })
+
+drawN()
+refresh()
+</script>
+</body>
+</html>

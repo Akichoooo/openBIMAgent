@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>openBIMAgent 重构方案对比（布局 × 视觉）</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:var(--font);font-size:13px;line-height:1.5;overflow:hidden;background:#0B0D10}
+
+/* ============ 视觉方案 1：Onyx 明亮（现状） ============ */
+:root{
+  --bg:#FDFDFD; --panel:#FAFAFA; --panel-2:#FFFFFF; --border:#E7E7EA; --text:#171717; --muted:#6B6B76;
+  --accent:#7C3AED; --accent-soft:rgba(124,58,237,.10); --accent-text:#fff;
+  --ok:#10B981; --warn:#F59E0B; --danger:#EF4444;
+  --radius:10px; --row:32px; --glass:rgba(250,250,250,.92);
+  --font:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
+  --mono:ui-monospace,Consolas,"Courier New",monospace;
+}
+/* ============ 视觉方案 2：CAD 深色专业 ============ */
+[data-theme="cad"]{
+  --bg:#0E1116; --panel:#151A21; --panel-2:#1B222B; --border:#252D38; --text:#E6EDF3; --muted:#8B98A8;
+  --accent:#38BDF8; --accent-soft:rgba(56,189,248,.14); --accent-text:#06202C;
+  --ok:#34D399; --warn:#FBBF24; --danger:#F87171;
+  --radius:6px; --row:28px; --glass:#151A21;
+}
+/* ============ 视觉方案 3：明暗统一语义 token ============ */
+[data-theme="dual"][data-mode="dark"]{
+  --bg:#10141A; --panel:#161B22; --panel-2:#1D242D; --border:#283040; --text:#E8ECF2; --muted:#93A0B2;
+  --accent:#6E8BFF; --accent-soft:rgba(110,139,255,.16); --accent-text:#0B1020;
+  --ok:#34D399; --warn:#FBBF24; --danger:#F87171;
+  --radius:8px; --row:30px; --glass:#161B22;
+}
+[data-theme="dual"][data-mode="light"]{
+  --bg:#F7F8FA; --panel:#FFFFFF; --panel-2:#F1F3F6; --border:#E2E5EA; --text:#1B2330; --muted:#5B6675;
+  --accent:#4F6BFF; --accent-soft:rgba(79,107,255,.10); --accent-text:#fff;
+  --ok:#059669; --warn:#D97706; --danger:#DC2626;
+  --radius:8px; --row:30px; --glass:rgba(255,255,255,.92);
+}
+
+/* ============ 顶部方案切换器（原型自身，不属于产品） ============ */
+.switcher{height:56px;background:#0B0D10;color:#E6EDF3;display:flex;align-items:center;gap:18px;padding:0 14px;border-bottom:1px solid #1E232B}
+.switcher .grp{display:flex;align-items:center;gap:6px}
+.switcher .lab{font-size:11px;color:#8B98A8}
+.switcher button{background:#161B22;color:#C9D4E0;border:1px solid #2A323D;border-radius:6px;padding:5px 10px;font-size:12px;cursor:pointer;font-family:inherit}
+.switcher button.on{background:#4F6BFF;border-color:#4F6BFF;color:#fff}
+.switcher button:disabled{opacity:.35;cursor:not-allowed}
+.switcher .spec{margin-left:auto;font-size:11px;color:#8B98A8;text-align:right;max-width:560px;line-height:1.35}
+
+/* ============ 三套布局骨架 ============ */
+.app{height:calc(100vh - 56px);display:grid;background:var(--bg);color:var(--text)}
+[data-layout="A"] .app{grid-template-columns:48px 232px 1fr 420px;grid-template-rows:44px 1fr;
+  grid-template-areas:"top top top top" "rail sessions stage agent"}
+[data-layout="B"] .app{grid-template-columns:48px 1fr 520px;grid-template-rows:44px 1fr;
+  grid-template-areas:"top top top" "rail agent stage"}
+[data-layout="B"] .sessions,[data-layout="B"] .kpi,[data-layout="B"] .dock{display:none}
+[data-layout="B"] .agent{border-left:none;border-right:1px solid var(--border)}
+[data-layout="B"] .thread,[data-layout="B"] .composer{max-width:760px;margin:0 auto;width:100%}
+[data-layout="C"] .app{grid-template-columns:56px 220px 1fr 380px;grid-template-rows:44px 52px 1fr;
+  grid-template-areas:"top top top top" "kpi kpi kpi kpi" "rail sessions stage agent"}
+[data-layout="A"] .kpi{display:none}
+
+.top{grid-area:top;display:flex;align-items:center;gap:10px;padding:0 12px;background:var(--glass);border-bottom:1px solid var(--border);backdrop-filter:blur(10px)}
+.brand{font-size:13px;color:var(--muted)} .brand b{color:var(--text);font-weight:800}
+.crumb{font-size:12px;color:var(--muted);font-family:var(--mono)} .crumb i{font-style:normal;opacity:.5;margin:0 4px}
+.cap{font-size:11px;padding:3px 8px;border-radius:999px;background:var(--accent-soft);color:var(--accent)}
+.grow{flex:1}
+.cmdk{font-size:11px;color:var(--muted);border:1px solid var(--border);background:var(--panel-2);border-radius:var(--radius);padding:5px 12px;min-width:210px}
+.ib{font-size:11px;color:var(--muted);padding:4px 7px;border-radius:var(--radius);cursor:pointer}
+.ib:hover{background:var(--accent-soft);color:var(--accent)}
+.avatar{width:24px;height:24px;border-radius:999px;background:var(--accent);color:var(--accent-text);display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700}
+
+.rail{grid-area:rail;background:var(--panel);border-right:1px solid var(--border);display:flex;flex-direction:column;align-items:center;gap:6px;padding:8px 0}
+.ri{width:30px;height:30px;border-radius:var(--radius);display:flex;align-items:center;justify-content:center;font-size:12px;color:var(--muted);cursor:pointer}
+.ri.on{background:var(--accent-soft);color:var(--accent);font-weight:700}
+
+.sessions{grid-area:sessions;background:var(--panel);border-right:1px solid var(--border);display:flex;flex-direction:column;min-height:0}
+.s-head{display:flex;align-items:center;justify-content:space-between;padding:10px 12px;font-size:12px;font-weight:600}
+.plus{width:26px;height:26px;border-radius:var(--radius);background:var(--accent);color:var(--accent-text);display:flex;align-items:center;justify-content:center}
+.s-sec{padding:6px 12px;font-size:11px;color:var(--muted);display:flex;justify-content:space-between}
+.s-item{display:flex;align-items:center;justify-content:space-between;padding:0 12px;height:var(--row);font-size:12px;color:var(--muted);cursor:pointer}
+.s-item span{font-size:10px;opacity:.7}
+.s-item.on{background:var(--panel-2);color:var(--text);font-weight:600;border:1px solid var(--border);border-radius:var(--radius);margin:0 6px;padding:0 8px}
+.s-foot{margin-top:auto;padding:10px 12px;border-top:1px solid var(--border);font-size:11px;color:var(--muted)}
+
+.kpi{grid-area:kpi;display:flex;gap:10px;padding:8px 12px;background:var(--panel);border-bottom:1px solid var(--border)}
+.k{flex:1;background:var(--panel-2);border:1px solid var(--border);border-radius:var(--radius);padding:5px 10px;display:flex;align-items:baseline;justify-content:space-between}
+.k span{font-size:11px;color:var(--muted)} .k b{font-family:var(--mono);font-size:14px}
+
+.stage{grid-area:stage;display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--bg)}
+.tabs{display:flex;align-items:center;gap:2px;padding:6px 10px;border-bottom:1px solid var(--border);background:var(--panel);white-space:nowrap;overflow-x:auto}
+.tab{font-size:12px;padding:4px 10px;border-radius:var(--radius);color:var(--muted);cursor:pointer}
+.tab.on{background:var(--panel-2);color:var(--text);font-weight:600;border:1px solid var(--border)}
+.hud{display:flex;gap:4px}
+.hud span{font-size:11px;color:var(--muted);border:1px solid var(--border);border-radius:var(--radius);padding:3px 7px;background:var(--panel-2)}
+.view{flex:1;min-height:0;display:none;position:relative;overflow:auto}
+.view.on{display:block}
+.scene{width:100%;height:100%;display:block}
+.chip{position:absolute;left:12px;top:12px;font-size:11px;background:var(--panel-2);border:1px solid var(--border);border-radius:var(--radius);padding:4px 8px;color:var(--muted)}
+.legend{position:absolute;left:12px;right:12px;bottom:10px;font-size:11px;color:var(--muted);background:var(--panel-2);border:1px solid var(--border);border-radius:var(--radius);padding:4px 8px}
+.empty{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:12px}
+
+/* 复核与导出（原长表单的分步重排） */
+.steps{display:flex;gap:6px;padding:10px 12px;border-bottom:1px solid var(--border)}
+.stp{font-size:11px;padding:4px 10px;border-radius:999px;border:1px solid var(--border);color:var(--muted)}
+.stp.on{background:var(--accent);color:var(--accent-text);border-color:var(--accent)}
+.stp.done{color:var(--ok);border-color:var(--ok)}
+.rv{display:flex;flex-direction:column;gap:12px;padding:12px}
+.rv h4{font-size:12px;margin:10px 0 6px}
+.rv h4:first-child{margin-top:0}
+.tblwrap{overflow-x:auto;border:1px solid var(--border);border-radius:var(--radius)}
+table.grid{width:100%;border-collapse:collapse;font-size:11px}
+table.grid th{text-align:left;color:var(--muted);font-weight:500;padding:5px 8px;border-bottom:1px solid var(--border);white-space:nowrap;background:var(--panel)}
+table.grid td{padding:4px 8px;border-bottom:1px solid var(--border);font-family:var(--mono);white-space:nowrap}
+table.grid tr:last-child td{border-bottom:none}
+table.grid td.txt{font-family:var(--font)}
+.rv-cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.card{border:1px solid var(--border);border-radius:var(--radius);background:var(--panel-2);padding:10px}
+.card h4{margin-top:0}
+.rv-actions{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap}
+.btn{font-size:11px;padding:5px 10px;border-radius:var(--radius);border:1px solid var(--border);background:var(--panel-2);color:var(--text);cursor:pointer;white-space:nowrap}
+.btn.primary{background:var(--accent);color:var(--accent-text);border-color:var(--accent)}
+.btn.ghost{background:transparent;color:var(--muted)}
+.issue{border:1px solid var(--border);border-left-width:3px;border-radius:var(--radius);padding:6px 8px;margin-bottom:6px;font-size:11px}
+.issue.fail{border-left-color:var(--danger)} .issue.warn{border-left-color:var(--warn)}
+.issue span{display:block;color:var(--muted);font-size:10px;margin-top:2px}
+.thumbs{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+.th{height:56px;border:1px solid var(--border);border-radius:var(--radius);background:var(--panel-2);display:flex;align-items:center;justify-content:center;font-size:10px;color:var(--muted)}
+.note{font-size:10px;color:var(--muted);margin-top:8px}
+
+.dock{border-top:1px solid var(--border);background:var(--panel)}
+.d-head{display:flex;align-items:center;gap:4px;padding:4px 10px}
+.d-tab{font-size:11px;padding:3px 8px;border-radius:var(--radius);color:var(--muted);cursor:pointer}
+.d-tab.on{background:var(--panel-2);color:var(--text);border:1px solid var(--border)}
+.d-body{height:86px;overflow:auto;padding:6px 12px;font-family:var(--mono);font-size:11px;color:var(--muted);background:var(--bg)}
+.dock.min .d-body{display:none}
+
+.agent{grid-area:agent;display:flex;flex-direction:column;min-height:0;background:var(--panel);border-left:1px solid var(--border)}
+.a-head{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--border);font-size:12px}
+.tag{font-size:10px;font-family:var(--mono);color:var(--muted);border:1px solid var(--border);border-radius:4px;padding:1px 5px}
+.thread{flex:1;min-height:0;overflow:auto;padding:12px;display:flex;flex-direction:column;gap:10px}
+.msg{max-width:82%;font-size:12px;padding:8px 10px;border-radius:var(--radius);border:1px solid var(--border)}
+.msg.user{align-self:flex-end;background:var(--accent-soft);border-color:transparent}
+.msg.bot{align-self:flex-start;background:var(--panel-2)}
+.tool{border:1px solid var(--border);border-radius:var(--radius);padding:6px 9px;font-family:var(--mono);font-size:11px;background:var(--panel-2)}
+.tool .st{float:right;color:var(--ok)}
+.tool-sub{color:var(--muted);font-size:10px;margin-top:2px}
+.gate{border:1px solid var(--warn);border-radius:var(--radius);padding:8px 10px;font-size:11px;background:var(--panel-2)}
+.gate b{display:block;margin-bottom:3px}
+.gate-btns{display:flex;gap:6px;margin-top:6px}
+.composer{margin:10px;border:1px solid var(--border);border-radius:calc(var(--radius) + 4px);background:var(--panel-2);padding:8px}
+.c-input{font-size:12px;color:var(--muted);min-height:34px}
+.c-bar{display:flex;align-items:center;gap:5px;padding-top:6px;border-top:1px solid var(--border)}
+.chip2{font-size:10px;color:var(--muted);border:1px solid var(--border);border-radius:999px;padding:2px 8px}
+.send{width:22px;height:22px;border-radius:999px;background:var(--accent);color:var(--accent-text);display:flex;align-items:center;justify-content:center;font-size:11px}
+</style>
+</head>
+<body data-layout="A" data-theme="onyx" data-mode="light">
+
+<div class="switcher">
+  <div class="grp"><span class="lab">布局</span>
+    <button data-set-layout="A" class="on">A 舞台优先</button>
+    <button data-set-layout="B">B 对话优先</button>
+    <button data-set-layout="C">C 驾驶舱</button>
+  </div>
+  <div class="grp"><span class="lab">视觉</span>
+    <button data-set-theme="onyx" class="on">1 Onyx 明亮</button>
+    <button data-set-theme="cad">2 CAD 深色</button>
+    <button data-set-theme="dual">3 明暗统一</button>
+  </div>
+  <div class="grp"><span class="lab">明暗</span>
+    <button data-set-mode="light" class="on">浅</button>
+    <button data-set-mode="dark" disabled>深</button>
+  </div>
+  <div class="spec" id="spec"></div>
+</div>
+
+<div class="app">
+  <header class="top">
+    <div class="brand">open<b>BIM</b> Agent</div>
+    <div class="crumb">openBIMAgent<i>/</i>市政综合管网规划</div>
+    <span class="cap">Plan 规划</span>
+    <span class="cap">市政给排水 · GB 50289</span>
+    <div class="grow"></div>
+    <div class="cmdk">⌘K 搜索命令 / 会话 / 设置</div>
+    <span class="ib">主题</span><span class="ib">设置</span><span class="avatar">U</span>
+  </header>
+
+  <nav class="rail">
+    <div class="ri on">会</div><div class="ri">工</div><div class="ri">规</div><div class="ri">设</div>
+  </nav>
+
+  <aside class="sessions">
+    <div class="s-head"><span>openBIMAgent</span><span class="plus">+</span></div>
+    <div class="s-sec"><span>任务</span><span>3</span></div>
+    <div class="s-item on">市政综合管网规划<span>2h</span></div>
+    <div class="s-item">南水北调水尺分析<span>1d</span></div>
+    <div class="s-item">单体资产高精建模<span>3d</span></div>
+    <div class="s-foot">设置 ⌘, · 本地微内核正常</div>
+  </aside>
+
+  <div class="kpi">
+    <div class="k"><span>活跃会话</span><b>3</b></div>
+    <div class="k"><span>待审批</span><b>1</b></div>
+    <div class="k"><span>收敛轮次</span><b>4</b></div>
+    <div class="k"><span>上下文占用</span><b>38%</b></div>
+    <div class="k"><span>待处理问题</span><b>2</b></div>
+  </div>
+
+  <main class="stage">
+    <div class="tabs">
+      <span class="tab on" data-view="v3d">3D 视口</span>
+      <span class="tab" data-view="plan">2D 平面</span>
+      <span class="tab" data-view="prof">纵断面</span>
+      <span class="tab" data-view="trace">证据轨迹</span>
+      <span class="tab" data-view="review">复核与导出</span>
+      <div class="grow"></div>
+      <div class="hud"><span>网格</span><span>垂直×1</span><span>适配</span><span>全屏</span></div>
+    </div>
+
+    <div class="view on" id="v3d">
+      <svg class="scene" viewBox="0 0 640 300" preserveAspectRatio="xMidYMid meet">
+        <defs><pattern id="g" width="26" height="26" patternUnits="userSpaceOnUse"><path d="M26 0H0V26" fill="none" stroke="var(--border)" stroke-width="1"/></pattern></defs>
+        <rect width="640" height="300" fill="url(#g)"/>
+        <polyline points="90,215 230,150 390,185 540,115" fill="none" stroke="var(--accent)" stroke-width="7" stroke-linecap="round" opacity=".85"/>
+        <polyline points="230,150 300,240" fill="none" stroke="var(--accent)" stroke-width="5" stroke-linecap="round" opacity=".55"/>
+        <g fill="var(--panel-2)" stroke="var(--text)" stroke-width="2">
+          <circle cx="90" cy="215" r="9"/><circle cx="230" cy="150" r="9"/><circle cx="390" cy="185" r="9"/><circle cx="540" cy="115" r="9"/><circle cx="300" cy="240" r="9"/>
+        </g>
+        <g font-family="ui-monospace,Consolas,monospace" font-size="11" fill="var(--muted)">
+          <text x="100" y="238">MH-1</text><text x="240" y="138">MH-2</text><text x="400" y="208">MH-3</text><text x="548" y="106">MH-4</text><text x="308" y="262">MH-5</text>
+          <text x="150" y="170">P-1 DN400</text><text x="300" y="160">P-2 DN400</text><text x="455" y="140">P-3 DN300</text>
+        </g>
+      </svg>
+      <div class="chip">5 个井位 · 4 段实体 · 0 段参考线 · 2 个障碍物</div>
+      <div class="legend">拖动旋转 · 滚轮缩放 · 井位为示意标记 · 网格参考高程 10.90 m</div>
+    </div>
+
+    <div class="view" id="plan">
+      <svg class="scene" viewBox="0 0 640 300" preserveAspectRatio="xMidYMid slice">
+        <rect width="640" height="300" fill="none"/>
+        <polyline points="90,215 230,150 390,185 540,115" fill="none" stroke="var(--accent)" stroke-width="4"/>
+        <rect x="300" y="60" width="110" height="70" fill="none" stroke="var(--warn)" stroke-width="2" stroke-dasharray="5 4"/>
+        <text x="306" y="54" font-size="11" fill="var(--warn)" font-family="ui-monospace,Consolas,monospace">building-1 包围盒</text>
+        <g fill="var(--text)"><circle cx="90" cy="215" r="5"/><circle cx="230" cy="150" r="5"/><circle cx="390" cy="185" r="5"/><circle cx="540" cy="115" r="5"/></g>
+      </svg>
+      <div class="chip">平面 X–Y 正投影 · 坐标单位 m</div>
+    </div>
+
+    <div class="view" id="prof">
+      <svg class="scene" viewBox="0 0 640 300" preserveAspectRatio="xMidYMid slice">
+        <polyline points="70,90 250,110 430,140 590,165" fill="none" stroke="var(--text)" stroke-width="2"/>
+        <polyline points="70,190 250,205 430,232 590,255" fill="none" stroke="var(--accent)" stroke-width="5"/>
+        <polyline points="70,196 250,211 430,238 590,261" fill="none" stroke="var(--ok)" stroke-width="1.5" stroke-dasharray="4 3"/>
+        <text x="80" y="80" font-size="11" fill="var(--muted)" font-family="ui-monospace,Consolas,monospace">地面线</text>
+        <text x="80" y="182" font-size="11" fill="var(--accent)" font-family="ui-monospace,Consolas,monospace">管顶</text>
+        <text x="80" y="214" font-size="11" fill="var(--ok)" font-family="ui-monospace,Consolas,monospace">内底</text>
+      </svg>
+      <div class="chip">X–高程正投影 · 垂直比例 ×1</div>
+    </div>
+
+    <div class="view" id="trace">
+      <div style="padding:16px;display:flex;flex-direction:column;gap:8px">
+        <div class="tool">run_started <span class="st">10:42:03</span></div>
+        <div class="tool">solver_layout · 3 段实体 <span class="st">DONE</span><div class="tool-sub">4.2 s · 碰撞 2 处已自愈</div></div>
+        <div class="tool">critic_render · 视觉评审 <span class="st">DONE</span><div class="tool-sub">轴测/正视/俯视 · 2 条疑点</div></div>
+        <div class="tool">approval_requested · 导出 Vectorworks <span class="st" style="color:var(--warn)">PENDING</span></div>
+      </div>
+    </div>
+
+    <div class="view" id="review">
+      <div class="steps">
+        <span class="stp done">1 填条件</span><span class="stp done">2 检查</span><span class="stp on">3 复核</span><span class="stp">4 确认导出</span>
+      </div>
+      <div class="rv">
+        <div>
+          <h4>节点与标高</h4>
+          <div class="tblwrap"><table class="grid">
+            <tr><th>节点</th><th>类型</th><th>X (m)</th><th>Y (m)</th><th>地面 (m)</th><th>管底 (m)</th><th>锁</th></tr>
+            <tr><td>MH-1</td><td class="txt">检查井</td><td>0.00</td><td>0.00</td><td>12.40</td><td>10.90</td><td class="txt">已锁</td></tr>
+            <tr><td>MH-2</td><td class="txt">汇流节点</td><td>48.20</td><td>12.60</td><td>12.05</td><td>10.42</td><td class="txt">—</td></tr>
+            <tr><td>MH-3</td><td class="txt">检查井</td><td>96.80</td><td>4.10</td><td>11.70</td><td>9.98</td><td class="txt">—</td></tr>
+          </table></div>
+          <h4>管段与尺寸</h4>
+          <div class="tblwrap"><table class="grid">
+            <tr><th>管段</th><th>上游</th><th>下游</th><th>坡度</th><th>内径 (mm)</th><th>外径 (mm)</th><th>地表</th></tr>
+            <tr><td>P-1</td><td>MH-1</td><td>MH-2</td><td>0.0100</td><td>400</td><td>470</td><td class="txt">车行道</td></tr>
+            <tr><td>P-2</td><td>MH-2</td><td>MH-3</td><td>0.0091</td><td>400</td><td>470</td><td class="txt">人行道</td></tr>
+          </table></div>
+          <div class="rv-actions">
+            <span class="btn primary">保存并检查</span><span class="btn">生成修复建议</span><span class="btn">视觉检查</span>
+          </div>
+          <p class="note">原 62vh 长表单改为分步 + 表格，行内编辑、锁定与删除保留在表格操作列。</p>
+        </div>
+        <div class="rv-cards">
+          <div class="card">
+            <h4>检查结果 · 版本 7</h4>
+            <div class="issue fail">需修正 · P-2 · 净距 0.90 m &lt; 1.50 m<span>MU-CLEAR-001 · 依据 GB 50289 · 定位参数</span></div>
+            <div class="issue warn">待补充 · MH-3 · 连接区域半径未填<span>不影响本轮几何判定</span></div>
+          </div>
+          <div class="card">
+            <h4>视觉检查</h4>
+            <div class="thumbs"><div class="th">轴测</div><div class="th">正视</div><div class="th">俯视</div></div>
+            <p class="note">已生成（版本 7）· 2 条可定位疑点 · 调用详情见展开项</p>
+          </div>
+          <div class="card">
+            <h4>交付</h4>
+            <div class="rv-actions" style="margin-top:0">
+              <span class="btn primary">确认版本 7</span><span class="btn">导出 Vectorworks</span><span class="btn ghost">Blender</span>
+            </div>
+            <p class="note">宿主结果 / IFC 生成 / IFC 检查 三层状态收进「交付详情」展开项。</p>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="dock">
+      <div class="d-head">
+        <span class="d-tab on">输出</span><span class="d-tab">终端</span><span class="d-tab">问题 2</span>
+        <div class="grow"></div>
+        <span class="d-tab" id="dockToggle">展开</span>
+      </div>
+      <div class="d-body">
+        10:42:03 [SYS] run started · profile=default<br>
+        10:42:07 [SOLVE] 视觉评审 iter=1 得分=0.72<br>
+        10:42:11 [TOOL] solver_layout ➔ ok · 3 段实体<br>
+        10:42:12 [GATE] 发起审批请求 · export_vectorworks
+      </div>
+    </div>
+  </main>
+
+  <section class="agent">
+    <div class="a-head"><b>市政综合管网规划</b><span class="tag">municipal_utility</span><div class="grow"></div><span class="ib">IR</span><span class="ib">⋯</span></div>
+    <div class="thread">
+      <div class="msg user">对东侧商业地块做 DN400 重力污水主管线放样，避让 1# 燃气干管与既有建筑地下室。</div>
+      <div class="tool">solver_layout <span class="st">DONE</span><div class="tool-sub">3 段实体 · 2 处碰撞已自愈 · 4.2 s</div></div>
+      <div class="gate"><b>审批门 · 导出至 Vectorworks</b>将创建 3 个直管实体、2 个检查井示意对象，不会覆盖已有文件。<div class="gate-btns"><span class="btn primary">批准</span><span class="btn ghost">拒绝</span></div></div>
+      <div class="msg bot">放样完成：P-1～P-3 满足 MU-CLEAR-001，最小净距 1.80 m；P-2 仍需人工复核。</div>
+    </div>
+    <div class="composer">
+      <div class="c-input">描述 BIM 建模意图或自愈需求（Shift+Enter 换行）</div>
+      <div class="c-bar"><span class="chip2">＋ 附件</span><span class="chip2">@ 引用</span><div class="grow"></div><span class="chip2">DeepSeek-V3</span><span class="chip2">思考 · 中</span><span class="send">↑</span></div>
+    </div>
+  </section>
+</div>
+
+<script>
+const SPEC = {
+  A: "布局A 舞台优先：顶栏44 / 导航轨48 / 会话232 / 舞台自适应 / 对话420；工作台=舞台页签；底部 Dock 收起32px",
+  B: "布局B 对话优先：对话居中760 / 画布520 / 会话收进导航轨；工作台=画布页签；无底部 Dock",
+  C: "布局C 驾驶舱：KPI 条52 / 导航轨56 / 会话220 / 对话380；工作台=舞台页签 + Dock",
+  onyx: "视觉1 Onyx 明亮：#FDFDFD · 紫 #7C3AED · 圆角10 · 行高32 · 毛玻璃顶栏（仅浅色）",
+  cad: "视觉2 CAD 深色：#0E1116 · 青 #38BDF8 · 圆角6 · 行高28 · 等宽数字（仅深色）",
+  dual: "视觉3 明暗统一：同一组语义 token · 靛蓝 #6E8BFF · 圆角8 · 行高30 · 浅/深都可切",
+}
+const specEl = document.getElementById("spec")
+const modeBtns = document.querySelectorAll("[data-set-mode]")
+function refresh() {
+  const b = document.body
+  const dual = b.dataset.theme === "dual"
+  modeBtns.forEach(x => { x.disabled = !dual; x.classList.toggle("on", x.dataset.setMode === b.dataset.mode) })
+  specEl.textContent = SPEC[b.dataset.layout] + " ｜ " + SPEC[b.dataset.theme]
+}
+document.querySelectorAll("[data-set-layout]").forEach(btn => btn.onclick = () => {
+  document.body.dataset.layout = btn.dataset.setLayout
+  document.querySelectorAll("[data-set-layout]").forEach(x => x.classList.toggle("on", x === btn))
+  refresh()
+})
+document.querySelectorAll("[data-set-theme]").forEach(btn => btn.onclick = () => {
+  const t = btn.dataset.setTheme
+  document.body.dataset.theme = t
+  document.body.dataset.mode = t === "cad" ? "dark" : t === "onyx" ? "light" : "dark"
+  document.querySelectorAll("[data-set-theme]").forEach(x => x.classList.toggle("on", x === btn))
+  refresh()
+})
+modeBtns.forEach(btn => btn.onclick = () => { document.body.dataset.mode = btn.dataset.setMode; refresh() })
+document.querySelectorAll(".tab").forEach(tab => tab.onclick = () => {
+  document.querySelectorAll(".tab").forEach(x => x.classList.toggle("on", x === tab))
+  document.querySelectorAll(".view").forEach(v => v.classList.toggle("on", v.id === tab.dataset.view))
+})
+document.getElementById("dockToggle").onclick = (e) => {
+  const dock = document.querySelector(".dock")
+  dock.classList.toggle("min")
+  e.target.textContent = dock.classList.contains("min") ? "展开" : "收起"
+}
+// 支持用地址栏 hash 直接打开某个组合，例如 #B/cad/dark
+const h = (location.hash || "").replace("#", "").split("/")
+if (["A", "B", "C"].includes(h[0])) document.body.dataset.layout = h[0]
+if (["onyx", "cad", "dual"].includes(h[1])) document.body.dataset.theme = h[1]
+if (["light", "dark"].includes(h[2])) document.body.dataset.mode = h[2]
+document.querySelectorAll("[data-set-layout]").forEach(x => x.classList.toggle("on", x.dataset.setLayout === document.body.dataset.layout))
+document.querySelectorAll("[data-set-theme]").forEach(x => x.classList.toggle("on", x.dataset.setTheme === document.body.dataset.theme))
+refresh()
+</script>
+</body>
+</html>

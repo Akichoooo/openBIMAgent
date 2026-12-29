@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>openBIMAgent · Subagent 编排</title>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  body{background:#f5f5f5;color:#2d3142;font-family:'Geist','Noto Sans SC',sans-serif;margin:0;padding:2.5rem 3rem;max-width:1620px;}
+  .eyebrow{font-family:'Geist Mono',monospace;font-size:11px;letter-spacing:.18em;text-transform:uppercase;color:#7a8399;margin:0;}
+  h1{font-family:'Instrument Serif','Noto Serif SC',serif;font-weight:400;font-size:1.75rem;margin:.35rem 0 .2rem;}
+  .sub{color:#4f5d75;font-size:14px;margin:0;max-width:860px;}
+  .diagram{margin:1.25rem 0 0;}
+  svg{width:100%;height:auto;display:block;}
+  .insight{font-family:'Instrument Serif','Noto Serif SC',serif;font-style:italic;font-size:15px;color:#4f5d75;border-left:2px solid #eb6c36;padding-left:14px;margin:1.1rem 0 0;max-width:920px;}
+  footer{margin-top:2rem;border-top:1px solid rgba(45,49,66,.12);padding-top:.8rem;font-family:'Geist Mono',monospace;font-size:10px;color:#7a8399;letter-spacing:.08em;}
+</style>
+</head>
+<body>
+<header>
+  <p class="eyebrow">OPENBIMAGENT · ORCHESTRATION</p>
+  <h1>Subagent 编排图 — Orchestrator 与 10 个职能角色</h1>
+  <p class="sub">orchestrator 以 ≤4 并发子代理调度五组职能:planning / modeling / review / delivery / research,每个角色对应 agents/&lt;name&gt;.md 的真实提示词文件。</p>
+</header>
+<figure class="diagram">
+<svg role="img" aria-labelledby="orgchart-title orgchart-desc" viewBox="0 0 1500 1068" xmlns="http://www.w3.org/2000/svg">
+<title id="orgchart-title">openBIMAgent Subagent 编排图</title>
+<desc id="orgchart-desc">编排器按五组职能调度十个子代理角色,每个角色标注其 agents 目录下的提示词文件与一行职责说明。</desc>
+<defs>
+  <marker id="org-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+</defs>
+<rect width="100%" height="100%" fill="#f5f5f5"/>
+
+<!-- ===== connectors first ===== -->
+<g stroke="#4f5d75" stroke-width="1" fill="none">
+  <!-- root drop to bus -->
+  <line x1="750" y1="150" x2="750" y2="184"/>
+  <line x1="150" y1="184" x2="1350" y2="184"/>
+  <!-- group drops -->
+  <line x1="150" y1="184" x2="150" y2="224" marker-end="url(#org-arrow)"/>
+  <line x1="450" y1="184" x2="450" y2="224" marker-end="url(#org-arrow)"/>
+  <line x1="750" y1="184" x2="750" y2="224" marker-end="url(#org-arrow)"/>
+  <line x1="1050" y1="184" x2="1050" y2="224" marker-end="url(#org-arrow)"/>
+  <line x1="1350" y1="184" x2="1350" y2="224" marker-end="url(#org-arrow)"/>
+</g>
+<rect x="762" y="162" width="150" height="12" rx="2" fill="#f5f5f5"/>
+<text x="766" y="171" font-family="'Geist Mono',monospace" font-size="8" fill="#7a8399" letter-spacing="0.06em">IPC dispatch · ≤4 并发</text>
+
+<!-- group header to member bus -->
+<g stroke="#4f5d75" stroke-width="1" fill="none">
+  <line x1="150" y1="322" x2="150" y2="348"/><line x1="90" y1="348" x2="210" y2="348"/>
+  <line x1="90" y1="348" x2="90" y2="388" marker-end="url(#org-arrow)"/>
+  <line x1="210" y1="348" x2="210" y2="388" marker-end="url(#org-arrow)"/>
+
+  <line x1="450" y1="322" x2="450" y2="348"/><line x1="390" y1="348" x2="510" y2="348"/>
+  <line x1="390" y1="348" x2="390" y2="388" marker-end="url(#org-arrow)"/>
+  <line x1="510" y1="348" x2="510" y2="388" marker-end="url(#org-arrow)"/>
+
+  <line x1="750" y1="322" x2="750" y2="348"/><line x1="690" y1="348" x2="810" y2="348"/>
+  <line x1="690" y1="348" x2="690" y2="388" marker-end="url(#org-arrow)"/>
+  <line x1="810" y1="348" x2="810" y2="388" marker-end="url(#org-arrow)"/>
+
+  <line x1="1050" y1="322" x2="1050" y2="348"/><line x1="990" y1="348" x2="1110" y2="348"/>
+  <line x1="990" y1="348" x2="990" y2="388" marker-end="url(#org-arrow)"/>
+  <line x1="1110" y1="348" x2="1110" y2="388" marker-end="url(#org-arrow)"/>
+
+  <line x1="1350" y1="322" x2="1350" y2="388" marker-end="url(#org-arrow)"/>
+</g>
+
+<!-- review loop back: critic_render -> modeler (vision loop) -->
+<g stroke="#4f5d75" stroke-width="1" fill="none" stroke-dasharray="4,3">
+  <path d="M810 520 V540 a8 8 0 0 1 -8 8 H516 a8 8 0 0 0 -8 8 V620"/>
+</g>
+<rect x="576" y="528" width="150" height="12" rx="2" fill="#f5f5f5"/>
+<text x="580" y="537" font-family="'Geist Mono',monospace" font-size="8" fill="#7a8399" letter-spacing="0.06em">vision loop · 重渲染</text>
+
+<!-- deliver: critic_scad routes evidence to deliver -->
+<g stroke="#4f5d75" stroke-width="1" fill="none" stroke-dasharray="4,3">
+  <path d="M690 520 V560 a8 8 0 0 1 -8 8 H210 a8 8 0 0 0 -8 8 V620"/>
+</g>
+<rect x="356" y="548" width="170" height="12" rx="2" fill="#f5f5f5"/>
+<text x="360" y="557" font-family="'Geist Mono',monospace" font-size="8" fill="#7a8399" letter-spacing="0.06em">domain gate · 规则证据</text>
+
+<!-- research: clarify -> planner -->
+<g stroke="#4f5d75" stroke-width="1" fill="none" stroke-dasharray="4,3">
+  <path d="M1350 520 V540 a8 8 0 0 1 -8 8 H456 a8 8 0 0 0 -8 8 V620"/>
+</g>
+<rect x="756" y="528" width="150" height="12" rx="2" fill="#f5f5f5"/>
+<text x="760" y="537" font-family="'Geist Mono',monospace" font-size="8" fill="#7a8399" letter-spacing="0.06em">slots → Scene Graph IR</text>
+
+<!-- ===== root node (focal) ===== -->
+<rect x="610" y="70" width="280" height="80" rx="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1.2"/>
+<text x="750" y="102" text-anchor="middle" font-size="14" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" fill="#2d3142">Orchestrator 编排器</text>
+<text x="750" y="120" text-anchor="middle" font-size="9" font-family="'Geist Mono',monospace" fill="#eb6c36">orchestrator/ · agents/orchestrator.md</text>
+<text x="750" y="136" text-anchor="middle" font-size="10" font-family="'Geist','Noto Sans SC',sans-serif" fill="#4f5d75">控制面 · IPC · 审批路由 · 会话分叉</text>
+
+<!-- ===== group header cards ===== -->
+<g fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1">
+  <rect x="60" y="224" width="180" height="48" rx="6"/>
+  <rect x="360" y="224" width="180" height="48" rx="6"/>
+  <rect x="660" y="224" width="180" height="48" rx="6"/>
+  <rect x="960" y="224" width="180" height="48" rx="6"/>
+  <rect x="1260" y="224" width="180" height="48" rx="6"/>
+</g>
+<g font-family="'Geist Mono',monospace" font-size="7.5" fill="#7a8399" letter-spacing="0.14em">
+  <text x="72" y="242">GROUP · PLANNING</text>
+  <text x="372" y="242">GROUP · MODELING</text>
+  <text x="672" y="242">GROUP · REVIEW</text>
+  <text x="982" y="242">GROUP · DELIVERY</text>
+  <text x="1282" y="242">GROUP · RESEARCH</text>
+</g>
+<g font-family="'Geist','Noto Sans SC',sans-serif" font-size="12" font-weight="600" fill="#2d3142">
+  <text x="150" y="262" text-anchor="middle">规划组</text>
+  <text x="450" y="262" text-anchor="middle">建模组</text>
+  <text x="750" y="262" text-anchor="middle">评审组</text>
+  <text x="1050" y="262" text-anchor="middle">交付组</text>
+  <text x="1350" y="262" text-anchor="middle">研究组</text>
+</g>
+
+<!-- ===== member nodes: name / file / duty ===== -->
+<g font-family="'Geist',sans-serif" font-size="12" font-weight="600" fill="#2d3142" text-anchor="middle">
+  <text x="90" y="424">Planner 规划师</text>
+  <text x="210" y="424">Clarify 澄清员</text>
+  <text x="390" y="424">Modeler 建模师</text>
+  <text x="510" y="424">Materialist 材质师</text>
+  <text x="690" y="424">Lighter 打光师</text>
+  <text x="690" y="568">Critic·SCAD</text>
+  <text x="810" y="568">Critic·Render</text>
+  <text x="990" y="424">Deliver 交付员</text>
+  <text x="1350" y="424">Researcher 研究员</text>
+</g>
+<g font-family="'Geist Mono',monospace" font-size="8.5" fill="#4f5d75" text-anchor="middle">
+  <text x="90" y="440">agents/planner.md</text>
+  <text x="210" y="440">agents/clarify.md</text>
+  <text x="390" y="440">agents/modeler.md</text>
+  <text x="510" y="440">agents/materialist.md</text>
+  <text x="690" y="440">agents/lighter.md</text>
+  <text x="690" y="584">agents/critic_scad.md</text>
+  <text x="810" y="584">agents/critic_render.md</text>
+  <text x="990" y="440">agents/deliver.md</text>
+  <text x="1350" y="440">agents/researcher.md</text>
+</g>
+<g font-family="'Geist','Noto Sans SC',sans-serif" font-size="10" fill="#7a8399" text-anchor="middle">
+  <text x="90" y="458">Scene Graph IR + 计划</text>
+  <text x="210" y="458">槽位访谈与确认</text>
+  <text x="390" y="458">几何装配执行</text>
+  <text x="510" y="458">材质与外观绑定</text>
+  <text x="690" y="458">光照与渲染环境</text>
+  <text x="690" y="602">SCAD 快速规则检查</text>
+  <text x="810" y="602">Blender 视觉审查</text>
+  <text x="990" y="458">IFC/IDS/清单交付</text>
+  <text x="1350" y="458">规范检索与资料核查</text>
+</g>
+
+<!-- member boxes: 8 upright + 2 lower (critics), researcher dashed (async) -->
+<g fill="#ffffff" stroke="#2d3142" stroke-width="1">
+  <rect x="30" y="388" width="120" height="80" rx="6"/>
+  <rect x="150" y="388" width="120" height="80" rx="6"/>
+  <rect x="330" y="388" width="120" height="80" rx="6"/>
+  <rect x="450" y="388" width="120" height="80" rx="6"/>
+  <rect x="630" y="388" width="120" height="80" rx="6"/>
+  <rect x="930" y="388" width="120" height="80" rx="6"/>
+</g>
+<rect x="1290" y="388" width="120" height="80" rx="6" fill="#ffffff" stroke="rgba(45,49,66,0.30)" stroke-width="1" stroke-dasharray="4,3"/>
+<rect x="630" y="532" width="120" height="80" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+<rect x="750" y="532" width="120" height="80" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+
+<!-- ===== annotation: approval gate ===== -->
+<rect x="1090" y="700" width="330" height="76" rx="6" fill="rgba(235,108,54,0.05)" stroke="rgba(235,108,54,0.50)" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="1106" y="724" font-family="'Geist Mono',monospace" font-size="8" fill="#eb6c36" letter-spacing="0.14em">APPROVAL GATE</text>
+<text x="1106" y="744" font-family="'Geist','Noto Sans SC',sans-serif" font-size="11" font-weight="600" fill="#2d3142">批次执行审批:高危写操作进入 HITL 队列</text>
+<text x="1106" y="762" font-family="'Geist Mono',monospace" font-size="8.5" fill="#7a8399">assembly/batch_executor.py · orchestrator/approvals</text>
+
+<!-- ===== legend ===== -->
+<line x1="24" y1="1000" x2="1478" y2="1000" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+<text x="24" y="1016" fill="#4f5d75" font-size="8" font-family="'Geist Mono',monospace" letter-spacing="0.14em">LEGEND</text>
+<g font-family="'Geist Mono',monospace" font-size="9" fill="#4f5d75">
+  <rect x="120" y="1006" width="28" height="12" rx="3" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1"/>
+  <text x="156" y="1016">编排器(焦点)</text>
+  <rect x="300" y="1006" width="28" height="12" rx="3" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+  <text x="336" y="1016">职能组 / 活跃角色</text>
+  <rect x="520" y="1006" width="28" height="12" rx="3" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+  <text x="556" y="1016">评审角色</text>
+  <rect x="690" y="1006" width="28" height="12" rx="3" fill="#ffffff" stroke="rgba(45,49,66,0.30)" stroke-width="1" stroke-dasharray="4,3"/>
+  <text x="726" y="1016">按需调用(异步)</text>
+  <line x1="890" y1="1012" x2="942" y2="1012" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3"/>
+  <text x="954" y="1016">回路 / 证据流</text>
+</g>
+</svg>
+</figure>
+<p class="insight">洞察:编排器只保留 ≤8 个内核工具、≤4 并发子代理 —— 分工的代价是回路的通信成本:render critic 的重渲染回路和 SCAD critic 的规则证据都要经过 IPC 回到 modeling / delivery 组,任何角色文件 agents/&lt;name&gt;.md 的输出契约变更都会同时牵动两组下游。</p>
+<footer>OPENBIMAGENT · doc/diagrams/org-chart.html · 10 agents · orchestrator/ + agents/*.md</footer>
+</body>
+</html>

@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>openBIMAgent 质量分级</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'Geist', 'Noto Sans SC', system-ui, sans-serif;
+      background: #f5f5f5;
+      color: #2d3142;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 3rem 2rem;
+    }
+    .frame { max-width: 1200px; width: 100%; }
+    .eyebrow {
+      font-family: 'Geist Mono', monospace;
+      font-size: 0.66rem;
+      font-weight: 500;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: #4f5d75;
+      margin-bottom: 0.5rem;
+    }
+    h1 {
+      font-family: 'Instrument Serif', 'Noto Serif', serif;
+      font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem);
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      margin-bottom: 1.5rem;
+    }
+    svg { width: 100%; min-width: 1000px; display: block; }
+    footer {
+      margin-top: 1.5rem;
+      padding-top: 0.75rem;
+      border-top: 1px solid rgba(45,49,66,0.12);
+      font-family: 'Geist Mono', monospace;
+      font-size: 0.66rem;
+      color: #4f5d75;
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Medallion · openBIMAgent</p>
+    <h1>Bronze / Silver / Gold 质量分级视角的产出物</h1>
+
+    <svg viewBox="0 0 1040 420" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="medallion-title medallion-desc">
+      <title id="medallion-title">Bronze / Silver / Gold 质量分级视角的产出物</title>
+      <desc id="medallion-desc">openBIMAgent 产出物按 bronze 会话事件、silver 场景图中间产物、gold 清单化交付工件三级质量分层,并展示逐级晋升路径。</desc>
+      <defs>
+        <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+        <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#eb6c36"/></marker>
+      </defs>
+
+      <rect width="100%" height="100%" fill="#f5f5f5"/>
+
+      <!-- promotion arcs (before cards) -->
+      <path d="M 210,96 C 210,16 398,16 398,96" fill="none" stroke="#4f5d75" stroke-width="1.4" marker-end="url(#arrow)"/>
+      <text x="304" y="66" fill="#4f5d75" font-size="10" text-anchor="middle" letter-spacing="0.08em" font-family="'Geist Mono',monospace">SEMANTIC</text>
+      <path d="M 398,96 C 398,16 586,16 586,96" fill="none" stroke="#eb6c36" stroke-width="1.6" marker-end="url(#arrow-accent)"/>
+      <text x="492" y="66" fill="#eb6c36" font-size="10" text-anchor="middle" letter-spacing="0.08em" font-family="'Geist Mono',monospace">VALIDATE</text>
+
+      <!-- Tier 1: Bronze (outer) -->
+      <rect x="124" y="96" width="172" height="260" rx="6" fill="#ffffff" stroke="#4f5d75" stroke-width="1"/>
+      <rect x="124" y="96" width="172" height="40" fill="rgba(79,93,117,0.10)"/>
+      <text x="210" y="122" fill="#2d3142" font-size="13" font-weight="700" text-anchor="middle" font-family="'Geist','Noto Sans SC',sans-serif">Bronze 原始事件</text>
+      <text x="210" y="160" fill="#4f5d75" font-size="9" text-anchor="middle" font-family="'Geist Mono',monospace">session/ JSONL</text>
+      <text x="140" y="196" fill="#2d3142" font-size="11" font-family="'Geist','Noto Sans SC',sans-serif">写入</text>
+      <foreignObject x="140" y="202" width="140" height="24"><div xmlns="http://www.w3.org/1999/xhtml" style="font-family:'Geist Mono',monospace;color:#4f5d75;font-size:9px;line-height:1.25;">checkpoint / resume</div></foreignObject>
+      <text x="140" y="236" fill="#2d3142" font-size="11" font-family="'Geist','Noto Sans SC',sans-serif">格式</text>
+      <foreignObject x="140" y="242" width="140" height="24"><div xmlns="http://www.w3.org/1999/xhtml" style="font-family:'Geist Mono',monospace;color:#4f5d75;font-size:9px;line-height:1.25;">event tree · JSONL</div></foreignObject>
+      <text x="140" y="276" fill="#2d3142" font-size="11" font-family="'Geist','Noto Sans SC',sans-serif">责任方</text>
+      <foreignObject x="140" y="282" width="140" height="24"><div xmlns="http://www.w3.org/1999/xhtml" style="font-family:'Geist Mono',monospace;color:#4f5d75;font-size:9px;line-height:1.25;">orchestrator</div></foreignObject>
+      <text x="140" y="318" fill="#4f5d75" font-size="8" letter-spacing="0.10em" font-family="'Geist Mono',monospace">例</text>
+      <text x="140" y="332" fill="#4f5d75" font-size="9" font-family="'Geist','Noto Sans SC',sans-serif">子代理 IPC 事件流</text>
+
+      <!-- Tier 2: Silver (default, focal target) -->
+      <rect x="312" y="96" width="172" height="260" rx="6" fill="rgba(235,108,54,0.07)" stroke="#eb6c36" stroke-width="1.6"/>
+      <rect x="312" y="96" width="172" height="40" fill="rgba(235,108,54,0.14)"/>
+      <text x="398" y="122" fill="#2d3142" font-size="13" font-weight="700" text-anchor="middle" font-family="'Geist','Noto Sans SC',sans-serif">Silver 结构化</text>
+      <text x="398" y="160" fill="#eb6c36" font-size="9" text-anchor="middle" font-family="'Geist Mono',monospace">Scene Graph IR</text>
+      <text x="328" y="196" fill="#2d3142" font-size="11" font-family="'Geist','Noto Sans SC',sans-serif">写入</text>
+      <foreignObject x="328" y="202" width="140" height="24"><div xmlns="http://www.w3.org/1999/xhtml" style="font-family:'Geist Mono',monospace;color:#4f5d75;font-size:9px;line-height:1.25;">planner + schema gate</div></foreignObject>
+      <text x="328" y="236" fill="#2d3142" font-size="11" font-family="'Geist','Noto Sans SC',sans-serif">格式</text>
+      <foreignObject x="328" y="242" width="140" height="24"><div xmlns="http://www.w3.org/1999/xhtml" style="font-family:'Geist Mono',monospace;color:#4f5d75;font-size:9px;line-height:1.25;">JSON Schema artifacts</div></foreignObject>
+      <text x="328" y="276" fill="#2d3142" font-size="11" font-family="'Geist','Noto Sans SC',sans-serif">责任方</text>
+      <foreignObject x="328" y="282" width="140" height="24"><div xmlns="http://www.w3.org/1999/xhtml" style="font-family:'Geist Mono',monospace;color:#4f5d75;font-size:9px;line-height:1.25;">LLM 语义 (C2)</div></foreignObject>
+      <text x="328" y="318" fill="#eb6c36" font-size="8" letter-spacing="0.10em" font-family="'Geist Mono',monospace">例</text>
+      <text x="328" y="332" fill="#eb6c36" font-size="9" font-family="'Geist','Noto Sans SC',sans-serif">场景图 + 效用 IR</text>
+
+      <!-- Tier 3: Gold (cold/deliverable) -->
+      <rect x="500" y="96" width="172" height="260" rx="6" fill="#ececec" stroke="#4f5d75" stroke-width="1" stroke-dasharray="5,3"/>
+      <rect x="500" y="96" width="172" height="40" fill="rgba(79,93,117,0.18)"/>
+      <text x="586" y="122" fill="#2d3142" font-size="13" font-weight="700" text-anchor="middle" font-family="'Geist','Noto Sans SC',sans-serif">Gold 交付工件</text>
+      <text x="586" y="160" fill="#4f5d75" font-size="9" text-anchor="middle" font-family="'Geist Mono',monospace">ArtifactManifest</text>
+      <text x="516" y="196" fill="#2d3142" font-size="11" font-family="'Geist','Noto Sans SC',sans-serif">写入</text>
+      <foreignObject x="516" y="202" width="140" height="24"><div xmlns="http://www.w3.org/1999/xhtml" style="font-family:'Geist Mono',monospace;color:#4f5d75;font-size:9px;line-height:1.25;">deliver gate (C5)</div></foreignObject>
+      <text x="516" y="236" fill="#2d3142" font-size="11" font-family="'Geist','Noto Sans SC',sans-serif">格式</text>
+      <foreignObject x="516" y="242" width="140" height="24"><div xmlns="http://www.w3.org/1999/xhtml" style="font-family:'Geist Mono',monospace;color:#4f5d75;font-size:9px;line-height:1.25;">IFC · IDS · manifest</div></foreignObject>
+      <text x="516" y="276" fill="#2d3142" font-size="11" font-family="'Geist','Noto Sans SC',sans-serif">责任方</text>
+      <foreignObject x="516" y="282" width="140" height="24"><div xmlns="http://www.w3.org/1999/xhtml" style="font-family:'Geist Mono',monospace;color:#4f5d75;font-size:9px;line-height:1.25;">deliver/</div></foreignObject>
+      <text x="516" y="318" fill="#4f5d75" font-size="8" letter-spacing="0.10em" font-family="'Geist Mono',monospace">例</text>
+      <text x="516" y="332" fill="#4f5d75" font-size="9" font-family="'Geist','Noto Sans SC',sans-serif">清单化 IFC 工件</text>
+
+      <!-- path cards (bottom) -->
+      <rect x="124" y="372" width="262" height="40" rx="6" fill="#ffffff" stroke="rgba(45,49,66,0.20)" stroke-width="1"/>
+      <rect x="132" y="378" width="64" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.30)" stroke-width="0.8"/>
+      <text x="164" y="387" fill="#2d3142" font-size="7" text-anchor="middle" letter-spacing="0.08em" font-family="'Geist Mono',monospace">VISION</text>
+      <text x="212" y="390" fill="#2d3142" font-size="11" font-family="'Geist','Noto Sans SC',sans-serif">vision/ VLMCritic 渲染检查</text>
+
+      <rect x="410" y="372" width="262" height="40" rx="6" fill="#ffffff" stroke="rgba(45,49,66,0.20)" stroke-width="1"/>
+      <rect x="418" y="378" width="64" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.30)" stroke-width="0.8"/>
+      <text x="450" y="387" fill="#2d3142" font-size="7" text-anchor="middle" letter-spacing="0.08em" font-family="'Geist Mono',monospace">GATE</text>
+      <text x="498" y="390" fill="#2d3142" font-size="11" font-family="'Geist','Noto Sans SC',sans-serif">domain gate 规则证据把关</text>
+    </svg>
+
+    <footer>openBIMAgent · 事件 → 语义 → 清单化工件,逐级晋升须经门禁校验</footer>
+  </div>
+</body>
+</html>

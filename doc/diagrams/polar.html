@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>municipal_utility 覆盖度 · openBIMAgent</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper:  #f5f5f5;
+      --color-ink:    #2d3142;
+      --color-muted:  #4f5d75;
+      --color-accent: #eb6c36;
+      --font-sans:    'Geist', 'Noto Sans SC', system-ui, sans-serif;
+      --font-serif:   'Instrument Serif', serif;
+      --font-mono:    'Geist Mono', ui-monospace, monospace;
+    }
+    body { font-family: var(--font-sans); background: var(--color-paper); color: var(--color-ink); min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 3rem 2rem; }
+    .frame { max-width: 1200px; width: 100%; }
+    .eyebrow { font-family: var(--font-mono); font-size: 0.66rem; font-weight: 500; letter-spacing: 0.18em; text-transform: uppercase; color: var(--color-muted); margin-bottom: 0.5rem; }
+    h1 { font-family: var(--font-serif); font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem); font-weight: 400; letter-spacing: -0.02em; line-height: 1.15; margin-bottom: 1.5rem; }
+    svg { width: 100%; min-width: 760px; display: block; }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Polar · openBIMAgent</p>
+    <h1>municipal_utility 覆盖度</h1>
+
+    <svg viewBox="0 0 1000 520" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="polar-title polar-desc" data-polar-chart>
+      <title id="polar-title">municipal_utility 覆盖度</title>
+      <desc id="polar-desc">极坐标图示意市政管网 domain pack 在管网拓扑、重力流、水力计算、路由布线、规则证据、视觉检查、IFC 交付、IDS 校验八个类别上的覆盖度百分比,峰值 IFC 交付 95。</desc>
+      <defs></defs>
+
+      <rect data-polar-background width="1000" height="520" fill="#f5f5f5"/>
+
+      <!-- grid rings r=32,64,96,128,160 cx=500 cy=230 -->
+      <circle data-polar-ring cx="500" cy="230" r="32" fill="none" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <circle data-polar-ring cx="500" cy="230" r="64" fill="none" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <circle data-polar-ring cx="500" cy="230" r="96" fill="none" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <circle data-polar-ring cx="500" cy="230" r="128" fill="none" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <circle data-polar-ring cx="500" cy="230" r="160" fill="none" stroke="rgba(45,49,66,0.20)" stroke-width="0.8"/>
+
+      <!-- category spokes (8, start -90°, clockwise) -->
+      <line data-polar-spoke x1="500" y1="230" x2="500" y2="70" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <line data-polar-spoke x1="500" y1="230" x2="613" y2="117" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <line data-polar-spoke x1="500" y1="230" x2="660" y2="230" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <line data-polar-spoke x1="500" y1="230" x2="613" y2="343" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <line data-polar-spoke x1="500" y1="230" x2="500" y2="390" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <line data-polar-spoke x1="500" y1="230" x2="387" y2="343" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <line data-polar-spoke x1="500" y1="230" x2="340" y2="230" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <line data-polar-spoke x1="500" y1="230" x2="387" y2="117" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+
+      <!-- ring scale labels on top axis -->
+      <text x="494" y="201" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="end">20</text>
+      <text x="494" y="169" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="end">40</text>
+      <text x="494" y="137" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="end">60</text>
+      <text x="494" y="105" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="end">80</text>
+      <text x="494" y="73" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="end">100</text>
+
+      <!-- value rays: r = 1.6*v -->
+      <line data-polar-ray x1="500" y1="230" x2="500" y2="83" stroke="#4f5d75" stroke-width="2"/>
+      <line data-polar-ray x1="500" y1="230" x2="600" y2="130" stroke="#4f5d75" stroke-width="2"/>
+      <line data-polar-ray x1="500" y1="230" x2="622" y2="230" stroke="#4f5d75" stroke-width="2"/>
+      <line data-polar-ray x1="500" y1="230" x2="595" y2="325" stroke="#4f5d75" stroke-width="2"/>
+      <line data-polar-ray x1="500" y1="230" x2="500" y2="374" stroke="#4f5d75" stroke-width="2"/>
+      <line data-polar-ray x1="500" y1="230" x2="421" y2="309" stroke="#4f5d75" stroke-width="2"/>
+      <line data-polar-ray x1="500" y1="230" x2="348" y2="230" stroke="#eb6c36" stroke-width="2.4"/>
+      <line data-polar-ray x1="500" y1="230" x2="423" y2="153" stroke="#4f5d75" stroke-width="2"/>
+
+      <!-- endpoint markers -->
+      <circle data-polar-marker cx="500" cy="83" r="4" fill="#f5f5f5" stroke="#4f5d75" stroke-width="1.2"/>
+      <circle data-polar-marker cx="600" cy="130" r="4" fill="#f5f5f5" stroke="#4f5d75" stroke-width="1.2"/>
+      <circle data-polar-marker cx="622" cy="230" r="4" fill="#f5f5f5" stroke="#4f5d75" stroke-width="1.2"/>
+      <circle data-polar-marker cx="595" cy="325" r="4" fill="#f5f5f5" stroke="#4f5d75" stroke-width="1.2"/>
+      <circle data-polar-marker cx="500" cy="374" r="4" fill="#f5f5f5" stroke="#4f5d75" stroke-width="1.2"/>
+      <circle data-polar-marker cx="421" cy="309" r="4" fill="#f5f5f5" stroke="#4f5d75" stroke-width="1.2"/>
+      <circle data-polar-marker cx="348" cy="230" r="5" fill="#f5f5f5" stroke="#eb6c36" stroke-width="1.2"/>
+      <circle data-polar-marker cx="423" cy="153" r="4" fill="#f5f5f5" stroke="#4f5d75" stroke-width="1.2"/>
+
+      <!-- category labels -->
+      <text x="500" y="42" fill="#2d3142" font-size="11" font-weight="600" font-family="'Geist', 'Noto Sans SC', sans-serif" text-anchor="middle">管网拓扑</text>
+      <text x="633" y="97" fill="#2d3142" font-size="11" font-weight="600" font-family="'Geist', 'Noto Sans SC', sans-serif" text-anchor="start">重力流</text>
+      <text x="688" y="234" fill="#2d3142" font-size="11" font-weight="600" font-family="'Geist', 'Noto Sans SC', sans-serif" text-anchor="start">水力计算</text>
+      <text x="633" y="367" fill="#2d3142" font-size="11" font-weight="600" font-family="'Geist', 'Noto Sans SC', sans-serif" text-anchor="start">路由布线</text>
+      <text x="500" y="418" fill="#2d3142" font-size="11" font-weight="600" font-family="'Geist', 'Noto Sans SC', sans-serif" text-anchor="middle">规则证据</text>
+      <text x="367" y="367" fill="#2d3142" font-size="11" font-weight="600" font-family="'Geist', 'Noto Sans SC', sans-serif" text-anchor="end">视觉检查</text>
+      <text x="312" y="234" fill="#eb6c36" font-size="11" font-weight="600" font-family="'Geist', 'Noto Sans SC', sans-serif" text-anchor="end">IFC 交付</text>
+      <text x="367" y="97" fill="#2d3142" font-size="11" font-weight="600" font-family="'Geist', 'Noto Sans SC', sans-serif" text-anchor="end">IDS 校验</text>
+
+      <!-- numeric value labels -->
+      <text x="500" y="26" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">92</text>
+      <text x="640" y="90" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="start">88</text>
+      <text x="704" y="234" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="start">76</text>
+      <text x="640" y="380" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="start">84</text>
+      <text x="500" y="434" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">90</text>
+      <text x="360" y="380" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="end">70</text>
+      <text x="296" y="234" fill="#eb6c36" font-size="8" font-family="'Geist Mono', monospace" text-anchor="end">95</text>
+      <text x="360" y="90" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="end">68</text>
+
+      <!-- legend -->
+      <line x1="40" y1="462" x2="960" y2="462" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <text x="40" y="478" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.18em">LEGEND</text>
+      <rect x="40" y="488" width="16" height="8" rx="2" fill="rgba(79,93,117,0.15)" stroke="#4f5d75" stroke-width="1"/>
+      <text x="64" y="497" fill="#4f5d75" font-size="8.5" font-family="'Geist', 'Noto Sans SC', sans-serif">类别覆盖度(%)</text>
+      <rect x="200" y="488" width="16" height="8" rx="2" fill="rgba(235,108,54,0.15)" stroke="#eb6c36" stroke-width="1"/>
+      <text x="224" y="497" fill="#4f5d75" font-size="8.5" font-family="'Geist', 'Noto Sans SC', sans-serif">IFC 交付 · 峰值 · 示意数据</text>
+    </svg>
+  </div>
+</body>
+</html>

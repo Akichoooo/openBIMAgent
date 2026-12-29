@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>src/ 模块代码体量</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'Geist', 'Noto Sans SC', system-ui, sans-serif;
+      background: #f5f5f5;
+      color: #2d3142;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 3rem 2rem;
+    }
+    .frame { max-width: 1050px; width: 100%; }
+    .eyebrow {
+      font-family: 'Geist Mono', monospace;
+      font-size: 0.66rem;
+      font-weight: 500;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: #4f5d75;
+      margin-bottom: 0.5rem;
+    }
+    h1 {
+      font-family: 'Instrument Serif', 'Noto Serif', serif;
+      font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem);
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      margin-bottom: 1.5rem;
+    }
+    svg { width: 100%; min-width: 900px; display: block; }
+    footer {
+      margin-top: 1.5rem;
+      padding-top: 0.75rem;
+      border-top: 1px solid rgba(45,49,66,0.12);
+      font-family: 'Geist Mono', monospace;
+      font-size: 0.66rem;
+      color: #4f5d75;
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Treemap · openBIMAgent</p>
+    <h1>src/ 各模块代码体量的部分-整体关系</h1>
+
+    <svg viewBox="0 0 1000 530" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="treemap-title treemap-desc">
+      <title id="treemap-title">src/ 模块代码体量</title>
+      <desc id="treemap-desc">openBIMAgent 源码按模块展示体量占比:assembly 与 orchestrator 为主导模块,utility、deliver、vision、session、providers 等次之。</desc>
+
+      <rect width="100%" height="100%" fill="#f5f5f5"/>
+
+      <!-- Squarified layout, plot area 40..956 x 40..420, shares: assembly 24, orchestrator 18, utility 16, deliver 12, vision 10, session 9, providers 7, agents 4 -->
+      <!-- Row1 (left col): assembly 26% -> x40..270, orchestrator -> x274..454 ; Row2: utility x458..610, deliver x614..722, vision x726..800, session x804..868, providers x872..926, agents x930..956 -->
+      <!-- focal cell: assembly -->
+      <rect x="40" y="40" width="414" height="230" rx="2" fill="#f5f5f5"/>
+      <rect x="40" y="40" width="414" height="230" rx="2" data-share="24.0" fill="rgba(235,108,54,0.16)" stroke="#eb6c36" stroke-width="1.5"/>
+      <text x="56" y="68" fill="#2d3142" font-size="13" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif">assembly/ 管线与规划</text>
+      <text x="56" y="86" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace">pipeline · batch · plans · snapshot · 24%</text>
+
+      <rect x="458" y="40" width="498" height="230" rx="2" fill="#f5f5f5"/>
+      <rect x="458" y="40" width="498" height="230" rx="2" data-share="30.0" fill="rgba(45,49,66,0.16)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
+      <text x="474" y="68" fill="#2d3142" font-size="13" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif">orchestrator/ 子代理运行时</text>
+      <text x="474" y="86" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace">IPC · control plane · approvals · 30%</text>
+
+      <rect x="40" y="274" width="248" height="146" rx="2" fill="#f5f5f5"/>
+      <rect x="40" y="274" width="248" height="146" rx="2" data-share="16.0" fill="rgba(45,49,66,0.12)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
+      <text x="56" y="302" fill="#2d3142" font-size="13" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif">utility/ 求解器</text>
+      <text x="56" y="320" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace">gravity · network · 16%</text>
+
+      <rect x="292" y="274" width="188" height="146" rx="2" fill="#f5f5f5"/>
+      <rect x="292" y="274" width="188" height="146" rx="2" data-share="12.0" fill="rgba(45,49,66,0.10)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
+      <text x="308" y="302" fill="#2d3142" font-size="13" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif">deliver/ 交付</text>
+      <text x="308" y="320" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace">IFC · IDS · 12%</text>
+
+      <rect x="484" y="274" width="140" height="146" rx="2" fill="#f5f5f5"/>
+      <rect x="484" y="274" width="140" height="146" rx="2" data-share="10.0" fill="rgba(45,49,66,0.08)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
+      <text x="500" y="302" fill="#2d3142" font-size="13" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif">vision/ 视觉回路</text>
+      <text x="500" y="320" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace">VLMCritic · 10%</text>
+
+      <rect x="628" y="274" width="118" height="146" rx="2" fill="#f5f5f5"/>
+      <rect x="628" y="274" width="118" height="146" rx="2" data-share="9.0" fill="rgba(45,49,66,0.06)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
+      <text x="644" y="302" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif">session/ 会话</text>
+      <text x="644" y="318" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace">JSONL · 9%</text>
+
+      <rect x="750" y="274" width="104" height="146" rx="2" fill="#f5f5f5"/>
+      <rect x="750" y="274" width="104" height="146" rx="2" data-share="7.0" fill="rgba(45,49,66,0.05)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
+      <text x="764" y="300" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif">providers</text>
+      <text x="764" y="316" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace">LLM · 7%</text>
+
+      <rect x="858" y="274" width="98" height="146" rx="2" fill="#f5f5f5"/>
+      <rect x="858" y="274" width="98" height="146" rx="2" data-share="8.0" fill="rgba(45,49,66,0.04)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
+      <circle cx="886" cy="316" r="5" fill="#2d3142"/>
+      <text x="886" y="320" fill="#f5f5f5" font-size="8" font-weight="600" text-anchor="middle" font-family="'Geist Mono',monospace">i</text>
+      <text x="872" y="344" fill="#2d3142" font-size="10" font-family="'Geist Mono',monospace">8%</text>
+    </svg>
+
+    <!-- legend below SVG as HTML strip -->
+    <div class="frame" style="margin-top:0;">
+      <svg viewBox="0 0 1000 64" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
+        <line x1="40" y1="462" x2="0" y2="0" stroke="none"/>
+        <line x1="40" y1="12" x2="956" y2="12" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+        <text x="40" y="30" fill="#4f5d75" font-size="8" font-family="'Geist Mono',monospace" letter-spacing="0.14em">LEGEND</text>
+        <rect x="116" y="21" width="12" height="12" rx="2" fill="rgba(235,108,54,0.16)" stroke="#eb6c36" stroke-width="1.5"/>
+        <text x="136" y="31" fill="#4f5d75" font-size="10" font-family="'Geist','Noto Sans SC',sans-serif">焦点:assembly 主线管线</text>
+        <rect x="290" y="21" width="12" height="12" rx="2" fill="rgba(45,49,66,0.16)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
+        <text x="310" y="31" fill="#4f5d75" font-size="10" font-family="'Geist','Noto Sans SC',sans-serif">对比度越强,体量越大</text>
+        <circle cx="500" cy="27" r="5" fill="#2d3142"/>
+        <text x="514" y="31" fill="#4f5d75" font-size="10" font-family="'Geist','Noto Sans SC',sans-serif">agents/(10 角色)· 其余 8%</text>
+        <text x="956" y="31" fill="#4f5d75" font-size="8" text-anchor="end" font-family="'Geist Mono',monospace">AREA = LOC · src/ 估算占比 · 部分四舍五入,总和可能不齐</text>
+        <rect x="0" y="0" width="1000" height="64" fill="#f5f5f5" opacity="0"/>
+      </svg>
+    </div>
+
+    <footer>openBIMAgent · treemap — AREA = LOC;占比按各模块源码行数估算</footer>
+  </div>
+</body>
+</html>

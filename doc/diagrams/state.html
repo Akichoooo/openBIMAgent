@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Session 生命周期状态机 — checkpoint / resume</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600&family=Noto+Serif:ital@0;1&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --paper: #f5f5f5; --ink: #2d3142; --muted: #4f5d75; --soft: #7a8399;
+      --rule: rgba(45,49,66,0.12); --accent: #eb6c36; --accent-tint: rgba(235,108,54,0.08);
+      --sans: 'Geist', 'Noto Sans SC', system-ui, sans-serif;
+      --serif: 'Instrument Serif', 'Noto Serif', serif;
+      --mono: 'Geist Mono', 'Noto Sans SC', ui-monospace, monospace;
+    }
+    body { font-family: var(--sans); background: var(--paper); color: var(--ink);
+      min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 3rem 2rem; }
+    .frame { max-width: 1540px; width: 100%; }
+    .eyebrow { font-family: var(--mono); font-size: 0.66rem; font-weight: 500;
+      letter-spacing: 0.18em; text-transform: uppercase; color: var(--muted); margin-bottom: 0.5rem; }
+    h1 { font-family: var(--serif); font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem);
+      font-weight: 400; letter-spacing: -0.02em; line-height: 1.15; margin-bottom: 1.5rem; }
+    .insight { font-family: var(--serif); font-style: italic; font-size: 15px;
+      color: var(--muted); margin-top: 1.25rem; max-width: 70ch; line-height: 1.5; }
+    svg { width: 100%; min-width: 1100px; display: block; }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">State Machine · openBIMAgent · session/ JSONL 事件树</p>
+    <h1>一次 run 的生命周期 — schema gate、vision loop 与 checkpoint 恢复</h1>
+
+    <svg viewBox="0 0 1520 980" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="state-title state-desc">
+      <title id="state-title">openBIMAgent 会话状态机</title>
+      <desc id="state-desc">状态机展示一次 run 从启动、澄清、规划、schema 门禁、编排(≤4 并发)、视觉迭代环、领域门禁到提交 ArtifactManifest 的全部状态,包含等待审批的暂停态与从 /tree fork checkpoint 恢复的路径。</desc>
+      <defs>
+        <marker id="st-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+        <marker id="st-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#eb6c36"/></marker>
+      </defs>
+      <rect width="100%" height="100%" fill="#f5f5f5"/>
+
+      <!-- ===== transitions (before states) ===== -->
+      <g fill="none" stroke="#4f5d75" stroke-width="1">
+        <!-- start → run started -->
+        <line x1="76" y1="140" x2="132" y2="140" marker-end="url(#st-arrow)"/>
+        <!-- run started → clarify done -->
+        <line x1="240" y1="168" x2="240" y2="228" marker-end="url(#st-arrow)"/>
+        <!-- clarify → planning -->
+        <line x1="240" y1="304" x2="240" y2="364" marker-end="url(#st-arrow)"/>
+        <!-- planning → schema gate -->
+        <line x1="240" y1="440" x2="240" y2="500" marker-end="url(#st-arrow)"/>
+        <!-- schema gate → orchestrating (pass) -->
+        <line x1="336" y1="528" x2="468" y2="528" marker-end="url(#st-arrow)"/>
+        <!-- schema gate → failed (fail) -->
+        <line x1="336" y1="556" x2="468" y2="556" marker-end="url(#st-arrow)" stroke-dasharray="5,4"/>
+        <!-- orchestrating → vision loop -->
+        <line x1="556" y1="560" x2="556" y2="604" marker-end="url(#st-arrow)"/>
+        <!-- vision loop self iterating -->
+        <path d="M 632 648 L 672 648 Q 680 648 680 656 L 680 668 Q 680 676 672 676 L 640 676" marker-end="url(#st-arrow)"/>
+        <!-- vision loop → domain gate -->
+        <line x1="660" y1="648" x2="768" y2="648" marker-end="url(#st-arrow)"/>
+        <!-- domain gate → delivering -->
+        <line x1="868" y1="648" x2="976" y2="648" marker-end="url(#st-arrow)"/>
+        <!-- delivering → committed (headline) -->
+        <line x1="1072" y1="676" x2="1172" y2="676" stroke="#eb6c36" stroke-width="1.2" marker-end="url(#st-arrow-accent)"/>
+        <!-- vision loop → paused (approval pending) -->
+        <line x1="600" y1="680" x2="600" y2="724" marker-end="url(#st-arrow)"/>
+        <!-- paused → orchestrating (resume) -->
+        <line x1="532" y1="756" x2="556" y2="756" marker-end="url(#st-arrow)" style="display:none"/>
+        <path d="M 528 752 L 504 752 L 504 620 Q 504 612 512 612 L 528 612" marker-end="url(#st-arrow)"/>
+        <!-- paused → failed (rejected) -->
+        <line x1="632" y1="756" x2="700" y2="756" stroke-dasharray="5,4" marker-end="url(#st-arrow)"/>
+        <line x1="700" y1="756" x2="700" y2="804" stroke-dasharray="5,4" marker-end="url(#st-arrow)" style="display:none"/>
+        <line x1="668" y1="752" x2="668" y2="812" stroke-dasharray="5,4" marker-end="url(#st-arrow)" style="display:none"/>
+        <!-- orchestrating → paused on gate -->
+        <line x1="556" y1="500" x2="600" y2="500" style="display:none"/>
+        <!-- delivering → failed -->
+        <path d="M 1052 712 L 1052 792 Q 1052 800 1044 800 L 736 800" stroke-dasharray="5,4" marker-end="url(#st-arrow)" style="display:none"/>
+        <line x1="1060" y1="712" x2="1060" y2="796" stroke-dasharray="5,4" marker-end="url(#st-arrow)" style="display:none"/>
+      </g>
+
+      <!-- ===== states ===== -->
+      <g font-family="'Geist', 'Noto Sans SC', sans-serif" text-anchor="middle">
+        <!-- start dot -->
+        <circle cx="62" cy="140" r="6" fill="#2d3142"/>
+
+        <!-- run started -->
+        <rect x="132" y="112" width="216" height="56" rx="8" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <text x="240" y="135" font-size="12" font-weight="600" fill="#2d3142">run started</text>
+        <text x="240" y="153" font-size="9" fill="#4f5d75" font-family="'Geist Mono', monospace">cli.py run_pipeline()</text>
+
+        <!-- clarify done -->
+        <rect x="132" y="228" width="216" height="76" rx="8" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <text x="240" y="254" font-size="12" font-weight="600" fill="#2d3142">clarify done</text>
+        <text x="240" y="272" font-size="9" fill="#4f5d75" font-family="'Geist Mono', monospace">slots 齐备 · Playbook 锚定</text>
+        <text x="240" y="290" font-size="9" fill="#7a8399" font-family="'Geist Mono', monospace">event: clarify.completed</text>
+
+        <!-- planning -->
+        <rect x="132" y="364" width="216" height="76" rx="8" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <text x="240" y="390" font-size="12" font-weight="600" fill="#2d3142">planning</text>
+        <text x="240" y="408" font-size="9" fill="#4f5d75" font-family="'Geist Mono', monospace">Scene Graph IR + PLAN/TODO.md</text>
+        <text x="240" y="426" font-size="9" fill="#7a8399" font-family="'Geist Mono', monospace">planner/ · 语义层输出</text>
+
+        <!-- schema gate -->
+        <rect x="132" y="500" width="204" height="76" rx="8" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <text x="234" y="526" font-size="12" font-weight="600" fill="#2d3142">schema gate</text>
+        <text x="234" y="544" font-size="9" fill="#4f5d75" font-family="'Geist Mono', monospace">schemas/ JSON Schema 校验</text>
+        <text x="234" y="562" font-size="9" fill="#7a8399" font-family="'Geist Mono', monospace">pass | fail</text>
+
+        <!-- orchestrating -->
+        <rect x="468" y="496" width="220" height="88" rx="8" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <text x="578" y="522" font-size="12" font-weight="600" fill="#2d3142">orchestrating</text>
+        <text x="578" y="540" font-size="9" fill="#4f5d75" font-family="'Geist Mono', monospace">orchestrator/ ≤4 并发子代理</text>
+        <text x="578" y="558" font-size="9" fill="#4f5d75" font-family="'Geist Mono', monospace">agents/ 10 角色 · IPC envelope</text>
+        <text x="578" y="576" font-size="9" fill="#7a8399" font-family="'Geist Mono', monospace">batch_executor 审批门</text>
+
+        <!-- vision loop -->
+        <rect x="540" y="604" width="120" height="80" rx="8" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <text x="600" y="632" font-size="12" font-weight="600" fill="#2d3142">vision loop</text>
+        <text x="600" y="650" font-size="9" fill="#4f5d75" font-family="'Geist Mono', monospace">SCAD→render</text>
+        <text x="600" y="666" font-size="9" fill="#7a8399" font-family="'Geist Mono', monospace">VLMCritic</text>
+
+        <!-- iterating label handled in transition group -->
+
+        <!-- domain gate -->
+        <rect x="768" y="604" width="200" height="88" rx="8" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <text x="868" y="630" font-size="12" font-weight="600" fill="#2d3142">domain gate</text>
+        <text x="868" y="648" font-size="9" fill="#4f5d75" font-family="'Geist Mono', monospace">utility/ 求解器 RuleEvidence</text>
+        <text x="868" y="666" font-size="9" fill="#4f5d75" font-family="'Geist Mono', monospace">gravity·network·hydraulic·route</text>
+        <text x="868" y="684" font-size="9" fill="#7a8399" font-family="'Geist Mono', monospace">domain_packs/ 纵深校验</text>
+
+        <!-- delivering -->
+        <rect x="976" y="604" width="192" height="88" rx="8" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <text x="1072" y="630" font-size="12" font-weight="600" fill="#2d3142">delivering</text>
+        <text x="1072" y="648" font-size="9" fill="#4f5d75" font-family="'Geist Mono', monospace">deliver/ IFC + IDS</text>
+        <text x="1072" y="666" font-size="9" fill="#4f5d75" font-family="'Geist Mono', monospace">deliver gate 验签</text>
+        <text x="1072" y="684" font-size="9" fill="#7a8399" font-family="'Geist Mono', monospace">artifact-as-protocol</text>
+
+        <!-- committed (focal terminal) -->
+        <rect x="1172" y="632" width="240" height="88" rx="8" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1.2"/>
+        <text x="1292" y="658" font-size="12" font-weight="600" fill="#2d3142">committed</text>
+        <text x="1292" y="676" font-size="9" fill="#4f5d75" font-family="'Geist Mono', monospace">ArtifactManifest 已提交</text>
+        <text x="1292" y="694" font-size="9" fill="#4f5d75" font-family="'Geist Mono', monospace">event: artifact.committed</text>
+        <text x="1292" y="712" font-size="9" fill="#7a8399" font-family="'Geist Mono', monospace">终态 ✓</text>
+
+        <!-- paused / approval pending (accent) -->
+        <rect x="532" y="724" width="232" height="88" rx="8" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1.2"/>
+        <text x="648" y="750" font-size="12" font-weight="600" fill="#2d3142">paused · 审批中</text>
+        <text x="648" y="768" font-size="9" fill="#4f5d75" font-family="'Geist Mono', monospace">approval.pending</text>
+        <text x="648" y="786" font-size="9" fill="#4f5d75" font-family="'Geist Mono', monospace">control-write approve 等待</text>
+        <text x="648" y="804" font-size="9" fill="#7a8399" font-family="'Geist Mono', monospace">idempotency-key 幂等</text>
+
+        <!-- failed terminal -->
+        <rect x="756" y="780" width="180" height="72" rx="8" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+        <circle cx="912" cy="816" r="8" fill="none" stroke="#4f5d75" stroke-width="1"/>
+        <circle cx="912" cy="816" r="5" fill="#2d3142"/>
+        <text x="846" y="806" font-size="12" font-weight="600" fill="#2d3142">failed</text>
+        <text x="846" y="824" font-size="9" fill="#4f5d75" font-family="'Geist Mono', monospace">event: run.failed</text>
+        <text x="846" y="842" font-size="9" fill="#7a8399" font-family="'Geist Mono', monospace">schema fail / 审批拒绝</text>
+
+        <!-- resumed (focal) -->
+        <rect x="184" y="804" width="216" height="76" rx="8" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1.2"/>
+        <text x="292" y="830" font-size="12" font-weight="600" fill="#2d3142">resumed</text>
+        <text x="292" y="848" font-size="9" fill="#4f5d75" font-family="'Geist Mono', monospace">/tree fork → checkpoint</text>
+        <text x="292" y="866" font-size="9" fill="#7a8399" font-family="'Geist Mono', monospace">重放 JSONL 事件树续跑</text>
+
+        <!-- start label -->
+        <text x="62" y="122" font-size="9" fill="#7a8399" font-family="'Geist Mono', monospace" text-anchor="middle">start</text>
+      </g>
+
+      <!-- ===== transition labels ===== -->
+      <g font-family="'Geist Mono', 'Noto Sans SC', monospace" font-size="9" fill="#4f5d75">
+        <g><rect x="248" y="184" width="196" height="14" rx="2" fill="#f5f5f5"/>
+          <text x="256" y="195">clarify.completed</text></g>
+        <g><rect x="248" y="320" width="188" height="14" rx="2" fill="#f5f5f5"/>
+          <text x="256" y="331">slots 齐备</text></g>
+        <g><rect x="248" y="456" width="188" height="14" rx="2" fill="#f5f5f5"/>
+          <text x="256" y="467">plan.issued</text></g>
+        <g><rect x="348" y="504" width="112" height="14" rx="2" fill="#f5f5f5"/>
+          <text x="356" y="515">[pass]</text></g>
+        <g><rect x="348" y="560" width="112" height="14" rx="2" fill="#f5f5f5"/>
+          <text x="356" y="571">[fail]</text></g>
+        <g><rect x="576" y="540" width="112" height="14" rx="2" fill="#f5f5f5" transform="translate(24,-36)"/>
+          <text x="608" y="515">子任务分派</text></g>
+        <g><rect x="648" y="624" width="112" height="14" rx="2" fill="#f5f5f5"/>
+          <text x="656" y="635">score≥0.8</text></g>
+        <g><rect x="848" y="620" width="108" height="14" rx="2" fill="#f5f5f5"/>
+          <text x="856" y="631">[evidence ok]</text></g>
+        <g><rect x="1052" y="620" width="112" height="14" rx="2" fill="#f5f5f5"/>
+          <text x="1060" y="631">[gate 通过]</text></g>
+        <g><rect x="616" y="686" width="176" height="14" rx="2" fill="#f5f5f5"/>
+          <text x="624" y="697">score&lt;0.8 → 请求审批</text></g>
+        <g><rect x="336" y="700" width="188" height="14" rx="2" fill="#f5f5f5"/>
+          <text x="344" y="711">approve → 重入编排</text></g>
+        <g><rect x="604" y="788" width="140" height="14" rx="2" fill="#f5f5f5"/>
+          <text x="612" y="799">[审批拒绝]</text></g>
+        <g><rect x="252" y="768" width="196" height="14" rx="2" fill="#f5f5f5"/>
+          <text x="260" y="779">/tree fork checkpoint</text></g>
+        <g><rect x="120" y="704" width="212" height="14" rx="2" fill="#f5f5f5"/>
+          <text x="128" y="715">iterating [score&lt;0.8 重试]</text></g>
+      </g>
+
+      <!-- ===== legend ===== -->
+      <line x1="40" y1="908" x2="1480" y2="908" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <text x="40" y="928" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">LEGEND</text>
+      <g font-family="'Geist Mono', 'Noto Sans SC', monospace" font-size="9" fill="#4f5d75">
+        <circle cx="150" cy="925" r="6" fill="#2d3142"/>
+        <text x="164" y="928">start</text>
+        <circle cx="240" cy="925" r="8" fill="none" stroke="#4f5d75"/><circle cx="240" cy="925" r="5" fill="#2d3142"/>
+        <text x="256" y="928">终态</text>
+        <rect x="330" y="916" width="36" height="18" rx="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36"/>
+        <text x="376" y="928">accent: 审批 / 恢复 / 提交焦点</text>
+        <line x1="620" y1="925" x2="660" y2="925" stroke="#eb6c36" stroke-width="1.2" marker-end="url(#st-arrow-accent)"/>
+        <text x="670" y="928">headline 提交转移</text>
+        <line x1="880" y1="925" x2="920" y2="925" stroke="#4f5d75" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#st-arrow)"/>
+        <text x="930" y="928">失败路径</text>
+        <text x="1100" y="928">转移标签 = 事件 [守卫]</text>
+      </g>
+    </svg>
+
+    <p class="insight">关键洞察:每次进入 paused 都先落 checkpoint 事件再请求审批,恢复时经 /tree fork 复制事件树分支续跑——所以同一 run 可多分支试错, ArtifactManifest 只认 deliver gate 验签通过的提交分支。</p>
+  </div>
+</body>
+</html>

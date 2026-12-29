@@ -1,0 +1,379 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>openBIMAgent 结构方案 v2（画布为王 / 左对话 / 任务聚焦）</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --bg:#F7F8FA; --panel:#FFFFFF; --panel-2:#F1F3F6; --border:#E2E5EA; --text:#1B2330; --muted:#5B6675;
+  --accent:#4F6BFF; --accent-soft:rgba(79,107,255,.10); --accent-text:#fff;
+  --ok:#059669; --warn:#D97706; --danger:#DC2626;
+  --radius:8px; --shadow:0 10px 30px -10px rgba(20,28,45,.22),0 2px 6px rgba(20,28,45,.06);
+  --font:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif; --mono:ui-monospace,Consolas,"Courier New",monospace;
+}
+[data-mode="dark"]{
+  --bg:#10141A; --panel:#161B22; --panel-2:#1D242D; --border:#283040; --text:#E8ECF2; --muted:#93A0B2;
+  --accent:#6E8BFF; --accent-soft:rgba(110,139,255,.16); --accent-text:#0B1020;
+  --ok:#34D399; --warn:#FBBF24; --danger:#F87171;
+  --shadow:0 12px 34px -10px rgba(0,0,0,.6),0 2px 6px rgba(0,0,0,.4);
+}
+body{font-family:var(--font);font-size:13px;line-height:1.5;overflow:hidden;background:#0B0D10}
+
+.switcher{height:52px;background:#0B0D10;color:#E6EDF3;display:flex;align-items:center;gap:16px;padding:0 14px;border-bottom:1px solid #1E232B}
+.switcher .lab{font-size:11px;color:#8B98A8;margin-right:4px}
+.switcher button{background:#161B22;color:#C9D4E0;border:1px solid #2A323D;border-radius:6px;padding:5px 10px;font-size:12px;cursor:pointer;font-family:inherit}
+.switcher button.on{background:#4F6BFF;border-color:#4F6BFF;color:#fff}
+.switcher .spec{margin-left:auto;font-size:11px;color:#8B98A8;text-align:right;max-width:640px;line-height:1.35}
+
+.app{height:calc(100vh - 52px);background:var(--bg);color:var(--text);position:relative;overflow:hidden}
+.grow{flex:1}
+
+/* ---------- 通用部件 ---------- */
+.pill{display:inline-flex;align-items:center;gap:6px;background:var(--panel);border:1px solid var(--border);border-radius:999px;padding:5px 12px;font-size:12px;box-shadow:var(--shadow)}
+.pill b{font-weight:600}
+.pill .car{color:var(--muted);font-size:10px}
+.seg{display:inline-flex;background:var(--panel);border:1px solid var(--border);border-radius:999px;padding:3px;box-shadow:var(--shadow)}
+.seg span{font-size:12px;padding:4px 12px;border-radius:999px;color:var(--muted);cursor:pointer;white-space:nowrap}
+.seg span.on{background:var(--accent);color:var(--accent-text);font-weight:600}
+.icons{display:inline-flex;gap:4px;background:var(--panel);border:1px solid var(--border);border-radius:999px;padding:4px 8px;box-shadow:var(--shadow)}
+.icons span{font-size:11px;color:var(--muted);padding:3px 6px;border-radius:999px;cursor:pointer;white-space:nowrap}
+.icons span:hover{background:var(--accent-soft);color:var(--accent)}
+.btn{font-size:11px;padding:5px 10px;border-radius:var(--radius);border:1px solid var(--border);background:var(--panel-2);color:var(--text);cursor:pointer;white-space:nowrap}
+.btn.primary{background:var(--accent);color:var(--accent-text);border-color:var(--accent)}
+.btn.ghost{background:transparent;color:var(--muted)}
+.cap{font-size:11px;padding:3px 9px;border-radius:999px;background:var(--accent-soft);color:var(--accent);white-space:nowrap}
+
+/* ---------- 画布 ---------- */
+.canvas{position:relative;background:var(--bg);min-width:0;min-height:0;display:flex;flex-direction:column}
+.tabs{display:flex;align-items:center;gap:2px;padding:6px 10px;border-bottom:1px solid var(--border);background:var(--panel);white-space:nowrap;overflow-x:auto}
+.tab{font-size:12px;padding:4px 10px;border-radius:var(--radius);color:var(--muted);cursor:pointer}
+.tab.on{background:var(--panel-2);color:var(--text);font-weight:600;border:1px solid var(--border)}
+.view{flex:1;min-height:0;display:none;position:relative;overflow:auto}
+.view.on{display:block}
+.scene{width:100%;height:100%;display:block}
+.hudchip{position:absolute;left:14px;top:14px;font-size:11px;background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:4px 8px;color:var(--muted)}
+.legend{position:absolute;left:14px;bottom:14px;font-size:11px;color:var(--muted);background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:4px 8px}
+
+/* 复核与导出 */
+.steps{display:flex;gap:6px;padding:10px 12px;border-bottom:1px solid var(--border);background:var(--panel)}
+.stp{font-size:11px;padding:4px 10px;border-radius:999px;border:1px solid var(--border);color:var(--muted);white-space:nowrap}
+.stp.on{background:var(--accent);color:var(--accent-text);border-color:var(--accent)}
+.stp.done{color:var(--ok);border-color:var(--ok)}
+.rv{display:flex;flex-direction:column;gap:12px;padding:12px}
+.rv h4{font-size:12px;margin:0 0 6px}
+.tblwrap{overflow-x:auto;border:1px solid var(--border);border-radius:var(--radius);background:var(--panel)}
+table.grid{width:100%;border-collapse:collapse;font-size:11px}
+table.grid th{text-align:left;color:var(--muted);font-weight:500;padding:5px 8px;border-bottom:1px solid var(--border);white-space:nowrap}
+table.grid td{padding:4px 8px;border-bottom:1px solid var(--border);font-family:var(--mono);white-space:nowrap}
+table.grid tr:last-child td{border-bottom:none}
+table.grid td.txt{font-family:var(--font)}
+.rv-cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.card{border:1px solid var(--border);border-radius:var(--radius);background:var(--panel);padding:10px}
+.issue{border:1px solid var(--border);border-left-width:3px;border-radius:var(--radius);padding:6px 8px;margin-bottom:6px;font-size:11px}
+.issue.fail{border-left-color:var(--danger)} .issue.warn{border-left-color:var(--warn)}
+.issue span{display:block;color:var(--muted);font-size:10px;margin-top:2px}
+.thumbs{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+.th{height:52px;border:1px solid var(--border);border-radius:var(--radius);background:var(--panel-2);display:flex;align-items:center;justify-content:center;font-size:10px;color:var(--muted)}
+.note{font-size:10px;color:var(--muted);margin-top:6px}
+.rv-actions{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
+
+/* 底部 Dock */
+.dock{border-top:1px solid var(--border);background:var(--panel)}
+.d-head{display:flex;align-items:center;gap:4px;padding:4px 10px}
+.d-tab{font-size:11px;padding:3px 8px;border-radius:var(--radius);color:var(--muted);cursor:pointer}
+.d-tab.on{background:var(--panel-2);color:var(--text);border:1px solid var(--border)}
+.d-body{height:74px;overflow:auto;padding:6px 12px;font-family:var(--mono);font-size:11px;color:var(--muted)}
+
+/* ---------- 对话面板 ---------- */
+.agent{display:flex;flex-direction:column;min-height:0;background:var(--panel);border:1px solid var(--border)}
+.a-head{display:flex;align-items:center;gap:8px;padding:9px 12px;border-bottom:1px solid var(--border);font-size:12px}
+.tag{font-size:10px;font-family:var(--mono);color:var(--muted);border:1px solid var(--border);border-radius:4px;padding:1px 5px}
+.ib{font-size:11px;color:var(--muted);padding:3px 6px;border-radius:var(--radius);cursor:pointer;white-space:nowrap}
+.ib:hover{background:var(--accent-soft);color:var(--accent)}
+.thread{flex:1;min-height:0;overflow:auto;padding:12px;display:flex;flex-direction:column;gap:10px}
+.msg{max-width:86%;font-size:12px;padding:8px 10px;border-radius:var(--radius);border:1px solid var(--border)}
+.msg.user{align-self:flex-end;background:var(--accent-soft);border-color:transparent}
+.msg.bot{align-self:flex-start;background:var(--panel-2)}
+.tool{border:1px solid var(--border);border-radius:var(--radius);padding:6px 9px;font-family:var(--mono);font-size:11px;background:var(--panel-2)}
+.tool .st{float:right;color:var(--ok)}
+.tool-sub{color:var(--muted);font-size:10px;margin-top:2px}
+.gate{border:1px solid var(--warn);border-radius:var(--radius);padding:8px 10px;font-size:11px;background:var(--panel-2)}
+.gate b{display:block;margin-bottom:3px}
+.gate-btns{display:flex;gap:6px;margin-top:6px}
+.composer{margin:10px;border:1px solid var(--border);border-radius:12px;background:var(--panel-2);padding:8px}
+.c-input{font-size:12px;color:var(--muted);min-height:32px}
+.c-bar{display:flex;align-items:center;gap:5px;padding-top:6px;border-top:1px solid var(--border)}
+.chip2{font-size:10px;color:var(--muted);border:1px solid var(--border);border-radius:999px;padding:2px 8px;white-space:nowrap}
+.send{width:22px;height:22px;border-radius:999px;background:var(--accent);color:var(--accent-text);display:flex;align-items:center;justify-content:center;font-size:11px;flex:none}
+
+/* 会话下拉浮层（三种方案共用） */
+.sessmenu{position:absolute;z-index:30;width:260px;background:var(--panel);border:1px solid var(--border);border-radius:12px;box-shadow:var(--shadow);padding:8px;display:none}
+.sessmenu.open{display:block}
+.sessmenu .h{font-size:11px;color:var(--muted);padding:2px 6px 6px}
+.sessmenu .it{display:flex;justify-content:space-between;align-items:center;padding:6px 8px;border-radius:var(--radius);font-size:12px;cursor:pointer}
+.sessmenu .it.on{background:var(--accent-soft);color:var(--accent);font-weight:600}
+.sessmenu .it span{font-size:10px;color:var(--muted)}
+
+/* ================= 方案 D：画布为王（全屏画布 + 浮动面板） ================= */
+[data-layout="D"] .topbar,[data-layout="D"] .taskbar{display:none}
+[data-layout="D"] .canvas{position:absolute;inset:0}
+[data-layout="D"] .tabs{position:absolute;left:50%;top:14px;transform:translateX(-50%);border:1px solid var(--border);border-radius:999px;padding:3px;box-shadow:var(--shadow);background:var(--panel);z-index:10}
+[data-layout="D"] .tab{border-radius:999px;border:none}
+[data-layout="D"] .tab.on{background:var(--accent);color:var(--accent-text)}
+[data-layout="D"] .dock{position:absolute;left:14px;bottom:14px;width:420px;border:1px solid var(--border);border-radius:12px;box-shadow:var(--shadow);overflow:hidden;z-index:10}
+[data-layout="D"] .d-body{height:56px}
+[data-layout="D"] .float-tl{position:absolute;left:14px;top:14px;display:flex;gap:8px;align-items:center;z-index:20}
+[data-layout="D"] .float-tr{position:absolute;right:14px;top:14px;display:flex;gap:8px;align-items:center;z-index:20}
+[data-layout="D"] .agent{position:absolute;right:14px;top:58px;bottom:14px;width:372px;border-radius:14px;box-shadow:var(--shadow);z-index:15}
+[data-layout="D"] .hudchip{top:62px}
+[data-layout="D"] .legend{left:14px;bottom:128px}
+[data-layout="D"] .view{padding-right:400px}
+[data-layout="D"] .sessmenu{left:14px;top:52px}
+
+/* ================= 方案 E：左对话 + 右画布 ================= */
+[data-layout="E"] .app{display:grid;grid-template-columns:380px 1fr;grid-template-rows:44px 1fr;grid-template-areas:"top top" "agent stage"}
+[data-layout="E"] .taskbar,[data-layout="E"] .float-tl,[data-layout="E"] .float-tr{display:none}
+[data-layout="E"] .topbar{grid-area:top;display:flex;align-items:center;gap:10px;padding:0 12px;background:var(--panel);border-bottom:1px solid var(--border)}
+[data-layout="E"] .agent{grid-area:agent;border-radius:0;border-width:0 1px 0 0}
+[data-layout="E"] .canvas{grid-area:stage}
+[data-layout="E"] .sessmenu{left:120px;top:40px}
+
+/* ================= 方案 F：任务聚焦（步骤条驱动） ================= */
+[data-layout="F"] .app{display:grid;grid-template-rows:56px 1fr;grid-template-areas:"taskbar" "stage"}
+[data-layout="F"] .topbar,[data-layout="F"] .float-tl,[data-layout="F"] .float-tr{display:none}
+[data-layout="F"] .taskbar{grid-area:taskbar;display:flex;align-items:center;gap:12px;padding:0 14px;background:var(--panel);border-bottom:1px solid var(--border)}
+[data-layout="F"] .canvas{grid-area:stage}
+[data-layout="F"] .agent{position:absolute;right:16px;bottom:16px;width:330px;border-radius:14px;box-shadow:var(--shadow);z-index:15}
+[data-layout="F"] .agent .thread{max-height:none;padding:10px}
+[data-layout="F"] .agent .thread .msg.user,[data-layout="F"] .agent .thread .tool,[data-layout="F"] .agent .thread .gate{display:none}
+[data-layout="F"] .view{padding-right:350px}
+[data-layout="F"] .dock{position:absolute;left:16px;bottom:16px;width:400px;border:1px solid var(--border);border-radius:12px;box-shadow:var(--shadow);overflow:hidden;z-index:10}
+[data-layout="F"] .d-body{height:52px}
+[data-layout="F"] .legend{left:16px;bottom:128px}
+[data-layout="F"] .sessmenu{right:14px;top:50px}
+
+/* 任务步骤条（F） */
+.tsteps{display:flex;align-items:center;gap:8px}
+.tstep{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);white-space:nowrap}
+.tstep .n{width:18px;height:18px;border-radius:999px;border:1px solid var(--border);display:flex;align-items:center;justify-content:center;font-size:10px}
+.tstep.on{color:var(--text);font-weight:600}
+.tstep.on .n{background:var(--accent);color:var(--accent-text);border-color:var(--accent)}
+.tstep.done .n{color:var(--ok);border-color:var(--ok)}
+.tarrow{color:var(--border)}
+.tstatus{font-size:11px;color:var(--muted);font-family:var(--mono);white-space:nowrap}
+</style>
+</head>
+<body data-layout="D" data-mode="light">
+
+<div class="switcher">
+  <span class="lab">结构</span>
+  <button data-set-layout="D" class="on">D 画布为王</button>
+  <button data-set-layout="E">E 左对话右画布</button>
+  <button data-set-layout="F">F 任务聚焦</button>
+  <span class="lab" style="margin-left:10px">明暗</span>
+  <button data-set-mode="light" class="on">浅</button>
+  <button data-set-mode="dark">深</button>
+  <div class="spec" id="spec"></div>
+</div>
+
+<div class="app">
+
+  <!-- D 的浮动左上：工作区 + 会话下拉（会话列表不再常驻） -->
+  <div class="float-tl">
+    <span class="pill" id="wsPill"><b>openBIMAgent</b><span class="car">▾</span></span>
+    <span class="pill"><b>市政综合管网规划</b><span class="car">▾</span></span>
+    <span class="cap">Plan 规划</span>
+  </div>
+  <!-- D 的浮动右上：工具与设置 -->
+  <div class="float-tr">
+    <span class="icons"><span>网格</span><span>垂直×1</span><span>适配</span><span>全屏</span></span>
+    <span class="icons"><span>主题</span><span>设置</span></span>
+  </div>
+
+  <!-- E 的顶栏 -->
+  <header class="topbar">
+    <span style="font-size:13px;color:var(--muted)">open<b style="color:var(--text)">BIM</b> Agent</span>
+    <span class="pill" id="wsPill2" style="box-shadow:none;padding:3px 10px"><b>openBIMAgent</b><span class="car">▾</span></span>
+    <span class="pill" style="box-shadow:none;padding:3px 10px"><b>市政综合管网规划</b><span class="car">▾</span></span>
+    <span class="cap">Plan 规划</span>
+    <span class="cap">市政给排水 · GB 50289</span>
+    <div class="grow"></div>
+    <span class="pill" style="box-shadow:none;padding:3px 12px;color:var(--muted);font-size:11px">⌘K 搜索命令 / 会话 / 设置</span>
+    <span class="ib">主题</span><span class="ib">设置</span>
+  </header>
+
+  <!-- F 的任务条 -->
+  <header class="taskbar">
+    <div class="tsteps">
+      <span class="tstep done"><span class="n">1</span>需求</span><span class="tarrow">›</span>
+      <span class="tstep done"><span class="n">2</span>求解</span><span class="tarrow">›</span>
+      <span class="tstep on"><span class="n">3</span>复核</span><span class="tarrow">›</span>
+      <span class="tstep"><span class="n">4</span>导出</span>
+    </div>
+    <span class="tstatus">版本 7 · 3 段实体 · 2 处碰撞已自愈 · 待人工复核</span>
+    <div class="grow"></div>
+    <span class="pill" style="box-shadow:none;padding:3px 10px"><b>openBIMAgent</b><span class="car">▾</span></span>
+    <span class="pill" style="box-shadow:none;padding:3px 10px"><b>市政综合管网规划</b><span class="car">▾</span></span>
+    <span class="ib">主题</span><span class="ib">设置</span>
+  </header>
+
+  <!-- 画布（三种方案共用，位置由布局决定） -->
+  <main class="canvas">
+    <div class="tabs">
+      <span class="tab on" data-view="v3d">3D 视口</span>
+      <span class="tab" data-view="plan">2D 平面</span>
+      <span class="tab" data-view="prof">纵断面</span>
+      <span class="tab" data-view="trace">证据轨迹</span>
+      <span class="tab" data-view="review">复核与导出</span>
+    </div>
+
+    <div class="view on" id="v3d">
+      <svg class="scene" viewBox="0 0 900 420" preserveAspectRatio="xMidYMid meet">
+        <defs><pattern id="g" width="30" height="30" patternUnits="userSpaceOnUse"><path d="M30 0H0V30" fill="none" stroke="var(--border)" stroke-width="1"/></pattern></defs>
+        <rect x="-200" y="-200" width="1400" height="900" fill="url(#g)"/>
+        <polyline points="150,300 330,200 540,250 760,150" fill="none" stroke="var(--accent)" stroke-width="9" stroke-linecap="round" opacity=".85"/>
+        <polyline points="330,200 430,330" fill="none" stroke="var(--accent)" stroke-width="6" stroke-linecap="round" opacity=".55"/>
+        <g fill="var(--panel)" stroke="var(--text)" stroke-width="2.5">
+          <circle cx="150" cy="300" r="11"/><circle cx="330" cy="200" r="11"/><circle cx="540" cy="250" r="11"/><circle cx="760" cy="150" r="11"/><circle cx="430" cy="330" r="11"/>
+        </g>
+        <g font-family="ui-monospace,Consolas,monospace" font-size="13" fill="var(--muted)">
+          <text x="162" y="330">MH-1</text><text x="342" y="186">MH-2</text><text x="552" y="278">MH-3</text><text x="770" y="138">MH-4</text><text x="442" y="356">MH-5</text>
+          <text x="215" y="232">P-1 DN400</text><text x="420" y="215">P-2 DN400</text><text x="630" y="188">P-3 DN300</text>
+        </g>
+      </svg>
+      <div class="hudchip">5 个井位 · 4 段实体 · 0 段参考线 · 2 个障碍物</div>
+      <div class="legend">拖动旋转 · 滚轮缩放 · 井位为示意标记</div>
+    </div>
+
+    <div class="view" id="plan">
+      <svg class="scene" viewBox="0 0 900 420" preserveAspectRatio="xMidYMid meet">
+        <polyline points="150,300 330,200 540,250 760,150" fill="none" stroke="var(--accent)" stroke-width="5"/>
+        <rect x="430" y="90" width="150" height="90" fill="none" stroke="var(--warn)" stroke-width="2" stroke-dasharray="6 4"/>
+        <text x="438" y="82" font-size="12" fill="var(--warn)" font-family="ui-monospace,Consolas,monospace">building-1 包围盒</text>
+        <g fill="var(--text)"><circle cx="150" cy="300" r="6"/><circle cx="330" cy="200" r="6"/><circle cx="540" cy="250" r="6"/><circle cx="760" cy="150" r="6"/></g>
+      </svg>
+      <div class="hudchip">平面 X–Y 正投影 · 坐标单位 m</div>
+    </div>
+
+    <div class="view" id="prof">
+      <svg class="scene" viewBox="0 0 900 420" preserveAspectRatio="xMidYMid meet">
+        <polyline points="120,130 380,160 620,200 820,235" fill="none" stroke="var(--text)" stroke-width="2"/>
+        <polyline points="120,280 380,300 620,340 820,372" fill="none" stroke="var(--accent)" stroke-width="7"/>
+        <polyline points="120,288 380,308 620,348 820,380" fill="none" stroke="var(--ok)" stroke-width="2" stroke-dasharray="5 4"/>
+        <text x="130" y="118" font-size="12" fill="var(--muted)" font-family="ui-monospace,Consolas,monospace">地面线</text>
+        <text x="130" y="270" font-size="12" fill="var(--accent)" font-family="ui-monospace,Consolas,monospace">管顶</text>
+        <text x="130" y="312" font-size="12" fill="var(--ok)" font-family="ui-monospace,Consolas,monospace">内底</text>
+      </svg>
+      <div class="hudchip">X–高程正投影 · 垂直比例 ×1</div>
+    </div>
+
+    <div class="view" id="trace">
+      <div style="padding:16px;display:flex;flex-direction:column;gap:8px;max-width:640px">
+        <div class="tool">run_started <span class="st">10:42:03</span></div>
+        <div class="tool">solver_layout · 3 段实体 <span class="st">DONE</span><div class="tool-sub">4.2 s · 碰撞 2 处已自愈</div></div>
+        <div class="tool">critic_render · 视觉评审 <span class="st">DONE</span><div class="tool-sub">轴测/正视/俯视 · 2 条疑点</div></div>
+        <div class="tool">approval_requested · 导出 Vectorworks <span class="st" style="color:var(--warn)">PENDING</span></div>
+      </div>
+    </div>
+
+    <div class="view" id="review">
+      <div class="steps">
+        <span class="stp done">1 填条件</span><span class="stp done">2 检查</span><span class="stp on">3 复核</span><span class="stp">4 确认导出</span>
+      </div>
+      <div class="rv">
+        <div>
+          <h4>节点与标高</h4>
+          <div class="tblwrap"><table class="grid">
+            <tr><th>节点</th><th>类型</th><th>X (m)</th><th>Y (m)</th><th>地面 (m)</th><th>管底 (m)</th><th>锁</th></tr>
+            <tr><td>MH-1</td><td class="txt">检查井</td><td>0.00</td><td>0.00</td><td>12.40</td><td>10.90</td><td class="txt">已锁</td></tr>
+            <tr><td>MH-2</td><td class="txt">汇流节点</td><td>48.20</td><td>12.60</td><td>12.05</td><td>10.42</td><td class="txt">—</td></tr>
+            <tr><td>MH-3</td><td class="txt">检查井</td><td>96.80</td><td>4.10</td><td>11.70</td><td>9.98</td><td class="txt">—</td></tr>
+          </table></div>
+          <h4 style="margin-top:10px">管段与尺寸</h4>
+          <div class="tblwrap"><table class="grid">
+            <tr><th>管段</th><th>上游</th><th>下游</th><th>坡度</th><th>内径 (mm)</th><th>外径 (mm)</th><th>地表</th></tr>
+            <tr><td>P-1</td><td>MH-1</td><td>MH-2</td><td>0.0100</td><td>400</td><td>470</td><td class="txt">车行道</td></tr>
+            <tr><td>P-2</td><td>MH-2</td><td>MH-3</td><td>0.0091</td><td>400</td><td>470</td><td class="txt">人行道</td></tr>
+          </table></div>
+          <div class="rv-actions"><span class="btn primary">保存并检查</span><span class="btn">生成修复建议</span><span class="btn">视觉检查</span></div>
+        </div>
+        <div class="rv-cards">
+          <div class="card">
+            <h4>检查结果 · 版本 7</h4>
+            <div class="issue fail">需修正 · P-2 · 净距 0.90 m &lt; 1.50 m<span>MU-CLEAR-001 · 定位参数</span></div>
+            <div class="issue warn">待补充 · MH-3 · 连接区域半径未填</div>
+          </div>
+          <div class="card">
+            <h4>视觉检查</h4>
+            <div class="thumbs"><div class="th">轴测</div><div class="th">正视</div><div class="th">俯视</div></div>
+            <p class="note">已生成（版本 7）· 2 条可定位疑点</p>
+          </div>
+          <div class="card">
+            <h4>交付</h4>
+            <div class="rv-actions" style="margin-top:0"><span class="btn primary">确认版本 7</span><span class="btn">导出 Vectorworks</span><span class="btn ghost">Blender</span></div>
+            <p class="note">宿主 / IFC 生成 / IFC 检查 三层状态见展开项</p>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="dock">
+      <div class="d-head"><span class="d-tab on">输出</span><span class="d-tab">问题 2</span><div class="grow"></div><span class="d-tab">收起</span></div>
+      <div class="d-body">10:42:03 [SYS] run started<br>10:42:07 [SOLVE] 视觉评审 iter=1 得分=0.72<br>10:42:11 [TOOL] solver_layout ➔ ok · 3 段实体<br>10:42:12 [GATE] 发起审批 · export_vectorworks</div>
+    </div>
+  </main>
+
+  <!-- 对话面板（三种方案位置不同） -->
+  <section class="agent">
+    <div class="a-head"><b>智能体</b><span class="tag">municipal_utility</span><div class="grow"></div><span class="ib">IR</span><span class="ib">收起</span></div>
+    <div class="thread">
+      <div class="msg user">对东侧商业地块做 DN400 重力污水主管线放样，避让 1# 燃气干管。</div>
+      <div class="tool">solver_layout <span class="st">DONE</span><div class="tool-sub">3 段实体 · 2 处碰撞已自愈 · 4.2 s</div></div>
+      <div class="gate"><b>审批门 · 导出至 Vectorworks</b>将创建 3 个直管实体、2 个检查井示意对象。<div class="gate-btns"><span class="btn primary">批准</span><span class="btn ghost">拒绝</span></div></div>
+      <div class="msg bot">放样完成：P-1～P-3 满足 MU-CLEAR-001，最小净距 1.80 m。</div>
+    </div>
+    <div class="composer">
+      <div class="c-input">描述 BIM 建模意图（Shift+Enter 换行）</div>
+      <div class="c-bar"><span class="chip2">＋ 附件</span><span class="chip2">@ 引用</span><div class="grow"></div><span class="chip2">DeepSeek-V3</span><span class="chip2">思考·中</span><span class="send">↑</span></div>
+    </div>
+  </section>
+
+  <!-- 会话下拉（点击工作区/会话胶囊展开；三套方案共用） -->
+  <div class="sessmenu" id="sessmenu">
+    <div class="h">openBIMAgent · 3 个会话</div>
+    <div class="it on">市政综合管网规划<span>2h</span></div>
+    <div class="it">南水北调水尺分析<span>1d</span></div>
+    <div class="it">单体资产高精建模<span>3d</span></div>
+    <div class="it" style="color:var(--accent)">＋ 新建会话<span>⌘K</span></div>
+  </div>
+</div>
+
+<script>
+const SPEC = {
+  D: "D 画布为王：画布铺满窗口，无固定栏；工作区/会话收进左上角胶囊下拉，工具与设置在右上角，对话是右侧可收起的浮动卡片，输出日志浮在左下。",
+  E: "E 左对话右画布：对话固定在左侧 380，画布占右侧全部；会话列表收进顶栏胶囊下拉。符合「左边输入、右边看结果」的阅读顺序。",
+  F: "F 任务聚焦：顶部一条任务步骤条（需求→求解→复核→导出）驱动全屏画布；对话缩成右下角小卡片，需要时再展开。",
+}
+const specEl = document.getElementById("spec")
+function refresh(){ specEl.textContent = SPEC[document.body.dataset.layout] }
+document.querySelectorAll("[data-set-layout]").forEach(b => b.onclick = () => {
+  document.body.dataset.layout = b.dataset.setLayout
+  document.querySelectorAll("[data-set-layout]").forEach(x => x.classList.toggle("on", x === b))
+  refresh()
+})
+document.querySelectorAll("[data-set-mode]").forEach(b => b.onclick = () => {
+  document.body.dataset.mode = b.dataset.setMode
+  document.querySelectorAll("[data-set-mode]").forEach(x => x.classList.toggle("on", x === b))
+})
+document.querySelectorAll(".tab").forEach(tab => tab.onclick = () => {
+  document.querySelectorAll(".tab").forEach(x => x.classList.toggle("on", x === tab))
+  document.querySelectorAll(".view").forEach(v => v.classList.toggle("on", v.id === tab.dataset.view))
+})
+document.querySelectorAll("#wsPill,#wsPill2").forEach(p => p.onclick = () => {
+  document.getElementById("sessmenu").classList.toggle("open")
+})
+refresh()
+</script>
+</body>
+</html>

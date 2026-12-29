@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>openBIMAgent providers 集成拓扑</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper: #f5f5f5; --color-ink: #2d3142; --color-muted: #4f5d75;
+      --color-soft: #7a8399; --color-accent: #eb6c36;
+      --font-sans: 'Geist', 'Noto Sans SC', system-ui, sans-serif;
+      --font-serif: 'Instrument Serif', 'Noto Serif SC', serif;
+      --font-mono: 'Geist Mono', ui-monospace, monospace;
+    }
+    body { font-family: var(--font-sans); background: var(--color-paper); color: var(--color-ink);
+           min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 3rem 2rem; }
+    .frame { max-width: 1200px; width: 100%; }
+    .eyebrow { font-family: var(--font-mono); font-size: 0.66rem; font-weight: 500; letter-spacing: 0.18em;
+               text-transform: uppercase; color: var(--color-muted); margin-bottom: 0.5rem; }
+    h1 { font-family: var(--font-serif); font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem); font-weight: 400;
+         letter-spacing: -0.02em; line-height: 1.15; color: var(--color-ink); margin-bottom: 1.5rem; }
+    svg { width: 100%; min-width: 900px; display: block; }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">DP Integration · openBIMAgent</p>
+    <h1>providers → 内核 → 消费方 集成拓扑</h1>
+
+    <svg viewBox="0 0 1200 620" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="dp-int-title dp-int-desc">
+      <title id="dp-int-title">providers 集成拓扑</title>
+      <desc id="dp-int-desc">集成拓扑:GLM、Gemini、agentrouter、faucet 四类 LLM provider 经 providers 注册表接入 openBIMAgent 内核,内核产出供 CLI、审批 UI 与 server 消费,providers 注册表门控全部流量。</desc>
+      <defs>
+        <marker id="dpi-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+        <marker id="dpi-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#eb6c36"/></marker>
+        <marker id="dpi-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker>
+        <marker id="dpi-arrow-sm" markerWidth="6" markerHeight="5" refX="5" refY="2.5" orient="auto"><polygon points="0 0, 6 2.5, 0 5" fill="#4f5d75"/></marker>
+        <marker id="dpi-arrow-dim" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="rgba(45,49,66,0.45)"/></marker>
+      </defs>
+      <rect width="100%" height="100%" fill="#f5f5f5"/>
+
+      <!-- ============ ARROWS (before nodes) ============ -->
+      <!-- GLM → registry (primary, staggered exits 124/132) -->
+      <path d="M 200,124 H 260" fill="none" stroke="#eb6c36" stroke-width="1.4" marker-end="url(#dpi-arrow-accent)"/>
+      <path d="M 200,132 H 248 Q 256,132 256,140 V 172 Q 256,180 264,180 H 288" fill="none" stroke="#eb6c36" stroke-width="1.4" marker-end="url(#dpi-arrow-accent)"/>
+      <!-- Gemini → registry -->
+      <path d="M 200,212 H 260" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#dpi-arrow)"/>
+      <!-- agentrouter → registry (federated, dashed link) -->
+      <path d="M 200,300 H 260" fill="none" stroke="#2e5aa8" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#dpi-arrow-link)"/>
+      <!-- faucet → registry -->
+      <path d="M 200,388 H 260" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#dpi-arrow)"/>
+
+      <!-- registry → orchestrator (primary into focal) -->
+      <path d="M 464,236 H 496 Q 504,236 504,244 V 236" fill="none" stroke="#eb6c36" stroke-width="1.4" marker-end="url(#dpi-arrow-accent)"/>
+      <line x1="464" y1="220" x2="548" y2="220" stroke="#eb6c36" stroke-width="1.4" marker-end="url(#dpi-arrow-accent)"/>
+      <!-- registry → pipeline -->
+      <line x1="464" y1="252" x2="548" y2="252" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#dpi-arrow)"/>
+      <!-- registry → vision -->
+      <path d="M 464,268 H 496 Q 504,268 504,276 V 288 H 548" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#dpi-arrow)"/>
+
+      <!-- orchestrator → consumers (primary, staggered) -->
+      <line x1="756" y1="220" x2="1000" y2="220" stroke="#eb6c36" stroke-width="1.4" marker-end="url(#dpi-arrow-accent)"/>
+      <path d="M 756,232 H 796 Q 804,232 804,240 V 300 Q 804,308 812,308 H 1000" fill="none" stroke="#eb6c36" stroke-width="1.4" marker-end="url(#dpi-arrow-accent)"/>
+      <!-- pipeline → consumer CLI -->
+      <path d="M 756,252 H 940 Q 948,252 948,260 V 372 Q 948,380 956,380 H 1000" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#dpi-arrow)"/>
+      <!-- vision → consumer server -->
+      <path d="M 756,288 H 872 Q 880,288 880,296 V 452 Q 880,460 888,460 H 1000" fill="none" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#dpi-arrow)"/>
+
+      <!-- protocol labels -->
+      <rect x="204" y="100" width="60" height="14" rx="2" fill="#f5f5f5"/>
+      <text x="234" y="111" fill="#eb6c36" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">chat/completions</text>
+      <rect x="204" y="188" width="52" height="14" rx="2" fill="#f5f5f5"/>
+      <text x="230" y="199" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">HTTPS</text>
+      <rect x="204" y="276" width="52" height="14" rx="2" fill="#f5f5f5"/>
+      <text x="230" y="287" fill="#2e5aa8" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">OPENROUTER</text>
+      <rect x="204" y="364" width="48" height="14" rx="2" fill="#f5f5f5"/>
+      <text x="228" y="375" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">LOCAL</text>
+      <rect x="494" y="196" width="48" height="14" rx="2" fill="#f5f5f5"/>
+      <text x="518" y="207" fill="#eb6c36" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">路由分发</text>
+      <rect x="820" y="196" width="64" height="14" rx="2" fill="#f5f5f5"/>
+      <text x="852" y="207" fill="#eb6c36" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">规划/批评</text>
+      <rect x="820" y="234" width="52" height="14" rx="2" fill="#f5f5f5"/>
+      <text x="846" y="245" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">场景图</text>
+      <rect x="812" y="432" width="64" height="14" rx="2" fill="#f5f5f5"/>
+      <text x="844" y="443" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">SSE 事件</text>
+
+      <!-- ============ SOURCES (left column) ============ -->
+      <rect x="40" y="92" width="160" height="64" rx="6" fill="rgba(79,93,117,0.06)" stroke="#7a8399" stroke-width="1"/>
+      <text x="120" y="118" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">GLM</text>
+      <text x="120" y="136" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">主力对话模型</text>
+
+      <rect x="40" y="180" width="160" height="64" rx="6" fill="rgba(79,93,117,0.06)" stroke="#7a8399" stroke-width="1"/>
+      <text x="120" y="206" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">Gemini</text>
+      <text x="120" y="224" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">视觉批评 VLM</text>
+
+      <rect x="40" y="268" width="160" height="64" rx="6" fill="rgba(79,93,117,0.06)" stroke="#7a8399" stroke-width="1"/>
+      <text x="120" y="294" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">agentrouter</text>
+      <text x="120" y="312" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">多模型聚合路由</text>
+
+      <rect x="40" y="356" width="160" height="64" rx="6" fill="rgba(79,93,117,0.06)" stroke="#7a8399" stroke-width="1"/>
+      <text x="120" y="382" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">faucet</text>
+      <text x="120" y="400" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">本地测试桩 · 确定性回放</text>
+
+      <!-- ============ PLATFORM ZONE ============ -->
+      <rect x="260" y="72" width="696" height="392" rx="8" fill="rgba(45,49,66,0.025)" stroke="rgba(45,49,66,0.32)" stroke-width="1"/>
+      <rect x="280" y="64" width="180" height="16" fill="#f5f5f5"/>
+      <text x="284" y="77" fill="rgba(45,49,66,0.40)" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">OPENBIMAGENT 内核</text>
+
+      <!-- registry bar (focal) -->
+      <rect x="276" y="96" width="188" height="200" rx="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1.2"/>
+      <rect x="284" y="102" width="40" height="12" rx="2" fill="transparent" stroke="rgba(235,108,54,0.40)" stroke-width="0.8"/>
+      <text x="304" y="111" fill="rgba(235,108,54,0.85)" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">GATE</text>
+      <text x="370" y="140" fill="#eb6c36" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">providers 注册表</text>
+      <text x="370" y="158" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">providers/</text>
+      <text x="370" y="180" fill="#7a8399" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">模型路由 · 配额</text>
+      <text x="370" y="198" fill="#7a8399" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">降级 · 重试</text>
+      <text x="370" y="222" fill="#7a8399" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">唯一 LLM 出口</text>
+
+      <!-- kernel row nodes -->
+      <rect x="548" y="188" width="208" height="64" rx="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1.2"/>
+      <text x="652" y="214" fill="#eb6c36" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">Orchestrator</text>
+      <text x="652" y="232" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">≤4 子代理 · agents/ ×10</text>
+
+      <rect x="548" y="116" width="208" height="56" rx="6" fill="#ffffff" stroke="rgba(45,49,66,0.25)" stroke-width="1"/>
+      <text x="652" y="140" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">pipeline 主干</text>
+      <text x="652" y="158" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">Planner · Gates · Deliver</text>
+
+      <rect x="548" y="288" width="208" height="64" rx="6" fill="#ffffff" stroke="rgba(45,49,66,0.25)" stroke-width="1"/>
+      <text x="652" y="314" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">vision 循环</text>
+      <text x="652" y="332" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">VLMCritic · SCAD · render</text>
+
+      <rect x="548" y="368" width="208" height="64" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+      <text x="652" y="394" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">mcp_servers 双 host</text>
+      <text x="652" y="412" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">blender_mcp · vectorworks_mcp</text>
+
+      <!-- kernel → mcp -->
+      <line x1="652" y1="352" x2="652" y2="368" stroke="#4f5d75" stroke-width="1" marker-end="url(#dpi-arrow-sm)"/>
+
+      <!-- ============ CONSUMERS (right column) ============ -->
+      <rect x="1000" y="188" width="160" height="64" rx="6" fill="rgba(79,93,117,0.06)" stroke="#7a8399" stroke-width="1"/>
+      <text x="1080" y="214" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">审批 UI</text>
+      <text x="1080" y="232" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">操作员 · 审批门交互</text>
+
+      <rect x="1000" y="276" width="160" height="64" rx="6" fill="rgba(79,93,117,0.06)" stroke="#7a8399" stroke-width="1"/>
+      <text x="1080" y="302" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">Deliver 制品消费</text>
+      <text x="1080" y="320" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">IFC · IDS · manifest</text>
+
+      <rect x="1000" y="348" width="160" height="64" rx="6" fill="rgba(79,93,117,0.06)" stroke="#7a8399" stroke-width="1"/>
+      <text x="1080" y="374" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">CLI</text>
+      <text x="1080" y="392" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">cli.py 本地运行</text>
+
+      <rect x="1000" y="428" width="160" height="64" rx="6" fill="rgba(79,93,117,0.06)" stroke="#7a8399" stroke-width="1"/>
+      <text x="1080" y="454" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">server (M2)</text>
+      <text x="1080" y="472" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">SSE + OpenAPI</text>
+
+      <!-- legend -->
+      <line x1="40" y1="524" x2="1160" y2="524" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <text x="40" y="544" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">LEGEND</text>
+      <rect x="112" y="534" width="16" height="20" rx="6" fill="rgba(79,93,117,0.06)" stroke="#7a8399" stroke-width="1"/>
+      <text x="136" y="548" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">provider / 消费方</text>
+      <rect x="304" y="534" width="16" height="20" rx="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1.2"/>
+      <text x="328" y="548" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">焦点组件 (注册表 / Orchestrator)</text>
+      <line x1="560" y1="544" x2="592" y2="544" stroke="#eb6c36" stroke-width="1.4" marker-end="url(#dpi-arrow-accent)"/>
+      <text x="600" y="548" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">主链路</text>
+      <line x1="700" y1="544" x2="732" y2="544" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#dpi-arrow)"/>
+      <text x="740" y="548" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">内部供数</text>
+      <line x1="856" y1="544" x2="888" y2="544" stroke="#2e5aa8" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#dpi-arrow-link)"/>
+      <text x="896" y="548" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">外部协议</text>
+    </svg>
+  </div>
+</body>
+</html>

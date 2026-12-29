@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>openBIMAgent 核心模块依赖</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper: #f5f5f5; --color-ink: #2d3142; --color-muted: #4f5d75;
+      --color-soft: #7a8399; --color-accent: #eb6c36;
+      --font-sans: 'Geist', 'Noto Sans SC', system-ui, sans-serif;
+      --font-serif: 'Instrument Serif', 'Noto Serif SC', serif;
+      --font-mono: 'Geist Mono', ui-monospace, monospace;
+    }
+    body { font-family: var(--font-sans); background: var(--color-paper); color: var(--color-ink);
+           min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 3rem 2rem; }
+    .frame { max-width: 1200px; width: 100%; }
+    .eyebrow { font-family: var(--font-mono); font-size: 0.66rem; font-weight: 500; letter-spacing: 0.18em;
+               text-transform: uppercase; color: var(--color-muted); margin-bottom: 0.5rem; }
+    h1 { font-family: var(--font-serif); font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem); font-weight: 400;
+         letter-spacing: -0.02em; line-height: 1.15; color: var(--color-ink); margin-bottom: 1.5rem; }
+    svg { width: 100%; min-width: 900px; display: block; }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Dependency Graph · openBIMAgent</p>
+    <h1>核心模块依赖图</h1>
+
+    <svg viewBox="0 0 1000 640" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="dependency-title dependency-desc">
+      <title id="dependency-title">openBIMAgent 核心模块依赖图</title>
+      <desc id="dependency-desc">核心模块依赖:pipeline 汇聚 assembly、utility、vision、deliver 与 orchestrator 的扇入,session 被多层共享,vision 校验结果经 deliver gate 回写 pipeline 构成一条被标记的循环。</desc>
+      <defs>
+        <marker id="dep2-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+        <marker id="dep2-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#eb6c36"/></marker>
+      </defs>
+      <rect width="100%" height="100%" fill="#f5f5f5"/>
+
+      <!-- rank labels -->
+      <text x="36" y="128" fill="rgba(45,49,66,0.40)" font-size="7" font-family="'Geist Mono', monospace" letter-spacing="0.14em">RANK 0</text>
+      <text x="36" y="248" fill="rgba(45,49,66,0.40)" font-size="7" font-family="'Geist Mono', monospace" letter-spacing="0.14em">RANK 1</text>
+      <text x="36" y="368" fill="rgba(45,49,66,0.40)" font-size="7" font-family="'Geist Mono', monospace" letter-spacing="0.14em">RANK 2</text>
+      <text x="36" y="488" fill="rgba(45,49,66,0.40)" font-size="7" font-family="'Geist Mono', monospace" letter-spacing="0.14em">RANK 3</text>
+
+      <!-- EDGES (before nodes) -->
+      <!-- cli → pipeline -->
+      <line x1="480" y1="136" x2="480" y2="216" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#dep2-arrow)"/>
+      <!-- pipeline → orchestrator -->
+      <line x1="480" y1="272" x2="480" y2="336" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#dep2-arrow)"/>
+      <!-- orchestrator → mcp hosts -->
+      <line x1="480" y1="392" x2="480" y2="456" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#dep2-arrow)"/>
+      <!-- mcp hosts → vision (cycle part 1, downward) -->
+      <line x1="536" y1="484" x2="640" y2="484" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#dep2-arrow)"/>
+      <!-- vision → deliver -->
+      <path d="M 748,456 V 400 Q 748,392 740,392 H 660" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#dep2-arrow)"/>
+      <!-- utility → pipeline (fan-in up) -->
+      <path d="M 228,392 H 300 Q 308,392 308,384 V 276" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#dep2-arrow)"/>
+      <!-- providers → orchestrator (up) -->
+      <path d="M 868,392 H 820 Q 812,392 812,384 V 364 Q 812,356 804,356 H 548" fill="none" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#dep2-arrow)"/>
+      <!-- session → orchestrator (fan-in up) -->
+      <path d="M 228,484 H 440 Q 448,484 448,476 V 400" fill="none" stroke="#4f5d75" stroke-width="1" marker-end="url(#dep2-arrow)"/>
+      <!-- session → cli (upward, dashed, side corridor) -->
+      <path d="M 172,456 V 160 Q 172,152 180,152 H 400" fill="none" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#dep2-arrow)"/>
+      <!-- CYCLE: deliver gate → pipeline (back-edge, around outside) -->
+      <path d="M 640,340 H 900 Q 908,340 908,332 V 200 Q 908,192 900,192 H 556"
+            fill="none" stroke="#eb6c36" stroke-width="1.2" stroke-dasharray="5,4" marker-end="url(#dep2-arrow-accent)"/>
+      <rect x="780" y="322" width="56" height="14" rx="2" fill="#f5f5f5"/>
+      <text x="808" y="332" fill="#eb6c36" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">CYCLE</text>
+
+      <!-- NODES: 160×56, rows at y=80,200,320,440 -->
+      <!-- cli -->
+      <rect x="400" y="80" width="160" height="56" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+      <rect x="524" y="86" width="30" height="13" rx="2" fill="rgba(45,49,66,0.10)"/>
+      <text x="539" y="96" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">0 in</text>
+      <text x="480" y="104" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">cli</text>
+      <text x="480" y="122" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">src/openbimagent/cli.py</text>
+
+      <!-- pipeline (focal fan-in hub) -->
+      <rect x="400" y="216" width="160" height="56" rx="6" fill="rgba(235,108,54,0.07)" stroke="#eb6c36" stroke-width="1.2"/>
+      <rect x="524" y="222" width="30" height="13" rx="2" fill="rgba(235,108,54,0.15)"/>
+      <text x="539" y="232" fill="rgba(235,108,54,0.90)" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">4 in</text>
+      <text x="480" y="240" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">assembly/pipeline</text>
+      <text x="480" y="258" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">run_pipeline</text>
+
+      <!-- orchestrator -->
+      <rect x="400" y="336" width="160" height="56" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+      <rect x="524" y="342" width="30" height="13" rx="2" fill="rgba(45,49,66,0.10)"/>
+      <text x="539" y="352" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">3 in</text>
+      <text x="480" y="360" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">orchestrator</text>
+      <text x="480" y="378" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">子代理运行时 · IPC</text>
+
+      <!-- mcp hosts -->
+      <rect x="400" y="456" width="136" height="56" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+      <rect x="500" y="462" width="30" height="13" rx="2" fill="rgba(45,49,66,0.10)"/>
+      <text x="515" y="472" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">1 in</text>
+      <text x="468" y="480" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">mcp_servers</text>
+      <text x="468" y="498" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">blender · vectorworks</text>
+
+      <!-- vision -->
+      <rect x="640" y="456" width="108" height="56" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+      <text x="694" y="480" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">vision</text>
+      <text x="694" y="498" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">VLMCritic</text>
+
+      <!-- utility -->
+      <rect x="120" y="336" width="108" height="56" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+      <text x="174" y="360" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">utility</text>
+      <text x="174" y="378" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">CompiledUtilityIR</text>
+
+      <!-- providers -->
+      <rect x="812" y="336" width="108" height="56" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
+      <text x="866" y="360" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">providers</text>
+      <text x="866" y="378" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">LLM registry</text>
+
+      <!-- session -->
+      <rect x="120" y="456" width="108" height="56" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+      <text x="174" y="480" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">session</text>
+      <text x="174" y="498" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">JSONL 事件树</text>
+
+      <!-- deliver -->
+      <rect x="556" y="336" width="104" height="56" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+      <text x="608" y="360" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">deliver</text>
+      <text x="608" y="378" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">deliver gate</text>
+
+      <!-- legend -->
+      <line x1="40" y1="556" x2="960" y2="556" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <text x="40" y="576" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">LEGEND</text>
+      <rect x="116" y="566" width="16" height="20" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+      <text x="140" y="580" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">内部模块</text>
+      <rect x="240" y="566" width="16" height="20" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
+      <text x="264" y="580" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">外部依赖</text>
+      <rect x="364" y="566" width="16" height="20" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+      <text x="388" y="580" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">无出边叶子</text>
+      <rect x="500" y="566" width="30" height="13" rx="2" fill="rgba(45,49,66,0.10)"/>
+      <text x="515" y="576" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">n in</text>
+      <text x="540" y="580" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">扇入徽标</text>
+      <line x1="632" y1="576" x2="664" y2="576" stroke="#eb6c36" stroke-width="1.2" stroke-dasharray="5,4" marker-end="url(#dep2-arrow-accent)"/>
+      <text x="672" y="580" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">标记循环(dashed)</text>
+      <text x="40" y="608" fill="#7a8399" font-size="9" font-family="'Geist Mono', monospace">注:providers 为外部依赖;schemas/ 与 domain_packs/ 已折叠,未逐一展开。</text>
+    </svg>
+  </div>
+</body>
+</html>

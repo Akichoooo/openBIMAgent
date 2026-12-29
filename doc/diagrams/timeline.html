@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>openBIMAgent 里程碑时间线</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper:   #f5f5f5;
+      --color-ink:     #2d3142;
+      --color-muted:   #4f5d75;
+      --color-accent:  #eb6c36;
+      --font-sans:     'Geist', 'Noto Sans SC', system-ui, sans-serif;
+      --font-serif:    'Instrument Serif', 'Noto Serif', serif;
+      --font-mono:     'Geist Mono', ui-monospace, monospace;
+    }
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 3rem 2rem;
+    }
+    .frame { max-width: 1200px; width: 100%; }
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      font-weight: 500;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.5rem;
+    }
+    h1 {
+      font-family: var(--font-serif);
+      font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem);
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      color: var(--color-ink);
+      margin-bottom: 1.5rem;
+    }
+    svg { width: 100%; min-width: 900px; display: block; }
+    footer {
+      margin-top: 2rem;
+      padding-top: 1rem;
+      border-top: 1px solid rgba(45,49,66,0.12);
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      color: var(--color-muted);
+      letter-spacing: 0.08em;
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Timeline · Diagram Design</p>
+    <h1>openBIMAgent 里程碑:从 M0 内核到 M2 服务化</h1>
+
+    <svg viewBox="0 0 1200 520" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="timeline-title timeline-desc">
+      <title id="timeline-title">openBIMAgent 里程碑时间线</title>
+      <desc id="timeline-desc">openBIMAgent 四个里程碑 M0、M1、M1.5、M2 上的八个关键交付事件时间线。</desc>
+      <defs>
+        <marker id="timeline-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+        <marker id="timeline-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#eb6c36"/></marker>
+      </defs>
+
+      <rect width="100%" height="100%" fill="#f5f5f5"/>
+
+      <!-- baseline -->
+      <line x1="60" y1="280" x2="1140" y2="280" stroke="#2d3142" stroke-width="1" marker-end="url(#timeline-arrow)"/>
+
+      <!-- milestone boundary ticks: non-equal spacing (honest scale, per-week offset) -->
+      <line x1="120" y1="272" x2="120" y2="288" stroke="#4f5d75" stroke-width="1"/>
+      <text x="120" y="308" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">W0</text>
+
+      <line x1="300" y1="272" x2="300" y2="288" stroke="#4f5d75" stroke-width="1"/>
+      <text x="300" y="308" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">W4</text>
+
+      <line x1="620" y1="272" x2="620" y2="288" stroke="#4f5d75" stroke-width="1"/>
+      <text x="620" y="308" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">W12</text>
+
+      <line x1="800" y1="272" x2="800" y2="288" stroke="#4f5d75" stroke-width="1"/>
+      <text x="800" y="308" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">W18</text>
+
+      <line x1="1080" y1="272" x2="1080" y2="288" stroke="#4f5d75" stroke-width="1"/>
+      <text x="1080" y="308" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">W28</text>
+
+      <text x="1170" y="308" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="end" letter-spacing="0.08em">周</text>
+
+      <!-- M0 milestone (coral r=6) at W0 -->
+      <circle cx="120" cy="280" r="6" fill="#eb6c36"/>
+      <line x1="120" y1="274" x2="120" y2="200" stroke="rgba(45,49,66,0.12)" stroke-width="1"/>
+      <text x="120" y="152" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">M0 内核冻结</text>
+      <text x="120" y="170" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">kernel ≤8 tools</text>
+
+      <!-- event W2: below -->
+      <circle cx="210" cy="280" r="4" fill="#2d3142"/>
+      <line x1="210" y1="286" x2="210" y2="352" stroke="rgba(45,49,66,0.12)" stroke-width="1"/>
+      <text x="210" y="372" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">Playbook → Clarify 槽位</text>
+      <text x="210" y="390" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">cli.py · slots</text>
+
+      <!-- M1 milestone (coral r=6) at W4 -->
+      <circle cx="300" cy="280" r="6" fill="#eb6c36"/>
+      <line x1="300" y1="274" x2="300" y2="200" stroke="rgba(45,49,66,0.12)" stroke-width="1"/>
+      <text x="300" y="152" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">M1 场景图打通</text>
+      <text x="300" y="170" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">Scene Graph IR · G1–G7</text>
+
+      <!-- event W7: below -->
+      <circle cx="440" cy="280" r="4" fill="#2d3142"/>
+      <line x1="440" y1="286" x2="440" y2="352" stroke="rgba(45,49,66,0.12)" stroke-width="1"/>
+      <text x="440" y="372" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">Schema Gate 上线</text>
+      <text x="440" y="390" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">schemas/ · JSON Schema</text>
+
+      <!-- event W10: above -->
+      <circle cx="560" cy="280" r="4" fill="#2d3142"/>
+      <line x1="560" y1="274" x2="560" y2="200" stroke="rgba(45,49,66,0.12)" stroke-width="1"/>
+      <text x="560" y="152" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">Orchestrator ≤4 并发</text>
+      <text x="560" y="170" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">subagent runtime · IPC</text>
+
+      <!-- M1.5 milestone (coral r=6) at W12 -->
+      <circle cx="620" cy="280" r="6" fill="#eb6c36"/>
+      <line x1="620" y1="274" x2="620" y2="200" stroke="rgba(45,49,66,0.12)" stroke-width="1"/>
+      <text x="620" y="152" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">M1.5 市政主线</text>
+      <text x="620" y="170" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">T1–T7 · municipal_utility</text>
+
+      <!-- event W15: below -->
+      <circle cx="710" cy="280" r="4" fill="#2d3142"/>
+      <line x1="710" y1="286" x2="710" y2="352" stroke="rgba(45,49,66,0.12)" stroke-width="1"/>
+      <text x="710" y="372" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">Vision Loop 闭环</text>
+      <text x="710" y="390" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">SCAD check · Blender check</text>
+
+      <!-- event W18 milestone boundary: Domain Gate above -->
+      <circle cx="800" cy="280" r="4" fill="#2d3142"/>
+      <line x1="800" y1="274" x2="800" y2="200" stroke="rgba(45,49,66,0.12)" stroke-width="1"/>
+      <text x="800" y="152" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">Domain Gate 证据化</text>
+      <text x="800" y="170" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">rule evidence · utility/</text>
+
+      <!-- M2 milestone (coral r=6) at W28 -->
+      <circle cx="1080" cy="280" r="6" fill="#eb6c36"/>
+      <line x1="1080" y1="274" x2="1080" y2="200" stroke="rgba(45,49,66,0.12)" stroke-width="1"/>
+      <text x="1080" y="152" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">M2 服务化交付</text>
+      <text x="1080" y="170" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">SSE + OpenAPI · deliver/</text>
+
+      <!-- legend strip -->
+      <line x1="60" y1="436" x2="1140" y2="436" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <text x="60" y="456" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">LEGEND</text>
+      <circle cx="140" cy="453" r="6" fill="#eb6c36"/>
+      <text x="154" y="457" fill="#4f5d75" font-size="10" font-family="'Geist','Noto Sans SC',sans-serif">里程碑(验收门)</text>
+      <circle cx="300" cy="453" r="4" fill="#2d3142"/>
+      <text x="314" y="457" fill="#4f5d75" font-size="10" font-family="'Geist','Noto Sans SC',sans-serif">关键事件</text>
+      <line x1="430" y1="453" x2="460" y2="453" stroke="#2d3142" stroke-width="1"/>
+      <text x="470" y="457" fill="#4f5d75" font-size="10" font-family="'Geist','Noto Sans SC',sans-serif">时间基线(按周非等距)</text>
+    </svg>
+
+    <footer>openBIMAgent · M0 → M1(G1–G7) → M1.5(T1–T7) → M2(SSE + OpenAPI) · timeline</footer>
+  </div>
+</body>
+</html>

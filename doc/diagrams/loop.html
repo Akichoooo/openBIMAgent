@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Vision Loop 增强回路</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper:   #f5f5f5;
+      --color-ink:     #2d3142;
+      --color-muted:   #4f5d75;
+      --color-accent:  #eb6c36;
+      --font-sans:     'Geist', 'Noto Sans SC', system-ui, sans-serif;
+      --font-serif:    'Instrument Serif', 'Noto Serif', serif;
+      --font-mono:     'Geist Mono', ui-monospace, monospace;
+    }
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 3rem 2rem;
+    }
+    .frame { max-width: 1200px; width: 100%; }
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      font-weight: 500;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.5rem;
+    }
+    h1 {
+      font-family: var(--font-serif);
+      font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem);
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      color: var(--color-ink);
+      margin-bottom: 1.5rem;
+    }
+    svg { width: 100%; min-width: 900px; display: block; }
+    footer {
+      margin-top: 2rem;
+      padding-top: 1rem;
+      border-top: 1px solid rgba(45,49,66,0.12);
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      color: var(--color-muted);
+      letter-spacing: 0.08em;
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Loop · Diagram Design</p>
+    <h1>Vision Loop:SCAD 检查 → Blender 渲染 → 修订</h1>
+
+    <svg viewBox="0 0 1040 740" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="loop-title loop-desc">
+      <title id="loop-title">Vision Loop 增强回路</title>
+      <desc id="loop-desc">openBIMAgent 的 Vision Loop:SCAD 快检、Blender 渲染检查、VLM 评审与修订五个站点顺时针循环,每圈把证据写回会话事件树。</desc>
+      <defs>
+        <marker id="loop-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+        <marker id="loop-arrow-soft" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#7a8399"/></marker>
+      </defs>
+
+      <rect width="100%" height="100%" fill="#f5f5f5"/>
+
+      <!-- ring flow: circular arcs, clockwise (C=520,340 R=240) -->
+      <path d="M 600.0 113.7 A 240 240 0 0 1 734.7 232.8" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#loop-arrow)"/>
+      <path d="M 756.3 297.8 A 240 240 0 0 1 697.7 501.3" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#loop-arrow)"/>
+      <path d="M 600.3 566.2 A 240 240 0 0 1 440.8 566.6" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#loop-arrow)"/>
+      <path d="M 343.1 502.2 A 240 240 0 0 1 283.5 299.0" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#loop-arrow)"/>
+      <path d="M 304.8 233.8 A 240 240 0 0 1 438.9 114.1" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#loop-arrow)"/>
+
+      <!-- dashed write-back spokes -->
+      <line x1="520" y1="132" x2="520" y2="282" stroke="#7a8399" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#loop-arrow-soft)"/>
+      <line x1="668.3" y1="291.8" x2="625.7" y2="305.7" stroke="#7a8399" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#loop-arrow-soft)"/>
+      <line x1="637.8" y1="502.2" x2="561.3" y2="396.9" stroke="#7a8399" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#loop-arrow-soft)"/>
+      <line x1="402.2" y1="502.2" x2="478.7" y2="396.9" stroke="#7a8399" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#loop-arrow-soft)"/>
+      <line x1="371.7" y1="291.8" x2="414.3" y2="305.7" stroke="#7a8399" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#loop-arrow-soft)"/>
+
+      <!-- spoke labels (two, with paper mask, 8px above stroke) -->
+      <rect x="540" y="196" width="52" height="16" rx="2" fill="#f5f5f5"/>
+      <text x="566" y="208" fill="#7a8399" font-size="12" font-weight="500" font-family="'Geist','Noto Sans SC',sans-serif">渲染证据</text>
+      <rect x="560" y="440" width="52" height="16" rx="2" fill="#f5f5f5"/>
+      <text x="586" y="452" fill="#7a8399" font-size="12" font-weight="500" font-family="'Geist','Noto Sans SC',sans-serif">修订记录</text>
+
+      <!-- station 0: top -->
+      <rect x="440" y="68" width="160" height="64" rx="6" fill="#f5f5f5" stroke="#2d3142" stroke-width="1"/>
+      <text x="520" y="96" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">Playbook 解析</text>
+      <text x="520" y="116" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">slots → plan</text>
+
+      <!-- station 1: right -->
+      <rect x="668" y="234" width="160" height="64" rx="6" fill="#f5f5f5" stroke="#2d3142" stroke-width="1"/>
+      <text x="748" y="262" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">SCAD 快检</text>
+      <text x="748" y="282" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">vision/ · geometry</text>
+
+      <!-- station 2: bottom-right, focal -->
+      <rect x="581" y="502" width="160" height="64" rx="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1"/>
+      <text x="661" y="530" fill="#eb6c36" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">Blender 渲染检查</text>
+      <text x="661" y="550" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">blender_mcp · host plan</text>
+
+      <!-- station 3: bottom-left -->
+      <rect x="299" y="502" width="160" height="64" rx="6" fill="#f5f5f5" stroke="#2d3142" stroke-width="1"/>
+      <text x="379" y="530" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">VLMCritic 评审</text>
+      <text x="379" y="550" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">providers/ · VLM</text>
+
+      <!-- station 4: left -->
+      <rect x="212" y="234" width="160" height="64" rx="6" fill="#f5f5f5" stroke="#2d3142" stroke-width="1"/>
+      <text x="292" y="262" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">修订产出</text>
+      <text x="292" y="282" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">patch · re-render</text>
+
+      <!-- hub -->
+      <rect x="420" y="288" width="200" height="104" rx="6" fill="#2d3142"/>
+      <text x="520" y="330" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">会话事件树</text>
+      <text x="520" y="352" fill="#bfc0c0" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">session/ · JSONL</text>
+      <text x="520" y="370" fill="#bfc0c0" font-size="9" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">每圈累积检查证据</text>
+
+      <!-- legend -->
+      <line x1="60" y1="660" x2="980" y2="660" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <text x="60" y="682" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">LEGEND</text>
+      <line x1="140" y1="679" x2="168" y2="679" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#loop-arrow)"/>
+      <text x="180" y="683" fill="#4f5d75" font-size="10" font-family="'Geist','Noto Sans SC',sans-serif">主流程(顺时针)</text>
+      <line x1="330" y1="679" x2="358" y2="679" stroke="#7a8399" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#loop-arrow-soft)"/>
+      <text x="370" y="683" fill="#4f5d75" font-size="10" font-family="'Geist','Noto Sans SC',sans-serif">写回共享状态</text>
+      <rect x="510" y="671" width="14" height="14" rx="3" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1"/>
+      <text x="534" y="683" fill="#4f5d75" font-size="10" font-family="'Geist','Noto Sans SC',sans-serif">关键检站点</text>
+    </svg>
+
+    <footer>openBIMAgent · Vision Loop · 5 站点 + 1 共享事件树 · loop</footer>
+  </div>
+</body>
+</html>

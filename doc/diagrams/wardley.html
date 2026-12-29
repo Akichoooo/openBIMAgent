@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>openBIMAgent 组件演进地图</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper:   #f5f5f5;
+      --color-ink:     #2d3142;
+      --color-muted:   #4f5d75;
+      --color-accent:  #eb6c36;
+      --font-sans:     'Geist', 'Noto Sans SC', system-ui, sans-serif;
+      --font-serif:    'Instrument Serif', 'Noto Serif', serif;
+      --font-mono:     'Geist Mono', ui-monospace, monospace;
+    }
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 3rem 2rem;
+    }
+    .frame { max-width: 1200px; width: 100%; }
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      font-weight: 500;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.5rem;
+    }
+    h1 {
+      font-family: var(--font-serif);
+      font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem);
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      color: var(--color-ink);
+      margin-bottom: 1.5rem;
+    }
+    svg { width: 100%; min-width: 900px; display: block; }
+    footer {
+      margin-top: 2rem;
+      padding-top: 1rem;
+      border-top: 1px solid rgba(45,49,66,0.12);
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      color: var(--color-muted);
+      letter-spacing: 0.08em;
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Wardley Map · Diagram Design</p>
+    <h1>openBIMAgent 组件:自建、外购与演进方向</h1>
+
+    <svg viewBox="0 0 1200 760" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="wardley-title wardley-desc">
+      <title id="wardley-title">openBIMAgent 组件演进地图</title>
+      <desc id="wardley-desc">openBIMAgent 的九个核心组件按用户可见度与成熟度定位:求解器与 VLM 评审属自建,会话树与 Schema 校验正走向商品化。</desc>
+      <defs>
+        <marker id="wardley-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#eb6c36"/></marker>
+      </defs>
+
+      <rect width="100%" height="100%" fill="#f5f5f5"/>
+
+      <!-- value chain axis (Y) -->
+      <line x1="120" y1="90" x2="120" y2="640" stroke="rgba(191,192,192,0.5)" stroke-width="1"/>
+      <text x="96" y="100" fill="#4f5d75" font-size="9" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="end">用户可见</text>
+      <text x="96" y="646" fill="#4f5d75" font-size="9" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="end">内部支撑</text>
+
+      <!-- evolution axis (X) + band separators -->
+      <line x1="120" y1="640" x2="1140" y2="640" stroke="rgba(191,192,192,0.5)" stroke-width="1"/>
+      <line x1="375" y1="90" x2="375" y2="640" stroke="rgba(45,49,66,0.10)" stroke-width="0.8" stroke-dasharray="4,4"/>
+      <line x1="630" y1="90" x2="630" y2="640" stroke="rgba(45,49,66,0.10)" stroke-width="0.8" stroke-dasharray="4,4"/>
+      <line x1="885" y1="90" x2="885" y2="640" stroke="rgba(45,49,66,0.10)" stroke-width="0.8" stroke-dasharray="4,4"/>
+      <text x="248" y="664" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.18em">GENESIS 萌芽</text>
+      <text x="502" y="664" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.18em">CUSTOM 自建</text>
+      <text x="758" y="664" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.18em">PRODUCT 产品化</text>
+      <text x="1012" y="664" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.18em">COMMODITY 商品化</text>
+
+      <!-- dependency links (drawn before dots) -->
+      <line x1="380" y1="170" x2="300" y2="270" stroke="#4f5d75" stroke-width="0.8"/>
+      <line x1="300" y1="290" x2="700" y2="350" stroke="#4f5d75" stroke-width="0.8"/>
+      <line x1="300" y1="290" x2="520" y2="460" stroke="#4f5d75" stroke-width="0.8"/>
+      <line x1="460" y1="250" x2="700" y2="350" stroke="#4f5d75" stroke-width="0.8"/>
+      <line x1="720" y1="200" x2="820" y2="300" stroke="#4f5d75" stroke-width="0.8"/>
+      <line x1="700" y1="370" x2="880" y2="450" stroke="#4f5d75" stroke-width="0.8"/>
+      <line x1="540" y1="480" x2="700" y2="350" stroke="#4f5d75" stroke-width="0.8"/>
+      <line x1="900" y1="470" x2="960" y2="560" stroke="#4f5d75" stroke-width="0.8"/>
+      <line x1="980" y1="330" x2="960" y2="560" stroke="#4f5d75" stroke-width="0.8"/>
+      <line x1="960" y1="580" x2="1060" y2="600" stroke="#4f5d75" stroke-width="0.8"/>
+
+      <!-- components -->
+      <!-- CLI 入口 -->
+      <circle cx="380" cy="170" r="6" fill="#f5f5f5" stroke="#2d3142" stroke-width="1"/>
+      <text x="380" y="152" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">CLI 入口</text>
+      <text x="380" y="192" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">cli.py</text>
+
+      <!-- 场景图规划 (focal, moving) -->
+      <circle cx="300" cy="290" r="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1"/>
+      <text x="300" y="272" fill="#eb6c36" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">场景图规划</text>
+      <text x="300" y="312" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">Scene Graph IR</text>
+      <line x1="314" y1="284" x2="392" y2="284" stroke="#eb6c36" stroke-width="1.2" stroke-dasharray="5,4" marker-end="url(#wardley-arrow-accent)"/>
+
+      <!-- 域包 -->
+      <circle cx="460" cy="250" r="6" fill="#f5f5f5" stroke="#2d3142" stroke-width="1"/>
+      <text x="460" y="232" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">领域域包</text>
+      <text x="460" y="272" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">domain_packs/</text>
+
+      <!-- 双宿主 MCP -->
+      <circle cx="720" cy="200" r="6" fill="#f5f5f5" stroke="#2d3142" stroke-width="1"/>
+      <text x="720" y="182" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">双宿主 MCP</text>
+      <text x="720" y="222" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">blender · vectorworks</text>
+
+      <!-- 求解器 -->
+      <circle cx="700" cy="360" r="6" fill="#f5f5f5" stroke="#2d3142" stroke-width="1"/>
+      <text x="700" y="342" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">实用求解器</text>
+      <text x="700" y="382" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">utility/ solvers</text>
+
+      <!-- VLM 评审 -->
+      <circle cx="540" cy="490" r="6" fill="#f5f5f5" stroke="#2d3142" stroke-width="1"/>
+      <text x="540" y="472" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">VLM 评审</text>
+      <text x="540" y="512" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">VLMCritic</text>
+
+      <!-- 交付门 -->
+      <circle cx="900" cy="460" r="6" fill="#f5f5f5" stroke="#2d3142" stroke-width="1"/>
+      <text x="900" y="442" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">交付门</text>
+      <text x="900" y="482" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">deliver gate</text>
+
+      <!-- Schema 校验 (moving) -->
+      <circle cx="980" cy="330" r="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1"/>
+      <text x="980" y="312" fill="#eb6c36" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">Schema 校验</text>
+      <text x="980" y="352" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">schemas/</text>
+      <line x1="994" y1="324" x2="1072" y2="324" stroke="#eb6c36" stroke-width="1.2" stroke-dasharray="5,4" marker-end="url(#wardley-arrow-accent)"/>
+
+      <!-- LLM 注册表 -->
+      <circle cx="960" cy="580" r="6" fill="#f5f5f5" stroke="#2d3142" stroke-width="1"/>
+      <text x="960" y="562" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">LLM 注册表</text>
+      <text x="960" y="602" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">providers/</text>
+
+      <!-- JSON Schema 工具 -->
+      <circle cx="1060" cy="600" r="6" fill="#f5f5f5" stroke="#2d3142" stroke-width="1"/>
+      <text x="1060" y="582" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">JSON Schema</text>
+      <text x="1060" y="622" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">stdlib</text>
+
+      <!-- legend -->
+      <line x1="60" y1="700" x2="1140" y2="700" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <text x="60" y="722" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">LEGEND</text>
+      <circle cx="140" cy="719" r="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1"/>
+      <text x="156" y="723" fill="#4f5d75" font-size="10" font-family="'Geist','Noto Sans SC',sans-serif">演进中(向商品化迁移)</text>
+      <circle cx="360" cy="719" r="6" fill="#f5f5f5" stroke="#2d3142" stroke-width="1"/>
+      <text x="376" y="723" fill="#4f5d75" font-size="10" font-family="'Geist','Noto Sans SC',sans-serif">组件</text>
+      <line x1="440" y1="719" x2="468" y2="719" stroke="#4f5d75" stroke-width="0.8"/>
+      <text x="480" y="723" fill="#4f5d75" font-size="10" font-family="'Geist','Noto Sans SC',sans-serif">依赖关系</text>
+    </svg>
+
+    <footer>openBIMAgent · 组件演进地图 · 9 components · wardley</footer>
+  </div>
+</body>
+</html>

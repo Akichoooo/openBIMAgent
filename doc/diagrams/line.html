@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>迭代测试通过数趋势 · openBIMAgent</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper:  #f5f5f5;
+      --color-ink:    #2d3142;
+      --color-muted:  #4f5d75;
+      --color-accent: #eb6c36;
+      --font-sans:    'Geist', 'Noto Sans SC', system-ui, sans-serif;
+      --font-serif:   'Instrument Serif', serif;
+      --font-mono:    'Geist Mono', ui-monospace, monospace;
+    }
+    body { font-family: var(--font-sans); background: var(--color-paper); color: var(--color-ink); min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 3rem 2rem; }
+    .frame { max-width: 1200px; width: 100%; }
+    .eyebrow { font-family: var(--font-mono); font-size: 0.66rem; font-weight: 500; letter-spacing: 0.18em; text-transform: uppercase; color: var(--color-muted); margin-bottom: 0.5rem; }
+    h1 { font-family: var(--font-serif); font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem); font-weight: 400; letter-spacing: -0.02em; line-height: 1.15; margin-bottom: 1.5rem; }
+    svg { width: 100%; min-width: 760px; display: block; }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Line · openBIMAgent</p>
+    <h1>迭代过程中测试通过数趋势</h1>
+
+    <svg viewBox="0 0 1000 500" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="line-title line-desc">
+      <title id="line-title">迭代过程中测试通过数趋势</title>
+      <desc id="line-desc">折线图示意 openBIMAgent 八个迭代周期的测试通过数趋势:焦点系列为集成测试持续上升,其余为单位测试、规则门与视觉回归三条系列。</desc>
+      <defs></defs>
+
+      <rect width="100%" height="100%" fill="#f5f5f5"/>
+
+      <text transform="rotate(-90 24 230)" x="24" y="230" fill="#4f5d75" font-size="7" font-family="'Geist Mono', monospace" letter-spacing="0.14em" text-anchor="middle">PASSING TESTS</text>
+
+      <line x1="80" y1="344" x2="960" y2="344" stroke="rgba(45,49,66,0.08)" stroke-width="0.8"/>
+      <line x1="80" y1="268" x2="960" y2="268" stroke="rgba(45,49,66,0.08)" stroke-width="0.8"/>
+      <line x1="80" y1="192" x2="960" y2="192" stroke="rgba(45,49,66,0.08)" stroke-width="0.8"/>
+      <line x1="80" y1="116" x2="960" y2="116" stroke="rgba(45,49,66,0.08)" stroke-width="0.8"/>
+      <line x1="80" y1="40"  x2="960" y2="40"  stroke="rgba(45,49,66,0.06)" stroke-width="0.8"/>
+
+      <line x1="80" y1="40" x2="80" y2="420" stroke="rgba(45,49,66,0.25)" stroke-width="1"/>
+      <line x1="80" y1="420" x2="960" y2="420" stroke="rgba(45,49,66,0.25)" stroke-width="1"/>
+
+      <text x="72" y="347" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="end">30</text>
+      <text x="72" y="271" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="end">60</text>
+      <text x="72" y="195" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="end">90</text>
+      <text x="72" y="119" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="end">120</text>
+      <text x="72" y="43"  fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="end">150</text>
+
+      <!-- series: x = 130 + 100*i, y = 420 - v*2.52 -->
+      <!-- 集成测试 (focal): 5 12 20 29 40 54 70 92 -->
+      <polyline points="130,407 230,390 330,370 430,347 530,319 630,284 730,244 830,188"
+                fill="none" stroke="#eb6c36" stroke-width="1.8" stroke-linejoin="round"/>
+      <circle cx="130" cy="407" r="4" fill="#eb6c36"/>
+      <circle cx="230" cy="390" r="4" fill="#eb6c36"/>
+      <circle cx="330" cy="370" r="4" fill="#eb6c36"/>
+      <circle cx="430" cy="347" r="4" fill="#eb6c36"/>
+      <circle cx="530" cy="319" r="4" fill="#eb6c36"/>
+      <circle cx="630" cy="284" r="4" fill="#eb6c36"/>
+      <circle cx="730" cy="244" r="4" fill="#eb6c36"/>
+      <circle cx="830" cy="188" r="4" fill="#eb6c36"/>
+
+      <!-- 单元测试: 24 33 45 58 70 84 96 112 -->
+      <polyline points="130,360 230,337 330,307 430,274 530,244 630,208 730,178 830,138"
+                fill="none" stroke="#7c8f6f" stroke-width="1.2" stroke-linejoin="round"/>
+
+      <!-- 规则门: 8 14 22 32 44 55 68 84 -->
+      <polyline points="130,400 230,385 330,365 430,339 530,309 630,281 730,249 830,208"
+                fill="none" stroke="#5e7a9b" stroke-width="1.2" stroke-linejoin="round"/>
+
+      <!-- 视觉回归: 2 4 8 13 20 28 38 52 -->
+      <polyline points="130,415 230,410 330,400 430,387 530,370 630,349 730,324 830,289"
+                fill="none" stroke="#b8915a" stroke-width="1.2" stroke-linejoin="round"/>
+
+      <text x="130" y="440" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">I1</text>
+      <text x="230" y="440" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">I2</text>
+      <text x="330" y="440" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">I3</text>
+      <text x="430" y="440" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">I4</text>
+      <text x="530" y="440" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">I5</text>
+      <text x="630" y="440" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">I6</text>
+      <text x="730" y="440" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">I7</text>
+      <text x="830" y="440" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">I8</text>
+
+      <line x1="40" y1="462" x2="960" y2="462" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <text x="40" y="478" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.18em">LEGEND</text>
+      <rect x="40" y="488" width="16" height="8" rx="2" fill="rgba(235,108,54,0.18)" stroke="#eb6c36" stroke-width="1"/>
+      <text x="64" y="497" fill="#4f5d75" font-size="8.5" font-family="'Geist', 'Noto Sans SC', sans-serif">集成测试(焦点)</text>
+      <rect x="190" y="488" width="16" height="8" rx="2" fill="rgba(124,143,111,0.18)" stroke="#7c8f6f" stroke-width="1"/>
+      <text x="214" y="497" fill="#4f5d75" font-size="8.5" font-family="'Geist', 'Noto Sans SC', sans-serif">单元测试</text>
+      <rect x="300" y="488" width="16" height="8" rx="2" fill="rgba(94,122,155,0.18)" stroke="#5e7a9b" stroke-width="1"/>
+      <text x="324" y="497" fill="#4f5d75" font-size="8.5" font-family="'Geist', 'Noto Sans SC', sans-serif">规则门</text>
+      <rect x="400" y="488" width="16" height="8" rx="2" fill="rgba(184,145,90,0.18)" stroke="#b8915a" stroke-width="1"/>
+      <text x="424" y="497" fill="#4f5d75" font-size="8.5" font-family="'Geist', 'Noto Sans SC', sans-serif">视觉回归 · 示意数据</text>
+    </svg>
+  </div>
+</body>
+</html>

@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>openBIMAgent G 系列变体（纠错纠偏）</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --bg:#F7F8FA; --panel:#FFFFFF; --panel-2:#F1F3F6; --border:#E2E5EA; --text:#1B2330; --muted:#5B6675;
+  --accent:#4F6BFF; --accent-soft:rgba(79,107,255,.10); --accent-text:#fff;
+  --ok:#059669; --warn:#D97706; --danger:#DC2626; --road:#E9ECF1; --gas:#9AA5B4;
+  --radius:8px; --shadow:0 10px 30px -10px rgba(20,28,45,.22),0 2px 6px rgba(20,28,45,.06);
+  --font:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif; --mono:ui-monospace,Consolas,"Courier New",monospace;
+}
+[data-mode="dark"]{
+  --bg:#10141A; --panel:#161B22; --panel-2:#1D242D; --border:#283040; --text:#E8ECF2; --muted:#93A0B2;
+  --accent:#6E8BFF; --accent-soft:rgba(110,139,255,.16); --accent-text:#0B1020;
+  --ok:#34D399; --warn:#FBBF24; --danger:#F87171; --road:#1B222C; --gas:#55606E;
+  --shadow:0 12px 34px -10px rgba(0,0,0,.6),0 2px 6px rgba(0,0,0,.4);
+}
+body{font-family:var(--font);font-size:13px;line-height:1.5;overflow:hidden;background:#0B0D10}
+.switcher{height:52px;background:#0B0D10;color:#E6EDF3;display:flex;align-items:center;gap:14px;padding:0 14px;border-bottom:1px solid #1E232B}
+.switcher .lab{font-size:11px;color:#8B98A8;margin-right:2px}
+.switcher button{background:#161B22;color:#C9D4E0;border:1px solid #2A323D;border-radius:6px;padding:5px 10px;font-size:12px;cursor:pointer;font-family:inherit}
+.switcher button.on{background:#4F6BFF;border-color:#4F6BFF;color:#fff}
+.switcher .spec{margin-left:auto;font-size:11px;color:#8B98A8;text-align:right;max-width:600px;line-height:1.35}
+
+.app{height:calc(100vh - 52px);background:var(--bg);color:var(--text);position:relative;overflow:hidden}
+.grow{flex:1}
+.sec{display:none;height:100%;position:relative}
+[data-layout="G1"] .sec-g1,[data-layout="G2"] .sec-g2,[data-layout="G3"] .sec-g3,[data-layout="G4"] .sec-g4{display:block}
+.scene-host{position:absolute;inset:0}
+.scene{width:100%;height:100%;display:block}
+
+.pill{display:inline-flex;align-items:center;gap:6px;background:var(--panel);border:1px solid var(--border);border-radius:999px;padding:5px 12px;font-size:12px;box-shadow:var(--shadow);white-space:nowrap}
+.pill b{font-weight:600}
+.pill .car{color:var(--muted);font-size:10px}
+.seg{display:inline-flex;background:var(--panel);border:1px solid var(--border);border-radius:999px;padding:3px;box-shadow:var(--shadow)}
+.seg span{font-size:12px;padding:4px 12px;border-radius:999px;color:var(--muted);cursor:pointer;white-space:nowrap}
+.seg span.on{background:var(--accent);color:var(--accent-text);font-weight:600}
+.btn{font-size:11px;padding:5px 10px;border-radius:var(--radius);border:1px solid var(--border);background:var(--panel-2);color:var(--text);cursor:pointer;white-space:nowrap}
+.btn.primary{background:var(--accent);color:var(--accent-text);border-color:var(--accent)}
+.btn.ghost{background:transparent;color:var(--muted)}
+.cap{font-size:11px;padding:3px 9px;border-radius:999px;background:var(--accent-soft);color:var(--accent);white-space:nowrap}
+.tag{font-size:10px;font-family:var(--mono);color:var(--muted);border:1px solid var(--border);border-radius:4px;padding:1px 5px;white-space:nowrap}
+.tl{position:absolute;left:14px;top:14px;display:flex;gap:8px;align-items:center}
+.tr{position:absolute;right:14px;top:14px;display:flex;gap:8px;align-items:center}
+.bl{position:absolute;left:14px;bottom:14px;display:flex;gap:8px;align-items:flex-end}
+.rc{position:absolute;right:14px;top:58px;width:300px}
+.bar{position:absolute;left:50%;bottom:16px;transform:translateX(-50%);width:min(620px,calc(100% - 460px));background:var(--panel);border:1px solid var(--border);border-radius:999px;box-shadow:var(--shadow);padding:8px 10px 8px 16px;display:flex;align-items:center;gap:8px}
+.bar .ph{color:var(--muted);font-size:12px;flex:1}
+.bar .send{width:26px;height:26px;border-radius:999px;background:var(--accent);color:var(--accent-text);display:flex;align-items:center;justify-content:center;font-size:12px}
+.fab{position:absolute;right:16px;bottom:16px;width:56px;height:56px;border-radius:999px;background:var(--accent);color:var(--accent-text);display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:10px;box-shadow:var(--shadow);line-height:1.2}
+.fab b{font-size:11px}
+.card{border:1px solid var(--border);border-radius:var(--radius);background:var(--panel);padding:10px;box-shadow:var(--shadow)}
+h4{font-size:12px;margin:0 0 6px}
+.kv{display:flex;justify-content:space-between;font-size:11px;font-family:var(--mono);padding:3px 0;border-bottom:1px dashed var(--border)}
+.kv:last-child{border-bottom:none}
+.kv span{color:var(--muted)}
+.rec{border:1px solid var(--border);border-left-width:3px;border-radius:var(--radius);padding:6px 8px;font-size:11px;background:var(--panel-2);margin-bottom:6px}
+.rec.ok{border-left-color:var(--ok)} .rec.warn{border-left-color:var(--warn)} .rec.fail{border-left-color:var(--danger)}
+.rec i{font-style:normal;color:var(--muted);font-size:10px;display:block;margin-top:2px}
+
+/* G2 时间轴 */
+.tlbar{position:absolute;left:50%;bottom:74px;transform:translateX(-50%);width:min(760px,calc(100% - 460px));background:var(--panel);border:1px solid var(--border);border-radius:14px;box-shadow:var(--shadow);padding:8px 12px;display:flex;align-items:center;gap:10px}
+.tlnodes{display:flex;align-items:center;flex:1}
+.tlnode{display:flex;flex-direction:column;align-items:center;gap:3px;font-size:10px;color:var(--muted);white-space:nowrap}
+.tlnode .n{width:20px;height:20px;border-radius:999px;border:1px solid var(--border);display:flex;align-items:center;justify-content:center;font-size:10px;background:var(--panel)}
+.tlnode.on{color:var(--text);font-weight:700}
+.tlnode.on .n{background:var(--accent);color:var(--accent-text);border-color:var(--accent)}
+.tlnode.done .n{color:var(--ok);border-color:var(--ok)}
+.tlsep{flex:1;height:2px;background:var(--border);margin:0 4px 14px}
+.tlsep.done{background:var(--ok)}
+
+/* G4 校验清单 */
+.check{position:absolute;right:14px;top:58px;width:300px;max-height:calc(100% - 150px);overflow:auto}
+.rule{display:flex;align-items:flex-start;gap:8px;padding:7px 0;border-bottom:1px solid var(--border);font-size:11px}
+.rule:last-child{border-bottom:none}
+.rule .mk{width:16px;height:16px;border-radius:4px;display:flex;align-items:center;justify-content:center;font-size:10px;color:#fff;flex:none;margin-top:1px}
+.rule.ok .mk{background:var(--ok)} .rule.fail .mk{background:var(--danger)}
+.rule .txt{flex:1}
+.rule .txt i{font-style:normal;display:block;color:var(--muted);font-size:10px;margin-top:1px}
+.rule .loc{font-size:10px;color:var(--accent);cursor:pointer;white-space:nowrap}
+
+/* G3 图例 */
+.legend{position:absolute;left:14px;bottom:14px;width:300px}
+.ramp{display:flex;height:8px;border-radius:4px;overflow:hidden;margin:6px 0 4px}
+.ramp i{flex:1}
+.ramp-l{display:flex;justify-content:space-between;font-size:10px;color:var(--muted);font-family:var(--mono)}
+</style>
+</head>
+<body data-layout="G1" data-mode="light">
+
+<div class="switcher">
+  <span class="lab">G 变体</span>
+  <button data-set-layout="G1" class="on">G1 纠偏对比</button>
+  <button data-set-layout="G2">G2 纠偏时间轴</button>
+  <button data-set-layout="G3">G3 偏差热力</button>
+  <button data-set-layout="G4">G4 规范校验</button>
+  <span class="lab" style="margin-left:8px">明暗</span>
+  <button data-set-mode="light" class="on">浅</button>
+  <button data-set-mode="dark">深</button>
+  <div class="spec" id="spec"></div>
+</div>
+
+<svg width="0" height="0" style="position:absolute"><defs>
+  <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse"><path d="M32 0H0V32" fill="none" stroke="var(--border)" stroke-width="1"/></pattern>
+</defs></svg>
+
+<div class="app">
+
+<section class="sec sec-g1">
+  <div class="scene-host" data-scene="overlay"></div>
+  <div class="tl">
+    <span class="pill"><b>openBIMAgent</b><span class="car">▾</span></span>
+    <span class="pill"><b>市政综合管网规划</b><span class="car">▾</span></span>
+    <span class="cap">Plan 规划</span>
+  </div>
+  <div class="tr">
+    <span class="seg"><span>纠偏前</span><span>纠偏后</span><span class="on">叠加对比</span></span>
+    <span class="pill">版本 <b>7</b><span class="car">▾</span></span>
+    <span class="btn primary">确认并导出</span>
+  </div>
+  <div class="rc">
+    <div class="card">
+      <h4>纠偏记录 · 3 轮</h4>
+      <div class="rec fail">iter1 · 检出 2 处碰撞<i>P-2 与 1# 燃气干管净距 0.32 m；P-4 与地下室净距 0.45 m</i></div>
+      <div class="rec warn">iter2 · 纠偏 2 处<i>P-2 平面偏移 0.42 m；P-4 绕行 1.10 m</i></div>
+      <div class="rec ok">iter3 · 收敛<i>碰撞 0 处；P-2 净距 0.90 m 仍低于规范 1.50 m，待人工复核</i></div>
+    </div>
+  </div>
+  <div class="bar"><span class="ph">描述需求，或输入 / 唤起命令（⌘K）</span><span class="tag">DeepSeek-V3</span><span class="send">↑</span></div>
+  <div class="fab"><b>4.2s</b>运行中</div>
+</section>
+
+<section class="sec sec-g2">
+  <div class="scene-host" data-scene="iter2"></div>
+  <div class="tl">
+    <span class="pill"><b>openBIMAgent</b><span class="car">▾</span></span>
+    <span class="pill"><b>市政综合管网规划</b><span class="car">▾</span></span>
+    <span class="cap">Plan 规划</span>
+  </div>
+  <div class="tr">
+    <span class="pill">版本 <b>7</b><span class="car">▾</span></span>
+    <span class="pill">3D 视口<span class="car">▾</span></span>
+    <span class="btn primary">确认并导出</span>
+  </div>
+  <div class="tlbar">
+    <span class="btn">⏮</span><span class="btn">⏸</span><span class="btn">⏭</span>
+    <div class="tlnodes">
+      <span class="tlnode done"><span class="n">1</span>需求</span><span class="tlsep done"></span>
+      <span class="tlnode done"><span class="n">2</span>iter1 碰撞2</span><span class="tlsep done"></span>
+      <span class="tlnode on"><span class="n">3</span>iter2 纠偏2</span><span class="tlsep"></span>
+      <span class="tlnode"><span class="n">4</span>iter3 收敛</span><span class="tlsep"></span>
+      <span class="tlnode"><span class="n">5</span>复核</span>
+    </div>
+    <span class="tag">1.0×</span>
+  </div>
+  <div class="bar"><span class="ph">对这一轮提要求，或输入 / 命令</span><span class="tag">DeepSeek-V3</span><span class="send">↑</span></div>
+  <div class="fab"><b>iter2</b>回放中</div>
+</section>
+
+<section class="sec sec-g3">
+  <div class="scene-host" data-scene="heat"></div>
+  <div class="tl">
+    <span class="pill"><b>openBIMAgent</b><span class="car">▾</span></span>
+    <span class="pill"><b>市政综合管网规划</b><span class="car">▾</span></span>
+    <span class="cap">Plan 规划</span>
+  </div>
+  <div class="tr">
+    <span class="seg"><span class="on">偏差</span><span>净距</span><span>埋深</span><span>坡度</span></span>
+    <span class="pill">版本 <b>7</b><span class="car">▾</span></span>
+    <span class="btn primary">确认并导出</span>
+  </div>
+  <div class="legend card">
+    <h4>偏差着色 · 与批准线位对比</h4>
+    <div class="ramp"><i style="background:var(--ok)"></i><i style="background:var(--warn)"></i><i style="background:var(--danger)"></i></div>
+    <div class="ramp-l"><span>≤0.05 m</span><span>0.05–0.20</span><span>&gt;0.20 m</span></div>
+    <div style="margin-top:8px">
+      <div class="kv"><span>最大偏差</span><b>0.42 m · P-2</b></div>
+      <div class="kv"><span>平均偏差</span><b>0.15 m</b></div>
+      <div class="kv"><span>超限管段</span><b>1 / 4</b></div>
+      <div class="kv"><span>累计纠偏</span><b>3 次</b></div>
+    </div>
+  </div>
+  <div class="bar"><span class="ph">描述需求，或输入 / 唤起命令（⌘K）</span><span class="tag">DeepSeek-V3</span><span class="send">↑</span></div>
+  <div class="fab"><b>4.2s</b>运行中</div>
+</section>
+
+<section class="sec sec-g4">
+  <div class="scene-host" data-scene="overlay"></div>
+  <div class="tl">
+    <span class="pill"><b>openBIMAgent</b><span class="car">▾</span></span>
+    <span class="pill"><b>市政综合管网规划</b><span class="car">▾</span></span>
+    <span class="cap">Plan 规划</span>
+  </div>
+  <div class="tr">
+    <span class="pill">版本 <b>7</b><span class="car">▾</span></span>
+    <span class="btn primary">确认并导出</span>
+  </div>
+  <div class="check card">
+    <h4>规范校验 · GB 50289-2016</h4>
+    <div class="rule ok"><span class="mk">✓</span><span class="txt">4.2.3 最小净距 ≥ 1.5 m<i>P-1 2.10 m · P-3 1.80 m · P-4 1.65 m</i></span><span class="loc">定位</span></div>
+    <div class="rule fail"><span class="mk">✗</span><span class="txt">4.2.3 最小净距 ≥ 1.5 m<i>P-2 与 1# 燃气干管 0.90 m</i></span><span class="loc">定位</span></div>
+    <div class="rule ok"><span class="mk">✓</span><span class="txt">4.3.1 最小埋深 ≥ 1.2 m<i>最小 1.48 m · P-2</i></span><span class="loc">定位</span></div>
+    <div class="rule ok"><span class="mk">✓</span><span class="txt">4.2.7 坡度 0.005–0.02<i>0.0078–0.0100</i></span><span class="loc">定位</span></div>
+    <div class="rule fail"><span class="mk">✗</span><span class="txt">4.4.2 检查井间距 ≤ 40 m<i>P-3 段 48.6 m</i></span><span class="loc">定位</span></div>
+    <div class="rule ok"><span class="mk">✓</span><span class="txt">4.1.5 最小管径 ≥ 300 mm<i>最小 DN300</i></span><span class="loc">定位</span></div>
+    <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">
+      <span class="btn primary">生成纠偏建议</span><span class="btn">仅看未通过</span>
+    </div>
+  </div>
+  <div class="bar"><span class="ph">描述需求，或输入 / 唤起命令（⌘K）</span><span class="tag">DeepSeek-V3</span><span class="send">↑</span></div>
+  <div class="fab"><b>2 项</b>未通过</div>
+</section>
+
+</div>
+
+<script>
+const SPEC = {
+  G1: "G1 纠偏对比：模型上叠加纠偏前（虚线）与纠偏后（实线），红圈是碰撞点，箭头标偏移量；左下角是三轮纠偏记录。",
+  G2: "G2 纠偏时间轴：底部一条细时间轴，节点是每一轮；点节点或回放，模型切到那一轮的状态，不占主界面。",
+  G3: "G3 偏差热力：管段按偏差着色，左下角是色带与统计；顶部可在偏差/净距/埋深/坡度之间切换着色口径。",
+  G4: "G4 规范校验：右侧浮层逐条列规范条文，通过打勾、不通过打叉，点「定位」跳到模型上对应位置。",
+}
+const specEl = document.getElementById("spec")
+function refresh(){ specEl.textContent = SPEC[document.body.dataset.layout] }
+document.querySelectorAll("[data-set-layout]").forEach(b => b.onclick = () => {
+  document.body.dataset.layout = b.dataset.setLayout
+  document.querySelectorAll("[data-set-layout]").forEach(x => x.classList.toggle("on", x === b))
+  refresh()
+})
+document.querySelectorAll("[data-set-mode]").forEach(b => b.onclick = () => {
+  document.body.dataset.mode = b.dataset.setMode
+  document.querySelectorAll("[data-set-mode]").forEach(x => x.classList.toggle("on", x === b))
+})
+
+/* ---------- 管网模型（示意但按真实要素画：道路、既有管线、井筒、管壁、碰撞、纠偏） ---------- */
+const NODES = [
+  {id:"MH-1", x:190, y:480}, {id:"MH-2", x:450, y:320}, {id:"MH-3", x:740, y:390},
+  {id:"MH-4", x:960, y:220}, {id:"MH-5", x:600, y:520},
+]
+const PIPES = [
+  {id:"P-1", a:"MH-1", b:"MH-2", dn:400, dev:0.02, slope:"0.0100", cover:"1.62", clear:"2.10"},
+  {id:"P-2", a:"MH-2", b:"MH-3", dn:400, dev:0.42, slope:"0.0091", cover:"1.48", clear:"0.90"},
+  {id:"P-3", a:"MH-3", b:"MH-4", dn:300, dev:0.05, slope:"0.0085", cover:"1.71", clear:"1.80"},
+  {id:"P-4", a:"MH-2", b:"MH-5", dn:300, dev:0.11, slope:"0.0078", cover:"1.55", clear:"1.65"},
+]
+const node = id => NODES.find(n => n.id === id)
+const devColor = d => d <= 0.05 ? "var(--ok)" : d <= 0.20 ? "var(--warn)" : "var(--danger)"
+function labelPos(a, b, off){
+  const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy)
+  let nx = -dy / len, ny = dx / len
+  if (Math.abs(nx) > Math.abs(ny)) { if (nx > 0) { nx = -nx; ny = -ny } }
+  else if (ny > 0) { nx = -nx; ny = -ny }
+  return {x: (a.x + b.x) / 2 + nx * off, y: (a.y + b.y) / 2 + ny * off}
+}
+
+function buildScene(mode){
+  const W = 1366, H = 716
+  let s = `<svg class="scene" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid slice">`
+  s += `<rect width="${W}" height="${H}" fill="url(#grid)"/>`
+  // 道路（管线沿路敷设）
+  s += `<polyline points="190,480 450,320 740,390 960,220" fill="none" stroke="var(--road)" stroke-width="74" stroke-linejoin="round" stroke-linecap="round"/>`
+  s += `<polyline points="190,480 450,320 740,390 960,220" fill="none" stroke="var(--border)" stroke-width="1" stroke-dasharray="14 10"/>`
+  // 建筑物地下室
+  s += `<rect x="660" y="118" width="190" height="118" fill="var(--panel)" fill-opacity=".55" stroke="var(--warn)" stroke-width="2" stroke-dasharray="7 5"/>`
+  s += `<text x="670" y="110" font-size="12" fill="var(--warn)" font-family="var(--mono)">building-1 地下室 · 底板 -4.20 m</text>`
+  // 既有 1# 燃气干管
+  s += `<line x1="380" y1="185" x2="780" y2="375" stroke="var(--gas)" stroke-width="13" stroke-linecap="round"/>`
+  s += `<line x1="380" y1="185" x2="780" y2="375" stroke="var(--panel)" stroke-width="2" stroke-dasharray="10 8"/>`
+  s += `<text x="388" y="174" font-size="12" fill="var(--gas)" font-family="var(--mono)">1# 燃气干管 DN300（既有）</text>`
+
+  const iter = mode === "iter2" ? 2 : 3
+  const showGhost = mode === "overlay" || mode === "iter2"
+  const heat = mode === "heat"
+
+  // 纠偏前 P-2 路径（虚线）与碰撞点
+  if (showGhost){
+    s += `<polyline points="450,320 580,280 740,390" fill="none" stroke="var(--danger)" stroke-width="5" stroke-dasharray="9 7" opacity=".85"/>`
+    s += `<circle cx="580" cy="280" r="20" fill="var(--danger)" fill-opacity=".18" stroke="var(--danger)" stroke-width="2"/>`
+    s += `<text x="606" y="268" font-size="12" fill="var(--danger)" font-family="var(--mono)">碰撞 · 净距 0.32 m</text>`
+    s += `<line x1="580" y1="302" x2="566" y2="344" stroke="var(--accent)" stroke-width="2.5" marker-end="url(#ah)"/>`
+    s += `<text x="606" y="320" font-size="12" fill="var(--accent)" font-family="var(--mono)">纠偏 0.42 m</text>`
+  }
+  if (iter === 3 && mode === "overlay"){
+    s += `<circle cx="566" cy="347" r="15" fill="var(--warn)" fill-opacity=".18" stroke="var(--warn)" stroke-width="2"/>`
+    s += `<text x="600" y="404" font-size="12" fill="var(--warn)" font-family="var(--mono)">净距 0.90 m &lt; 1.50 m</text>`
+  }
+
+  // 管段
+  PIPES.forEach(p => {
+    const a = node(p.a), b = node(p.b)
+    const col = heat ? devColor(p.dev) : "var(--accent)"
+    s += `<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" stroke="${col}" stroke-width="18" stroke-linecap="round" opacity=".18"/>`
+    s += `<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" stroke="${col}" stroke-width="9" stroke-linecap="round"/>`
+    s += `<line x1="${a.x}" y1="${a.y-2}" x2="${b.x}" y2="${b.y-2}" stroke="#fff" stroke-width="2" opacity=".45" stroke-linecap="round"/>`
+    if (showGhost && p.id === "P-2") return
+    const l1 = labelPos(a, b, 24), l2 = labelPos(a, b, 42)
+    s += `<text x="${l1.x}" y="${l1.y}" text-anchor="middle" font-size="12" fill="var(--text)" font-family="var(--mono)">${p.id} DN${p.dn}</text>`
+    if (heat) s += `<text x="${l2.x}" y="${l2.y}" text-anchor="middle" font-size="12" fill="${col}" font-family="var(--mono)">偏差 ${p.dev.toFixed(2)} m</text>`
+    else s += `<text x="${l2.x}" y="${l2.y}" text-anchor="middle" font-size="11" fill="var(--muted)" font-family="var(--mono)">i=${p.slope} · 埋深 ${p.cover} m</text>`
+  })
+
+  // 检查井（井筒 + 井盖）
+  NODES.forEach(n => {
+    s += `<rect x="${n.x-15}" y="${n.y-2}" width="30" height="34" fill="var(--panel)" stroke="var(--text)" stroke-width="2"/>`
+    s += `<ellipse cx="${n.x}" cy="${n.y-2}" rx="17" ry="10" fill="var(--panel-2)" stroke="var(--text)" stroke-width="2"/>`
+    s += `<text x="${n.x-20}" y="${n.y+50}" font-size="12" fill="var(--muted)" font-family="var(--mono)">${n.id}</text>`
+  })
+  s += `<defs><marker id="ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="var(--accent)"/></marker></defs>`
+  s += `</svg>`
+  return s
+}
+
+document.querySelectorAll(".scene-host").forEach(h => { h.innerHTML = buildScene(h.dataset.scene) })
+refresh()
+</script>
+</body>
+</html>

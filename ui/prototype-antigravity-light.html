@@ -1,0 +1,708 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>openBIMAgent · Antigravity Light</title>
+<style>
+/* ============================================================
+   openBIMAgent — Antigravity / Agent Manager 风格（纯白主题）
+   三栏：Workspaces + Playground | Inbox | Conversation + Artifacts
+   参考形态：白色浅灰面板 / 1px 描边 / 8-10px 圆角 / Google 蓝强调
+   ============================================================ */
+:root{
+  --bg:#ffffff;
+  --bg-side:#f8f9fb;
+  --bg-sub:#f3f5f8;
+  --bg-hover:#eef1f5;
+  --bg-active:#e9f0fe;
+  --bg-card:#ffffff;
+  --line:#e5e8ed;
+  --line-strong:#d7dce3;
+  --tx:#1f2328;
+  --tx2:#5b6470;
+  --tx3:#939ba6;
+  --blue:#1a73e8;
+  --blue-hover:#1765cc;
+  --blue-weak:#eaf2fe;
+  --green:#137333;
+  --green-weak:#e6f4ea;
+  --amber:#a76400;
+  --amber-weak:#fef5e2;
+  --purple:#6b46c1;
+  --purple-weak:#f2ecfd;
+  --red:#c5221f;
+  --shadow:0 1px 2px rgba(16,24,40,.04),0 4px 12px rgba(16,24,40,.04);
+  --r:10px;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{
+  font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;
+  font-size:13px;color:var(--tx);background:var(--bg);
+  -webkit-font-smoothing:antialiased;overflow:hidden;
+}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+input,textarea{font:inherit;color:inherit;outline:none}
+::-webkit-scrollbar{width:8px;height:8px}
+::-webkit-scrollbar-thumb{background:#d9dee6;border-radius:8px;border:2px solid transparent;background-clip:padding-box}
+::-webkit-scrollbar-thumb:hover{background:#c3cad4;background-clip:padding-box;border:2px solid transparent}
+::-webkit-scrollbar-track{background:transparent}
+
+.app{height:100vh;display:grid;grid-template-rows:48px minmax(0,1fr) 26px}
+
+/* ---------- Header ---------- */
+.header{
+  display:flex;align-items:center;gap:14px;padding:0 14px;
+  border-bottom:1px solid var(--line);background:var(--bg);
+}
+.logo{display:flex;align-items:center;gap:9px;min-width:218px}
+.logo-mark{
+  width:24px;height:24px;border-radius:7px;flex:none;
+  background:linear-gradient(135deg,#1a73e8 0%,#4f9cf9 55%,#8ab4f8 100%);
+  display:grid;place-items:center;box-shadow:0 1px 3px rgba(26,115,232,.28)
+}
+.logo-mark svg{width:14px;height:14px}
+.logo-name{font-size:13.5px;font-weight:650;letter-spacing:-.2px}
+.logo-tag{
+  font-size:10px;font-weight:600;color:var(--blue);background:var(--blue-weak);
+  padding:2px 6px;border-radius:5px;letter-spacing:.1px
+}
+.crumb{display:flex;align-items:center;gap:7px;color:var(--tx2);font-size:12px}
+.crumb .sep{color:var(--tx3)}
+.crumb strong{color:var(--tx);font-weight:550}
+.hdr-spacer{flex:1}
+.hdr-search{
+  display:flex;align-items:center;gap:7px;width:230px;height:28px;padding:0 9px;
+  border:1px solid var(--line);border-radius:7px;background:var(--bg-side);color:var(--tx3);font-size:11.5px
+}
+.hdr-search kbd{
+  margin-left:auto;font-size:10px;font-family:inherit;color:var(--tx3);
+  border:1px solid var(--line-strong);border-radius:4px;padding:0 4px;background:#fff
+}
+.icon-btn{
+  width:28px;height:28px;border-radius:7px;display:grid;place-items:center;color:var(--tx2)
+}
+.icon-btn:hover{background:var(--bg-hover);color:var(--tx)}
+.icon-btn svg{width:15px;height:15px}
+.avatar{
+  width:26px;height:26px;border-radius:50%;background:#dbe7fb;color:#1a56b8;
+  display:grid;place-items:center;font-size:11px;font-weight:700;border:1px solid #c8dcf8
+}
+
+/* ---------- Main 3 columns ---------- */
+.main{display:grid;grid-template-columns:232px 296px minmax(0,1fr);min-height:0}
+
+/* Rail */
+.rail{background:var(--bg-side);border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
+.rail-top{padding:12px 11px 10px}
+.new-btn{
+  width:100%;height:32px;border-radius:8px;background:var(--blue);color:#fff;
+  font-size:12.5px;font-weight:600;display:flex;align-items:center;justify-content:center;gap:7px;
+  box-shadow:0 1px 2px rgba(26,115,232,.25)
+}
+.new-btn:hover{background:var(--blue-hover)}
+.new-btn svg{width:14px;height:14px}
+.rail-scroll{flex:1;overflow-y:auto;padding:2px 8px 12px}
+.group{margin-top:14px}
+.group-title{
+  display:flex;align-items:center;justify-content:space-between;
+  padding:0 8px 6px;font-size:10.5px;font-weight:650;letter-spacing:.55px;
+  text-transform:uppercase;color:var(--tx3)
+}
+.group-title .add{font-size:15px;line-height:1;color:var(--tx3);padding:0 2px}
+.group-title .add:hover{color:var(--blue)}
+.nav-item{
+  width:100%;display:flex;align-items:center;gap:9px;height:30px;padding:0 8px;
+  border-radius:7px;font-size:12.5px;color:var(--tx2);text-align:left
+}
+.nav-item:hover{background:var(--bg-hover);color:var(--tx)}
+.nav-item.active{background:var(--bg-active);color:#14539f;font-weight:600}
+.nav-item svg{width:15px;height:15px;flex:none;opacity:.85}
+.nav-item .txt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+.nav-item .count{
+  font-size:10.5px;min-width:17px;height:17px;padding:0 5px;border-radius:5px;
+  background:#e7eaef;color:var(--tx2);display:grid;place-items:center;font-weight:600
+}
+.nav-item.active .count{background:#d5e5fc;color:#14539f}
+.dot{width:7px;height:7px;border-radius:50%;flex:none}
+.dot.g{background:#34a853}.dot.b{background:var(--blue)}.dot.a{background:#f9ab00}
+.rail-foot{border-top:1px solid var(--line);padding:9px 11px;display:flex;align-items:center;gap:9px}
+.rail-foot .avatar{width:25px;height:25px;font-size:10px}
+.rail-foot .u{line-height:1.3;flex:1;min-width:0}
+.rail-foot .u b{display:block;font-size:11.5px;font-weight:600}
+.rail-foot .u span{font-size:10.5px;color:var(--tx3)}
+.theme-chip{
+  font-size:10px;color:var(--tx2);background:#fff;border:1px solid var(--line-strong);
+  border-radius:5px;padding:3px 6px;display:flex;align-items:center;gap:4px
+}
+
+/* Inbox */
+.inbox{border-right:1px solid var(--line);background:var(--bg);display:flex;flex-direction:column;min-height:0}
+.inbox-head{padding:14px 14px 10px;border-bottom:1px solid var(--line)}
+.inbox-title{display:flex;align-items:center;justify-content:space-between;margin-bottom:11px}
+.inbox-title h2{font-size:14px;font-weight:650;letter-spacing:-.2px}
+.inbox-title .n{font-size:11px;color:var(--tx3);font-weight:500}
+.filters{display:flex;gap:5px}
+.filter{
+  font-size:11px;padding:4px 9px;border-radius:6px;color:var(--tx2);border:1px solid transparent
+}
+.filter:hover{background:var(--bg-hover)}
+.filter.on{background:var(--bg-active);color:#14539f;font-weight:600;border-color:#d3e3fd}
+.inbox-list{flex:1;overflow-y:auto;padding:8px}
+.task{
+  width:100%;text-align:left;padding:10px 10px 9px;border-radius:9px;
+  border:1px solid transparent;margin-bottom:3px;display:block
+}
+.task:hover{background:var(--bg-side)}
+.task.on{background:var(--bg-active);border-color:#d3e3fd}
+.task-row1{display:flex;align-items:center;gap:7px;margin-bottom:5px}
+.task-status{font-size:10px;font-weight:650;letter-spacing:.1px;display:flex;align-items:center;gap:5px}
+.s-running{color:var(--blue)}.s-review{color:var(--amber)}.s-done{color:var(--green)}.s-idle{color:var(--tx3)}
+.task-time{margin-left:auto;font-size:10.5px;color:var(--tx3)}
+.task-name{font-size:12.5px;font-weight:560;line-height:1.45;margin-bottom:4px;color:var(--tx)}
+.task.on .task-name{color:#104a94}
+.task-sub{font-size:11px;color:var(--tx2);line-height:1.45;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.task-tags{display:flex;gap:5px;margin-top:8px;flex-wrap:wrap}
+.tag{font-size:10px;padding:2px 6px;border-radius:5px;background:var(--bg-sub);color:var(--tx2);border:1px solid var(--line)}
+.tag.blue{background:var(--blue-weak);color:#14539f;border-color:#d8e8fd}
+.tag.purple{background:var(--purple-weak);color:var(--purple);border-color:#e6dcfb}
+.progress{height:3px;border-radius:3px;background:#e8ebf0;margin-top:9px;overflow:hidden}
+.progress i{display:block;height:100%;background:var(--blue);border-radius:3px}
+
+/* Work area */
+.work{display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--bg)}
+.work-head{padding:11px 18px 0;border-bottom:1px solid var(--line)}
+.work-title-row{display:flex;align-items:center;gap:9px}
+.work-title{font-size:14.5px;font-weight:650;letter-spacing:-.2px}
+.badge{
+  display:inline-flex;align-items:center;gap:5px;font-size:10.5px;font-weight:600;
+  padding:3px 8px;border-radius:20px
+}
+.badge.running{background:var(--blue-weak);color:#14539f}
+.badge.done{background:var(--green-weak);color:var(--green)}
+.work-meta{margin-left:auto;font-size:11px;color:var(--tx3)}
+.tabs{display:flex;gap:2px;margin-top:10px}
+.tab{
+  padding:7px 11px 9px;font-size:12px;color:var(--tx2);border-bottom:2px solid transparent;
+  display:flex;align-items:center;gap:6px;white-space:nowrap
+}
+.tab:hover{color:var(--tx)}
+.tab.on{color:var(--blue);border-bottom-color:var(--blue);font-weight:600}
+.tab .cnt{font-size:10px;background:var(--bg-sub);border-radius:4px;padding:1px 5px;color:var(--tx2)}
+.tab svg{width:13px;height:13px}
+
+.work-body{flex:1;overflow-y:auto;padding:18px 22px 8px;min-height:0}
+.panel{display:none;max-width:860px;margin:0 auto}
+.panel.on{display:block}
+
+/* Conversation */
+.msg{display:flex;gap:10px;margin-bottom:18px}
+.msg-av{
+  width:26px;height:26px;border-radius:7px;flex:none;display:grid;place-items:center;
+  font-size:10px;font-weight:700
+}
+.msg-av.user{background:#e8eaee;color:var(--tx2)}
+.msg-av.agent{background:linear-gradient(135deg,#1a73e8,#7baaf7);color:#fff}
+.msg-main{flex:1;min-width:0}
+.msg-who{font-size:11.5px;font-weight:650;margin-bottom:5px;display:flex;align-items:center;gap:7px}
+.msg-who span{font-weight:400;color:var(--tx3);font-size:10.5px}
+.msg-text{font-size:12.5px;line-height:1.7;color:var(--tx)}
+.user-bubble{
+  background:var(--bg-side);border:1px solid var(--line);border-radius:10px;
+  padding:11px 13px;font-size:12.5px;line-height:1.65
+}
+.steps{margin:12px 0 0;border:1px solid var(--line);border-radius:var(--r);overflow:hidden;background:var(--bg-card)}
+.step{display:flex;align-items:flex-start;gap:10px;padding:9px 12px;border-bottom:1px solid var(--line);font-size:12px}
+.step:last-child{border-bottom:0}
+.step-ic{
+  width:16px;height:16px;border-radius:50%;flex:none;display:grid;place-items:center;
+  font-size:9px;font-weight:700;margin-top:1px
+}
+.step-ic.ok{background:var(--green-weak);color:var(--green)}
+.step-ic.run{background:var(--blue-weak);color:var(--blue)}
+.step-ic.wait{background:var(--bg-sub);color:var(--tx3)}
+.step-txt{flex:1;color:var(--tx)}
+.step-txt small{display:block;color:var(--tx3);font-size:10.5px;margin-top:2px}
+.step-dur{font-size:10.5px;color:var(--tx3)}
+.artifact-card{
+  display:flex;align-items:center;gap:11px;padding:11px 12px;margin-top:12px;
+  border:1px solid var(--line);border-radius:var(--r);background:var(--bg-card);box-shadow:var(--shadow)
+}
+.artifact-card:hover{border-color:#bcd4f6;background:#fcfdff}
+.art-ic{
+  width:30px;height:30px;border-radius:8px;background:var(--blue-weak);color:var(--blue);
+  display:grid;place-items:center;flex:none
+}
+.art-ic svg{width:15px;height:15px}
+.art-info{flex:1;min-width:0}
+.art-info b{display:block;font-size:12px;font-weight:600;margin-bottom:2px}
+.art-info span{font-size:10.5px;color:var(--tx3)}
+.art-open{font-size:11px;color:var(--blue);font-weight:600}
+.preview{
+  margin-top:14px;border:1px solid var(--line);border-radius:var(--r);overflow:hidden;background:var(--bg-card)
+}
+.preview-bar{
+  height:32px;display:flex;align-items:center;gap:7px;padding:0 11px;
+  border-bottom:1px solid var(--line);background:var(--bg-side);font-size:11px;color:var(--tx2)
+}
+.preview-bar .dots{display:flex;gap:4px;margin-right:5px}
+.preview-bar .dots i{width:7px;height:7px;border-radius:50%;background:#d7dce3}
+.preview-bar .url{
+  margin-left:6px;background:#fff;border:1px solid var(--line);border-radius:5px;
+  padding:2px 8px;color:var(--tx3);font-size:10.5px
+}
+.preview-bar .live{margin-left:auto;color:var(--green);font-size:10.5px;font-weight:600}
+.preview-canvas{height:186px;background:#fbfcfe;position:relative;overflow:hidden}
+.preview-canvas svg{width:100%;height:100%;display:block}
+.canvas-label{
+  position:absolute;left:12px;bottom:10px;background:rgba(255,255,255,.92);
+  border:1px solid var(--line);border-radius:6px;padding:4px 8px;font-size:10.5px;color:var(--tx2)
+}
+
+/* Artifact panels */
+.doc{border:1px solid var(--line);border-radius:var(--r);background:var(--bg-card);overflow:hidden}
+.doc-head{padding:13px 16px;border-bottom:1px solid var(--line);background:var(--bg-side)}
+.doc-head b{font-size:13px;display:block;margin-bottom:3px}
+.doc-head span{font-size:11px;color:var(--tx3)}
+.doc-body{padding:16px 18px;font-size:12.5px;line-height:1.8}
+.doc-body h3{font-size:12.5px;margin:16px 0 7px;font-weight:650}
+.doc-body h3:first-child{margin-top:0}
+.doc-body p{color:var(--tx2);margin-bottom:8px}
+.doc-body ul{padding-left:18px;color:var(--tx2)}
+.doc-body li{margin-bottom:5px}
+.code{
+  font-family:"SFMono-Regular",Consolas,"Liberation Mono",monospace;font-size:11.5px;
+  background:var(--bg-side);border:1px solid var(--line);border-radius:8px;padding:11px 13px;
+  line-height:1.65;color:var(--tx2);white-space:pre-wrap;margin:9px 0
+}
+.code .add{color:#137333}.code .del{color:#c5221f}.code .key{color:#6b46c1}
+.kv{display:grid;grid-template-columns:120px 1fr;gap:8px 14px;font-size:12px}
+.kv dt{color:var(--tx3)}.kv dd{color:var(--tx)}
+.checklist{list-style:none;padding:0}
+.checklist li{display:flex;align-items:center;gap:9px;padding:8px 2px;border-bottom:1px solid var(--line);color:var(--tx2)}
+.checklist li:last-child{border-bottom:0}
+.check{
+  width:15px;height:15px;border-radius:4px;border:1.5px solid var(--line-strong);flex:none;
+  display:grid;place-items:center;font-size:10px;color:#fff
+}
+.check.ok{background:#34a853;border-color:#34a853}
+.check.run{border-color:var(--blue);border-top-color:transparent;animation:spin .9s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.metric-row{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:16px}
+.metric{border:1px solid var(--line);border-radius:9px;padding:11px 13px;background:var(--bg-card)}
+.metric b{display:block;font-size:19px;font-weight:650;letter-spacing:-.5px;margin-bottom:3px}
+.metric span{font-size:10.5px;color:var(--tx3)}
+.metric.g b{color:var(--green)}.metric.b b{color:var(--blue)}
+
+/* Composer */
+.composer{padding:10px 22px 14px;max-width:860px;width:100%;margin:0 auto}
+.composer-box{
+  border:1px solid var(--line-strong);border-radius:12px;background:#fff;
+  box-shadow:0 1px 3px rgba(16,24,40,.05),0 6px 18px rgba(16,24,40,.05);overflow:hidden
+}
+.composer-box:focus-within{border-color:#9dc0f5;box-shadow:0 0 0 3px rgba(26,115,232,.09)}
+.composer-box textarea{
+  width:100%;border:0;resize:none;padding:12px 14px 6px;font-size:12.5px;
+  line-height:1.6;background:transparent;min-height:46px
+}
+.composer-box textarea::placeholder{color:var(--tx3)}
+.composer-tools{display:flex;align-items:center;gap:5px;padding:5px 8px 8px}
+.tool{
+  display:flex;align-items:center;gap:5px;height:25px;padding:0 8px;border-radius:6px;
+  font-size:11px;color:var(--tx2);border:1px solid transparent
+}
+.tool:hover{background:var(--bg-hover);color:var(--tx)}
+.tool svg{width:13px;height:13px}
+.tool.sel{background:var(--bg-active);color:#14539f;font-weight:600;border-color:#d3e3fd}
+.tool-sep{width:1px;height:16px;background:var(--line);margin:0 4px}
+.send{
+  margin-left:auto;width:29px;height:29px;border-radius:8px;background:var(--blue);color:#fff;
+  display:grid;place-items:center
+}
+.send:hover{background:var(--blue-hover)}
+.send svg{width:14px;height:14px}
+.composer-hint{text-align:center;font-size:10.5px;color:var(--tx3);margin-top:7px}
+.composer-hint kbd{font-family:inherit;border:1px solid var(--line);border-radius:4px;padding:0 3px;background:var(--bg-side)}
+
+/* Status bar */
+.status{
+  display:flex;align-items:center;gap:14px;padding:0 12px;border-top:1px solid var(--line);
+  background:var(--bg-side);font-size:10.5px;color:var(--tx2)
+}
+.status .item{display:flex;align-items:center;gap:5px}
+.status svg{width:11px;height:11px}
+.status .sp{flex:1}
+.status .ok{color:var(--green)}
+.ctx-bar{width:64px;height:4px;border-radius:3px;background:#e2e6ec;overflow:hidden}
+.ctx-bar i{display:block;height:100%;width:32%;background:var(--blue);border-radius:3px}
+</style>
+</head>
+<body>
+<div class="app">
+
+  <!-- ===== Header ===== -->
+  <header class="header">
+    <div class="logo">
+      <div class="logo-mark">
+        <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 2 3 7v10l9 5 9-5V7z"/><path d="M3 7l9 5 9-5M12 12v10"/>
+        </svg>
+      </div>
+      <span class="logo-name">openBIMAgent</span>
+      <span class="logo-tag">Agent Manager</span>
+    </div>
+    <div class="crumb">
+      <span>工作区</span><span class="sep">/</span><strong>市政综合管网试点</strong>
+      <span class="sep">/</span><span>管线碰撞复核</span>
+    </div>
+    <div class="hdr-spacer"></div>
+    <div class="hdr-search">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      搜索任务、产物、命令…
+      <kbd>⌘P</kbd>
+    </div>
+    <button class="icon-btn" title="设置">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1-2.8 2.8-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V21h-4v-.2A1.6 1.6 0 0 0 9 19.3a1.6 1.6 0 0 0-1.8.3l-.1.1-2.8-2.8.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3v-4h.2A1.6 1.6 0 0 0 4.7 9a1.6 1.6 0 0 0-.3-1.8l-.1-.1 2.8-2.8.1.1a1.6 1.6 0 0 0 1.8.3H9a1.6 1.6 0 0 0 1-1.5V3h4v.2a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1 2.8 2.8-.1.1a1.6 1.6 0 0 0-.3 1.8V9a1.6 1.6 0 0 0 1.5 1H21v4h-.2a1.6 1.6 0 0 0-1.4 1z"/></svg>
+    </button>
+    <button class="icon-btn" title="通知">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg>
+    </button>
+    <div class="avatar">ZJ</div>
+  </header>
+
+  <div class="main">
+
+    <!-- ===== Rail ===== -->
+    <aside class="rail">
+      <div class="rail-top">
+        <button class="new-btn" onclick="alert('演示原型：新建任务会调用现有 NewTaskDialog')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+          新建任务
+        </button>
+      </div>
+      <div class="rail-scroll">
+        <div class="group">
+          <div class="group-title">工作区 <span class="add">+</span></div>
+          <button class="nav-item active"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7h6l2 2h10v10H3z"/></svg><span class="txt">市政综合管网试点</span><span class="count">3</span></button>
+          <button class="nav-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7h6l2 2h10v10H3z"/></svg><span class="txt">OpenBIMForge</span></button>
+          <button class="nav-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7h6l2 2h10v10H3z"/></svg><span class="txt">单体资产高精建模</span></button>
+        </div>
+        <div class="group">
+          <div class="group-title">Agent Manager</div>
+          <button class="nav-item" data-tab="conversation"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 4h16v12H8l-4 4z"/></svg><span class="txt">Inbox</span><span class="count">4</span></button>
+          <button class="nav-item" data-tab="plan"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M8 4h8l4 4v12H4V4z"/><path d="M8 12h8M8 16h5"/></svg><span class="txt">Artifacts</span><span class="count">6</span></button>
+          <button class="nav-item" data-tab="preview"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M3 8h18"/></svg><span class="txt">Browser Preview</span></button>
+          <button class="nav-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 3v18M3 12h18"/></svg><span class="txt">Playground</span></button>
+        </div>
+        <div class="group">
+          <div class="group-title">技能与领域包</div>
+          <button class="nav-item"><span class="dot g"></span><span class="txt">domain_packs / municipal</span></button>
+          <button class="nav-item"><span class="dot b"></span><span class="txt">CEGIS 算子沙箱</span></button>
+          <button class="nav-item"><span class="dot a"></span><span class="txt">IFC4 校验规则</span></button>
+        </div>
+      </div>
+      <div class="rail-foot">
+        <div class="avatar">ZJ</div>
+        <div class="u"><b>zjy</b><span>本地工作区</span></div>
+        <span class="theme-chip">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+          白色
+        </span>
+      </div>
+    </aside>
+
+    <!-- ===== Inbox ===== -->
+    <section class="inbox">
+      <div class="inbox-head">
+        <div class="inbox-title"><h2>Inbox</h2><span class="n">4 个任务</span></div>
+        <div class="filters">
+          <button class="filter on" data-filter="all">全部</button>
+          <button class="filter" data-filter="running">运行中</button>
+          <button class="filter" data-filter="review">待审核</button>
+        </div>
+      </div>
+      <div class="inbox-list" id="inboxList">
+        <button class="task on" data-status="running" data-title="市政综合管网 · 管线碰撞复核" onclick="selectTask(this)">
+          <div class="task-row1"><span class="task-status s-running"><span class="dot b"></span>RUNNING</span><span class="task-time">2m</span></div>
+          <div class="task-name">市政综合管网 · 管线碰撞复核</div>
+          <div class="task-sub">正在执行 CEGIS 算子，检查 DN500 与电力管廊净距…</div>
+          <div class="task-tags"><span class="tag blue">municipal_utility</span><span class="tag">Gemini 3 Pro</span></div>
+          <div class="progress"><i style="width:62%"></i></div>
+        </button>
+        <button class="task" data-status="review" data-title="单体资产高精建模 · IFC4 属性集补齐" onclick="selectTask(this)">
+          <div class="task-row1"><span class="task-status s-review"><span class="dot a"></span>AWAITING REVIEW</span><span class="task-time">18m</span></div>
+          <div class="task-name">单体资产高精建模 · IFC4 属性集补齐</div>
+          <div class="task-sub">实施计划已生成，等待你的审核再写入模型</div>
+          <div class="task-tags"><span class="tag purple">single_asset_hero</span><span class="tag">Plan Mode</span></div>
+        </button>
+        <button class="task" data-status="done" data-title="IFC4 属性集一致性校验" onclick="selectTask(this)">
+          <div class="task-row1"><span class="task-status s-done"><span class="dot g"></span>SUCCESS</span><span class="task-time">1h</span></div>
+          <div class="task-name">IFC4 属性集一致性校验</div>
+          <div class="task-sub">128 个构件通过，2 处 Pset 命名已自动修正</div>
+          <div class="task-tags"><span class="tag">Walkthrough</span><span class="tag">128 entities</span></div>
+        </button>
+        <button class="task" data-status="idle" data-title="闸前水尺标定数据接入" onclick="selectTask(this)">
+          <div class="task-row1"><span class="task-status s-idle"><span class="dot" style="background:#c8cdd5"></span>IDLE</span><span class="task-time">昨天</span></div>
+          <div class="task-name">闸前水尺标定数据接入</div>
+          <div class="task-sub">等待补充京津冀测段精度分桶统计口径</div>
+          <div class="task-tags"><span class="tag">H / N 测段</span></div>
+        </button>
+      </div>
+    </section>
+
+    <!-- ===== Work ===== -->
+    <section class="work">
+      <div class="work-head">
+        <div class="work-title-row">
+          <span class="work-title" id="workTitle">市政综合管网 · 管线碰撞复核</span>
+          <span class="badge running" id="workBadge"><span class="dot b"></span>运行中</span>
+          <span class="work-meta">会话 sess_8f2c41 · 14 条事件</span>
+        </div>
+        <div class="tabs" id="tabs">
+          <button class="tab on" data-tab="conversation">对话</button>
+          <button class="tab" data-tab="plan">实施计划</button>
+          <button class="tab" data-tab="tasks">任务清单</button>
+          <button class="tab" data-tab="walkthrough">走查报告 <span class="cnt">3</span></button>
+          <button class="tab" data-tab="preview">浏览器预览</button>
+        </div>
+      </div>
+
+      <div class="work-body" id="workBody">
+
+        <!-- Conversation -->
+        <div class="panel on" data-panel="conversation">
+          <div class="msg">
+            <div class="msg-av user">ZJ</div>
+            <div class="msg-main">
+              <div class="msg-who">你 <span>10:42</span></div>
+              <div class="user-bubble">复核北侧道路 DN500 给水管与电力管廊的净距，按 CJJ/T 相关净距要求出一份冲突清单，并同步更新 IFC 模型。</div>
+            </div>
+          </div>
+
+          <div class="msg">
+            <div class="msg-av agent">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2"><path d="M12 2 3 7v10l9 5 9-5V7z"/><path d="M3 7l9 5 9-5M12 12v10"/></svg>
+            </div>
+            <div class="msg-main">
+              <div class="msg-who">Agent <span>Planning Mode · Gemini 3 Pro</span></div>
+              <div class="msg-text">已读取工作区内的 <code>compiled_utility_ir.json</code> 与领域包 <code>municipal</code>，先生成实施计划供你审核，再执行几何校验。</div>
+
+              <div class="steps">
+                <div class="step"><span class="step-ic ok">✓</span><span class="step-txt">加载 IR 几何与领域规则<small>domain_packs / municipal · 12 条净距规则</small></span><span class="step-dur">0.8s</span></div>
+                <div class="step"><span class="step-ic ok">✓</span><span class="step-txt">解析管线拓扑<small>识别 38 段管线、6 处交叉节点</small></span><span class="step-dur">1.4s</span></div>
+                <div class="step"><span class="step-ic ok">✓</span><span class="step-txt">生成实施计划<small>implementation_plan.md 已作为 Artifact 归档</small></span><span class="step-dur">2.1s</span></div>
+                <div class="step"><span class="step-ic run">●</span><span class="step-txt">执行 CEGIS 净距求解<small>正在检查第 4 / 6 处交叉节点…</small></span><span class="step-dur">进行中</span></div>
+                <div class="step"><span class="step-ic wait">5</span><span class="step-txt">写回 IFC 并生成走查报告<small>等待上一步完成</small></span><span class="step-dur">—</span></div>
+              </div>
+
+              <div class="artifact-card" onclick="switchTab('plan')">
+                <div class="art-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M8 4h8l4 4v12H4V4z"/><path d="M8 12h8M8 16h5"/></svg></div>
+                <div class="art-info"><b>implementation_plan.md</b><span>实施计划 · 3 个阶段 · 12 项检查 · 10:43 生成</span></div>
+                <span class="art-open">查看 →</span>
+              </div>
+
+              <div class="preview" onclick="switchTab('preview')">
+                <div class="preview-bar">
+                  <div class="dots"><i></i><i></i><i></i></div>
+                  <span>Browser Preview</span>
+                  <span class="url">localhost:5173 / viewport / 3d</span>
+                  <span class="live">● 实时联动</span>
+                </div>
+                <div class="preview-canvas">
+                  <svg viewBox="0 0 800 186" preserveAspectRatio="xMidYMid slice">
+                    <defs>
+                      <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse"><path d="M24 0H0V24" fill="none" stroke="#e9edf3" stroke-width="1"/></pattern>
+                    </defs>
+                    <rect width="800" height="186" fill="url(#grid)"/>
+                    <path d="M0 62 H800" stroke="#dce2ea" stroke-width="14" opacity=".55"/>
+                    <path d="M0 128 H800" stroke="#dce2ea" stroke-width="14" opacity=".55"/>
+                    <path d="M0 62 H800" stroke="#1a73e8" stroke-width="5" opacity=".85"/>
+                    <path d="M0 128 H800" stroke="#137333" stroke-width="5" opacity=".7"/>
+                    <path d="M240 0 V186" stroke="#a76400" stroke-width="5" opacity=".65"/>
+                    <path d="M560 0 V186" stroke="#6b46c1" stroke-width="5" opacity=".55"/>
+                    <circle cx="240" cy="62" r="9" fill="#fff" stroke="#c5221f" stroke-width="2.5"/>
+                    <circle cx="560" cy="128" r="9" fill="#fff" stroke="#1a73e8" stroke-width="2.5"/>
+                    <rect x="256" y="40" width="132" height="20" rx="5" fill="#fff" stroke="#e5e8ed"/>
+                    <text x="264" y="54" font-size="10" fill="#5b6470">DN500 给水 · K0+240</text>
+                    <rect x="576" y="106" width="132" height="20" rx="5" fill="#fff" stroke="#e5e8ed"/>
+                    <text x="584" y="120" font-size="10" fill="#5b6470">电力管廊 · K0+560</text>
+                  </svg>
+                  <span class="canvas-label">IFC 视口 · 2 处待复核交叉点</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Implementation plan -->
+        <div class="panel" data-panel="plan">
+          <div class="doc">
+            <div class="doc-head"><b>implementation_plan.md</b><span>实施计划 · 由 Agent 于 10:43 生成，等待审核</span></div>
+            <div class="doc-body">
+              <h3>目标</h3>
+              <p>在不改动既有拓扑的前提下，复核北侧道路给水管与电力管廊的水平/垂直净距，输出冲突清单并把修正结果写回 IFC。</p>
+              <h3>阶段一 · 规则装载</h3>
+              <ul><li>读取 <code>domain_packs/municipal</code> 下 12 条净距规则</li><li>解析 <code>compiled_utility_ir.json</code>，建立管段与节点索引</li></ul>
+              <h3>阶段二 · 几何求解</h3>
+              <p>对 6 处交叉节点逐一运行 CEGIS 算子，记录最小净距与是否满足规范。</p>
+              <div class="code"><span class="key">for</span> node <span class="key">in</span> intersections:
+    clearance = solve(node, rules=<span class="add">"municipal.clearance.v2"</span>)
+    <span class="key">if</span> clearance &lt; required:
+        conflicts.<span class="del">append</span>(node, delta=required - clearance)</div>
+              <h3>阶段三 · 写回与验证</h3>
+              <ul><li>生成 <code>conflict_report.json</code> 与 <code>walkthrough.md</code></li><li>在 Browser Preview 中回放修正后的 IFC 视口</li><li>回归：校验 IFC4 属性集一致性与构件计数</li></ul>
+            </div>
+          </div>
+        </div>
+
+        <!-- Task list -->
+        <div class="panel" data-panel="tasks">
+          <div class="doc">
+            <div class="doc-head"><b>task_list.md</b><span>任务清单 · 5 项中已完成 3 项</span></div>
+            <div class="doc-body">
+              <ul class="checklist">
+                <li><span class="check ok">✓</span>加载 IR 几何与领域规则</li>
+                <li><span class="check ok">✓</span>解析管线拓扑（38 段 / 6 节点）</li>
+                <li><span class="check ok">✓</span>生成实施计划并归档 Artifact</li>
+                <li><span class="check run"></span>执行 CEGIS 净距求解 · 节点 4/6</li>
+                <li><span class="check"></span>写回 IFC 并生成走查报告</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+
+        <!-- Walkthrough -->
+        <div class="panel" data-panel="walkthrough">
+          <div class="metric-row">
+            <div class="metric g"><b>128</b><span>通过校验构件</span></div>
+            <div class="metric b"><b>6</b><span>交叉节点复核</span></div>
+            <div class="metric"><b>99.2%</b><span>属性集一致性</span></div>
+          </div>
+          <div class="doc">
+            <div class="doc-head"><b>walkthrough.md</b><span>走查报告 · 上一任务 IFC4 属性集一致性校验</span></div>
+            <div class="doc-body">
+              <h3>完成内容</h3>
+              <p>对 128 个 IFC 构件执行属性集校验，自动修正 2 处 Pset 命名，未改动任何几何。</p>
+              <h3>验证证据</h3>
+              <dl class="kv"><dt>校验命令</dt><dd>ifc-validate --schema IFC4 --strict</dd><dt>回归测试</dt><dd>140 passed / 0 failed</dd><dt>视口回放</dt><dd>Browser Preview 截图 ×3</dd><dt>产物</dt><dd>out/audit.jsonl, validation_report.json</dd></dl>
+            </div>
+          </div>
+        </div>
+
+        <!-- Browser preview -->
+        <div class="panel" data-panel="preview">
+          <div class="preview">
+            <div class="preview-bar">
+              <div class="dots"><i></i><i></i><i></i></div><span>Browser Preview</span>
+              <span class="url">localhost:5173 / viewport / 3d</span><span class="live">● 实时联动</span>
+            </div>
+            <div class="preview-canvas" style="height:320px">
+              <svg viewBox="0 0 800 320" preserveAspectRatio="xMidYMid slice">
+                <defs><pattern id="grid2" width="28" height="28" patternUnits="userSpaceOnUse"><path d="M28 0H0V28" fill="none" stroke="#e9edf3" stroke-width="1"/></pattern></defs>
+                <rect width="800" height="320" fill="url(#grid2)"/>
+                <path d="M0 105 H800" stroke="#dce2ea" stroke-width="20" opacity=".55"/>
+                <path d="M0 220 H800" stroke="#dce2ea" stroke-width="20" opacity=".55"/>
+                <path d="M0 105 H800" stroke="#1a73e8" stroke-width="7" opacity=".85"/>
+                <path d="M0 220 H800" stroke="#137333" stroke-width="7" opacity=".7"/>
+                <path d="M300 0 V320" stroke="#a76400" stroke-width="7" opacity=".65"/>
+                <path d="M610 0 V320" stroke="#6b46c1" stroke-width="7" opacity=".55"/>
+                <circle cx="300" cy="105" r="12" fill="#fff" stroke="#c5221f" stroke-width="3"/>
+                <circle cx="610" cy="220" r="12" fill="#fff" stroke="#1a73e8" stroke-width="3"/>
+                <rect x="318" y="72" width="150" height="22" rx="6" fill="#fff" stroke="#e5e8ed"/>
+                <text x="326" y="87" font-size="11" fill="#5b6470">DN500 给水 · K0+240</text>
+                <rect x="628" y="190" width="150" height="22" rx="6" fill="#fff" stroke="#e5e8ed"/>
+                <text x="636" y="205" font-size="11" fill="#5b6470">电力管廊 · K0+560</text>
+              </svg>
+              <span class="canvas-label">IFC 视口 · 2 处待复核交叉点</span>
+            </div>
+          </div>
+          <p style="font-size:11px;color:var(--tx3);margin-top:12px;line-height:1.6">对应现有组件：CanvasViewport / MunicipalWorkbench。Antigravity 的 Browser Preview 在这里正好承接 BIM 三维视口，是本项目比通用 IDE 更占优势的一块。</p>
+        </div>
+      </div>
+
+      <!-- Composer -->
+      <div class="composer">
+        <div class="composer-box">
+          <textarea id="composerInput" rows="2" placeholder="Ask anything，或描述一个 BIM 任务…"></textarea>
+          <div class="composer-tools">
+            <button class="tool" title="附加文件"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12.5 12.5 21a5 5 0 0 1-7-7l9-9a3.5 3.5 0 0 1 5 5l-9 9a2 2 0 0 1-3-3l8-8"/></svg>附加</button>
+            <button class="tool" title="引用工作区"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/></svg>引用</button>
+            <span class="tool-sep"></span>
+            <button class="tool sel" id="modeBtn" onclick="toggleMode()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 5h9M9 12h9M9 19h9M4 5h.01M4 12h.01M4 19h.01"/></svg><span id="modeLabel">Planning</span></button>
+            <button class="tool"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m12 3 2 6 6 2-6 2-2 6-2-6-6-2 6-2z"/></svg>Gemini 3 Pro <span style="color:var(--tx3)">▾</span></button>
+            <button class="send" onclick="sendMsg()" title="发送"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
+          </div>
+        </div>
+        <div class="composer-hint">Enter 发送 · Shift+Enter 换行 · <kbd>⌘K</kbd> 新建任务 · <kbd>⌘P</kbd> 命令面板</div>
+      </div>
+    </section>
+  </div>
+
+  <!-- ===== Status bar ===== -->
+  <footer class="status">
+    <span class="item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M6 8.5v7M18 6v6a3 3 0 0 1-3 3H9"/></svg> main <span style="color:var(--tx3)">· 已同步</span></span>
+    <span class="item ok"><span class="dot g"></span>Agent ready</span>
+    <span class="item">CEGIS sandbox · on</span>
+    <span class="sp"></span>
+    <span class="item">Context <span class="ctx-bar"><i></i></span> 32%</span>
+    <span class="item">UTF-8</span>
+    <span class="item">IFC4</span>
+    <span class="item">白色主题</span>
+  </footer>
+</div>
+
+<script>
+function switchTab(name){
+  document.querySelectorAll('#tabs .tab').forEach(t=>t.classList.toggle('on',t.dataset.tab===name));
+  document.querySelectorAll('#workBody .panel').forEach(p=>p.classList.toggle('on',p.dataset.panel===name));
+}
+document.querySelectorAll('#tabs .tab').forEach(t=>t.addEventListener('click',()=>switchTab(t.dataset.tab)));
+document.querySelectorAll('.rail .nav-item[data-tab]').forEach(n=>n.addEventListener('click',()=>switchTab(n.dataset.tab)));
+
+function selectTask(el){
+  document.querySelectorAll('#inboxList .task').forEach(t=>t.classList.remove('on'));
+  el.classList.add('on');
+  document.getElementById('workTitle').textContent = el.dataset.title;
+  const s = el.dataset.status, badge = document.getElementById('workBadge');
+  const map = {
+    running:['running','<span class="dot b"></span>运行中'],
+    review:['review','<span class="dot a"></span>待审核'],
+    done:['done','<span class="dot g"></span>已完成'],
+    idle:['idle','<span class="dot" style="background:#c8cdd5"></span>空闲']
+  };
+  badge.className = 'badge ' + (s==='review'?'running':s==='idle'?'done':s);
+  badge.innerHTML = map[s][1];
+  switchTab('conversation');
+}
+document.querySelectorAll('.filter').forEach(f=>f.addEventListener('click',()=>{
+  document.querySelectorAll('.filter').forEach(x=>x.classList.remove('on'));
+  f.classList.add('on');
+  const k=f.dataset.filter;
+  document.querySelectorAll('#inboxList .task').forEach(t=>{
+    t.style.display = (k==='all'||t.dataset.status===k)?'block':'none';
+  });
+}));
+function toggleMode(){
+  const l=document.getElementById('modeLabel');
+  l.textContent = l.textContent==='Planning'?'Fast':'Planning';
+}
+function sendMsg(){
+  const ta=document.getElementById('composerInput');
+  const v=ta.value.trim(); if(!v) return;
+  const panel=document.querySelector('[data-panel="conversation"]');
+  const div=document.createElement('div');
+  div.className='msg';
+  div.innerHTML='<div class="msg-av user">ZJ</div><div class="msg-main"><div class="msg-who">你 <span>刚刚</span></div><div class="user-bubble"></div></div>';
+  div.querySelector('.user-bubble').textContent=v;
+  panel.appendChild(div);
+  ta.value='';
+  switchTab('conversation');
+  document.getElementById('workBody').scrollTop=99999;
+}
+document.getElementById('composerInput').addEventListener('keydown',e=>{
+  if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendMsg();}
+});
+</script>
+</body>
+</html>

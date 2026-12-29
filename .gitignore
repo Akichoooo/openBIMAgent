@@ -74,4 +74,6 @@ ppt_real_assets/
 .archify/
 docs/架构图/
 .pytest_tmp/
+# 本地临时研究资料：论文附件/模板/抓取产物，含个人信息，任何情况下不得入库
+.tmp-research/
 

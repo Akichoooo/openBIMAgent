@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>openBIMAgent 运行时部署视图</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper:   #f5f5f5;
+      --color-ink:     #2d3142;
+      --color-muted:   #4f5d75;
+      --color-accent:  #eb6c36;
+      --font-sans:     'Geist', 'Noto Sans SC', system-ui, sans-serif;
+      --font-serif:    'Instrument Serif', 'Noto Serif', serif;
+      --font-mono:     'Geist Mono', ui-monospace, monospace;
+    }
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 3rem 2rem;
+    }
+    .frame { max-width: 1800px; width: 100%; }
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      font-weight: 500;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.5rem;
+    }
+    h1 {
+      font-family: var(--font-serif);
+      font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem);
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      color: var(--color-ink);
+      margin-bottom: 1.5rem;
+    }
+    svg { width: 100%; min-width: 1300px; display: block; }
+    .insight {
+      margin-top: 1.5rem;
+      font-family: var(--font-serif);
+      font-style: italic;
+      font-size: 0.95rem;
+      color: var(--color-muted);
+      border-left: 2px solid var(--color-accent);
+      padding-left: 0.9rem;
+      line-height: 1.6;
+    }
+    footer {
+      margin-top: 2rem;
+      padding-top: 1rem;
+      border-top: 1px solid rgba(45,49,66,0.12);
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      color: var(--color-muted);
+      letter-spacing: 0.08em;
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Deployment · Diagram Design</p>
+    <h1>openBIMAgent 运行时部署视图</h1>
+
+    <svg viewBox="0 0 1720 1080" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="deployment-title deployment-desc">
+      <title id="deployment-title">openBIMAgent 运行时部署视图</title>
+      <desc id="deployment-desc">openBIMAgent 运行时部署:开发者工作台(CLI、operator-console、runtime-serve、sessions/artifacts 目录)、MCP Host 进程(blender_mcp 连 Blender、vectorworks_mcp 经文件 IPC 连 Vectorworks)与远端 LLM providers(GLM/Gemini/agentrouter/faucet)的三个网络边界及端口/IPC/路径标注。</desc>
+
+      <rect width="100%" height="100%" fill="#f5f5f5"/>
+
+      <!-- ===== zones (drawn first) ===== -->
+      <!-- Zone 1: developer workstation -->
+      <rect x="40" y="60" width="820" height="880" rx="8" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.2)" stroke-width="1" stroke-dasharray="4,4"/>
+      <rect x="40" y="48" width="220" height="16" rx="2" fill="#f5f5f5"/>
+      <text x="56" y="60" fill="#7a8399" font-size="8" font-family="'Geist Mono',monospace" letter-spacing="0.14em">ZONE 1 · 开发者工作台 · LOCALHOST</text>
+      <!-- Zone 2: MCP host -->
+      <rect x="900" y="60" width="420" height="880" rx="8" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.2)" stroke-width="1" stroke-dasharray="4,4"/>
+      <rect x="900" y="48" width="200" height="16" rx="2" fill="#f5f5f5"/>
+      <text x="916" y="60" fill="#7a8399" font-size="8" font-family="'Geist Mono',monospace" letter-spacing="0.14em">ZONE 2 · MCP HOST 进程</text>
+      <!-- Zone 3: remote LLM providers -->
+      <rect x="1360" y="60" width="320" height="880" rx="8" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.2)" stroke-width="1" stroke-dasharray="4,4"/>
+      <rect x="1360" y="48" width="240" height="16" rx="2" fill="#f5f5f5"/>
+      <text x="1376" y="60" fill="#7a8399" font-size="8" font-family="'Geist Mono',monospace" letter-spacing="0.14em">ZONE 3 · 远端 LLM PROVIDERS</text>
+
+      <!-- ===== network paths (before nodes) ===== -->
+      <!-- P1 operator-console -> runtime-serve -->
+      <path d="M 250 250 L 370 250" fill="none" stroke="#4f5d75" stroke-width="1" marker-end="url(#arrow)"/>
+      <!-- P2 CLI -> runtime-serve -->
+      <path d="M 250 430 L 370 430" fill="none" stroke="#4f5d75" stroke-width="1" marker-end="url(#arrow)"/>
+      <!-- P3 runtime-serve -> sessions dir -->
+      <path d="M 490 380 L 490 520 Q 490 528 482 528 L 330 528 Q 322 528 322 536 L 322 560" fill="none" stroke="#4f5d75" stroke-width="1" marker-end="url(#arrow)"/>
+      <!-- P4 runtime-serve -> artifacts dir -->
+      <path d="M 560 380 L 560 660 Q 560 668 568 668 L 596 668" fill="none" stroke="#eb6c36" stroke-width="1.2" marker-end="url(#arrow-accent)"/>
+      <!-- P5 runtime-serve -> blender_mcp -->
+      <path d="M 700 250 L 940 250" fill="none" stroke="#4f5d75" stroke-width="1" marker-end="url(#arrow)"/>
+      <!-- P6 runtime-serve -> vectorworks_mcp -->
+      <path d="M 700 430 L 940 430" fill="none" stroke="#4f5d75" stroke-width="1" marker-end="url(#arrow)"/>
+      <!-- P7 blender_mcp -> blender -->
+      <path d="M 1030 320 L 1030 500" fill="none" stroke="#4f5d75" stroke-width="1" marker-end="url(#arrow)"/>
+      <!-- P8 vectorworks_mcp -> vectorworks -->
+      <path d="M 1130 500 L 1130 320" fill="none" stroke="#4f5d75" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
+      <!-- P9 providers -> LLM nodes (link blue, cross-zone) -->
+      <path d="M 880 760 Q 880 752 888 752 L 1400 752" fill="none" stroke="#2e5aa8" stroke-width="1" marker-end="url(#arrow-link)"/>
+      <path d="M 880 790 L 1400 790" fill="none" stroke="#2e5aa8" stroke-width="1" marker-end="url(#arrow-link)"/>
+      <path d="M 880 820 L 1400 820" fill="none" stroke="#2e5aa8" stroke-width="1" marker-end="url(#arrow-link)"/>
+      <path d="M 880 850 Q 880 858 888 858 L 1400 858" fill="none" stroke="#2e5aa8" stroke-width="1" marker-end="url(#arrow-link)"/>
+      <!-- P10 artifacts -> blender host plan consumption (artifact handoff) -->
+      <path d="M 840 700 L 880 700 Q 888 700 888 708 L 888 740" fill="none" stroke="#eb6c36" stroke-width="1.2" stroke-dasharray="5,4"/>
+
+      <!-- ===== path labels ===== -->
+      <rect x="252" y="222" width="96" height="14" rx="2" fill="#f5f5f5"/>
+      <text x="300" y="233" fill="#7a8399" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.06em">HTTP :7420 SSE</text>
+      <rect x="252" y="402" width="96" height="14" rx="2" fill="#f5f5f5"/>
+      <text x="300" y="413" fill="#7a8399" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.06em">OB RUN /CLI</text>
+      <rect x="300" y="500" width="140" height="14" rx="2" fill="#f5f5f5"/>
+      <text x="370" y="511" fill="#7a8399" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.06em">APPEND EVENTS.JSONL</text>
+      <rect x="568" y="516" width="150" height="14" rx="2" fill="#f5f5f5"/>
+      <text x="643" y="527" fill="#eb6c36" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.06em">ARTIFACT 写入+登记</text>
+      <rect x="736" y="222" width="150" height="14" rx="2" fill="#f5f5f5"/>
+      <text x="811" y="233" fill="#7a8399" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.06em">MCP STDIO · TYPED PLAN</text>
+      <rect x="736" y="402" width="150" height="14" rx="2" fill="#f5f5f5"/>
+      <text x="811" y="413" fill="#7a8399" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.06em">MCP STDIO · TYPED PLAN</text>
+      <rect x="960" y="398" width="100" height="14" rx="2" fill="#f5f5f5"/>
+      <text x="1010" y="409" fill="#7a8399" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.06em">BLENDER PY</text>
+      <rect x="1152" y="398" width="130" height="14" rx="2" fill="#f5f5f5"/>
+      <text x="1217" y="409" fill="#7a8399" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.06em">FILE IPC · .VWX SYNC</text>
+      <rect x="1056" y="722" width="120" height="14" rx="2" fill="#f5f5f5"/>
+      <text x="1116" y="733" fill="#2e5aa8" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.06em">HTTPS :443 API</text>
+      <rect x="1060" y="760" width="112" height="14" rx="2" fill="#f5f5f5"/>
+      <text x="1116" y="771" fill="#2e5aa8" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.06em">GLM-4 · CHAT</text>
+      <rect x="1040" y="796" width="132" height="14" rx="2" fill="#f5f5f5"/>
+      <text x="1106" y="807" fill="#2e5aa8" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.06em">VISION · RENDER CHECK</text>
+      <rect x="1032" y="826" width="140" height="14" rx="2" fill="#f5f5f5"/>
+      <text x="1102" y="837" fill="#2e5aa8" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.06em">ROUTER · FALLBACK</text>
+      <rect x="1040" y="858" width="132" height="14" rx="2" fill="#f5f5f5"/>
+      <text x="1106" y="869" fill="#2e5aa8" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.06em">DEV · NULL PROVIDER</text>
+      <rect x="856" y="688" width="128" height="14" rx="2" fill="#f5f5f5"/>
+      <text x="920" y="699" fill="#eb6c36" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.06em">MANIFEST 提交校验</text>
+
+      <!-- ===== zone 1 nodes ===== -->
+      <!-- operator-console -->
+      <rect x="130" y="216" width="120" height="68" rx="6" fill="rgba(79,93,117,0.1)" stroke="#7a8399" stroke-width="1"/>
+      <rect x="138" y="224" width="28" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.4)" stroke-width="0.8"/>
+      <text x="152" y="233" fill="#4f5d75" font-size="7" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.08em">WEB</text>
+      <text x="190" y="252" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">operator-console</text>
+      <text x="190" y="268" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">审批 · 树视图</text>
+      <!-- cli -->
+      <rect x="130" y="396" width="120" height="68" rx="6" fill="rgba(79,93,117,0.1)" stroke="#7a8399" stroke-width="1"/>
+      <rect x="138" y="404" width="28" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.4)" stroke-width="0.8"/>
+      <text x="152" y="413" fill="#4f5d75" font-size="7" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.08em">CLI</text>
+      <text x="190" y="432" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">CLI 入口</text>
+      <text x="190" y="448" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">cli.py · run</text>
+      <!-- runtime-serve (focal) -->
+      <rect x="370" y="180" width="330" height="200" rx="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1"/>
+      <rect x="382" y="192" width="42" height="13" rx="2" fill="transparent" stroke="rgba(235,108,54,0.4)" stroke-width="0.8"/>
+      <text x="403" y="202" fill="#eb6c36" font-size="7" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.08em">PROC</text>
+      <text x="535" y="222" fill="#2d3142" font-size="13" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">runtime-serve 进程</text>
+      <text x="535" y="240" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">:7420 SSE + OpenAPI (M2)</text>
+      <text x="386" y="264" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace">assembly/pipeline.py · run_pipeline</text>
+      <text x="386" y="282" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace">orchestrator/ · ≤4 并发 subagents</text>
+      <text x="386" y="300" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace">utility/ · CompiledUtilityIR + 求解器</text>
+      <text x="386" y="318" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace">session/ · JSONL 事件树</text>
+      <text x="386" y="336" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace">deliver/ · ArtifactManifest 门禁</text>
+      <text x="386" y="354" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace">providers/ · LLM 注册表</text>
+      <!-- sessions dir -->
+      <rect x="262" y="560" width="240" height="88" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+      <rect x="270" y="568" width="32" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.4)" stroke-width="0.8"/>
+      <text x="286" y="577" fill="#4f5d75" font-size="7" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.08em">DIR</text>
+      <text x="382" y="598" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">sessions-dir(事件树)</text>
+      <text x="278" y="622" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace">events.jsonl · checkpoints/</text>
+      <text x="278" y="638" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace">approvals.jsonl</text>
+      <!-- artifacts dir -->
+      <rect x="596" y="620" width="248" height="120" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+      <rect x="604" y="628" width="32" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.4)" stroke-width="0.8"/>
+      <text x="620" y="637" fill="#4f5d75" font-size="7" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.08em">DIR</text>
+      <text x="720" y="656" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">artifacts-dir(协议工件)</text>
+      <text x="612" y="680" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace">scenegraph-ir.json · compiled-ir.json</text>
+      <text x="612" y="696" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace">blender-plan.json · vectorworks-plan.json</text>
+      <text x="612" y="712" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace">model.ifc · rules.ids · manifest.json</text>
+
+      <!-- ===== zone 2 nodes ===== -->
+      <!-- blender_mcp (focal) -->
+      <rect x="940" y="180" width="340" height="140" rx="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1"/>
+      <rect x="952" y="192" width="42" height="13" rx="2" fill="transparent" stroke="rgba(235,108,54,0.4)" stroke-width="0.8"/>
+      <text x="973" y="202" fill="#eb6c36" font-size="7" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.08em">HOST</text>
+      <text x="1110" y="222" fill="#2d3142" font-size="13" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">blender_mcp(MCP Host)</text>
+      <text x="956" y="246" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace">mcp_servers/blender_mcp · typed MCP</text>
+      <text x="956" y="264" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace">输入: blender-plan.json (assembly/blender_plan.py)</text>
+      <text x="956" y="282" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace">渲染回传 → vision/ render-check 循环</text>
+      <!-- vectorworks_mcp -->
+      <rect x="940" y="360" width="340" height="140" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+      <rect x="952" y="372" width="42" height="13" rx="2" fill="transparent" stroke="rgba(45,49,66,0.4)" stroke-width="0.8"/>
+      <text x="973" y="382" fill="#4f5d75" font-size="7" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.08em">HOST</text>
+      <text x="1110" y="402" fill="#2d3142" font-size="13" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">vectorworks_mcp(MCP Host)</text>
+      <text x="956" y="426" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace">mcp_servers/vectorworks_mcp · typed MCP</text>
+      <text x="956" y="444" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace">输入: vectorworks-plan.json (vectorworks_plan.py)</text>
+      <text x="956" y="462" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace">semantic_snapshot.py 双端对比</text>
+      <!-- blender instance -->
+      <rect x="940" y="540" width="340" height="76" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.3)" stroke-width="1"/>
+      <rect x="948" y="548" width="32" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.4)" stroke-width="0.8"/>
+      <text x="964" y="557" fill="#4f5d75" font-size="7" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.08em">APP</text>
+      <text x="1110" y="574" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">Blender 实例</text>
+      <text x="956" y="596" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace">本机 DCC · 内嵌 Python 运行时</text>
+      <!-- vectorworks -->
+      <rect x="940" y="540" width="340" height="0" rx="6" fill="none" stroke="none"/>
+      <rect x="940" y="540" width="0" height="0" fill="none"/>
+      <!-- vectorworks instance -->
+      <rect x="940" y="540" width="340" height="76" rx="6" fill="none" stroke="none"/>
+      <rect x="940" y="636" width="340" height="76" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.3)" stroke-width="1"/>
+      <rect x="948" y="644" width="32" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.4)" stroke-width="0.8"/>
+      <text x="964" y="653" fill="#4f5d75" font-size="7" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.08em">APP</text>
+      <text x="1110" y="670" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">Vectorworks 实例</text>
+      <text x="956" y="692" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace">桌面 DCC · .vwx 文件经 IPC 目录交换</text>
+
+      <!-- ===== zone 3 nodes (LLM providers) ===== -->
+      <rect x="1400" y="700" width="240" height="60" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.3)" stroke-width="1"/>
+      <rect x="1408" y="708" width="38" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.4)" stroke-width="0.8"/>
+      <text x="1427" y="717" fill="#4f5d75" font-size="7" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.08em">CLOUD</text>
+      <text x="1520" y="728" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">GLM(主推理)</text>
+      <text x="1520" y="746" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">open.bigmodel.cn :443</text>
+      <rect x="1400" y="768" width="240" height="60" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.3)" stroke-width="1"/>
+      <rect x="1408" y="776" width="38" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.4)" stroke-width="0.8"/>
+      <text x="1427" y="785" fill="#4f5d75" font-size="7" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.08em">CLOUD</text>
+      <text x="1520" y="796" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">Gemini(VLMCritic)</text>
+      <text x="1520" y="814" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">generativelanguage :443</text>
+      <rect x="1400" y="836" width="240" height="60" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.3)" stroke-width="1"/>
+      <rect x="1408" y="844" width="38" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.4)" stroke-width="0.8"/>
+      <text x="1427" y="853" fill="#4f5d75" font-size="7" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.08em">CLOUD</text>
+      <text x="1520" y="864" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">agentrouter(路由回退)</text>
+      <text x="1520" y="882" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">多供应商聚合网关 :443</text>
+      <rect x="1400" y="904" width="240" height="0" rx="6" fill="none" stroke="none"/>
+      <rect x="1400" y="904" width="240" height="44" rx="6" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.2)" stroke-width="1" stroke-dasharray="4,3"/>
+      <rect x="1408" y="910" width="38" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.4)" stroke-width="0.8"/>
+      <text x="1427" y="919" fill="#4f5d75" font-size="7" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.08em">DEV</text>
+      <text x="1520" y="926" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">faucet(本地测试)</text>
+
+      <!-- ===== LLM registry node in zone 1 (bottom) ===== -->
+      <rect x="620" y="780" width="240" height="120" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+      <rect x="632" y="792" width="42" height="13" rx="2" fill="transparent" stroke="rgba(45,49,66,0.4)" stroke-width="0.8"/>
+      <text x="653" y="802" fill="#4f5d75" font-size="7" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.08em">MODULE</text>
+      <text x="740" y="822" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">providers/ LLM 注册表</text>
+      <text x="636" y="846" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace">providers/registry.py</text>
+      <text x="636" y="862" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace">≤8 工具内核 · 无 LangGraph</text>
+      <text x="636" y="878" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace">超时/重试/审计策略统一</text>
+
+      <!-- ===== legend ===== -->
+      <line x1="40" y1="972" x2="1680" y2="972" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <text x="40" y="994" fill="#4f5d75" font-size="8" font-family="'Geist Mono',monospace" letter-spacing="0.14em">LEGEND</text>
+      <rect x="120" y="984" width="18" height="12" rx="2" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1"/>
+      <text x="148" y="994" fill="#4f5d75" font-size="10" font-family="'Geist','Noto Sans SC',sans-serif">焦点进程/焦点流转</text>
+      <line x1="300" y1="989" x2="328" y2="989" stroke="#4f5d75" stroke-width="1"/>
+      <text x="338" y="994" fill="#4f5d75" font-size="10" font-family="'Geist','Noto Sans SC',sans-serif">同区通信</text>
+      <line x1="440" y1="989" x2="468" y2="989" stroke="#2e5aa8" stroke-width="1"/>
+      <text x="478" y="994" fill="#4f5d75" font-size="10" font-family="'Geist','Noto Sans SC',sans-serif">跨区网络(HTTPS)</text>
+      <line x1="620" y1="989" x2="648" y2="989" stroke="#4f5d75" stroke-width="1" stroke-dasharray="5,4"/>
+      <text x="658" y="994" fill="#4f5d75" font-size="10" font-family="'Geist','Noto Sans SC',sans-serif">文件 IPC / 异步</text>
+      <rect x="800" y="984" width="20" height="13" rx="2" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+      <text x="830" y="994" fill="#4f5d75" font-size="10" font-family="'Geist','Noto Sans SC',sans-serif">存储目录</text>
+      <rect x="930" y="984" width="20" height="13" rx="2" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.3)" stroke-width="1"/>
+      <text x="960" y="994" fill="#4f5d75" font-size="10" font-family="'Geist','Noto Sans SC',sans-serif">外部应用/云服务</text>
+      <text x="1680" y="994" fill="#7a8399" font-size="9" font-family="'Geist Mono',monospace" text-anchor="end">zones = 网络边界</text>
+    </svg>
+
+    <p class="insight">关键洞察:部署上的核心决定是把"语义/控制面"留在本机进程(runtime-serve :7420),把"执行面"外置为两个 typed MCP Host —— blender_mcp 以内嵌 Python 直连 Blender,而 vectorworks_mcp 只能通过文件 IPC 与 .vwx 文件交换,这一不对称决定了双端快照对比(semantic_snapshot)必须走 artifacts-dir 中的版本化协议文件而非内存直传。</p>
+
+    <footer>openBIMAgent · 运行时部署视图 · 3 zones · deployment</footer>
+  </div>
+</body>
+</html>

@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>渲染检查未通过的根因分析</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper:   #f5f5f5;
+      --color-ink:     #2d3142;
+      --color-muted:   #4f5d75;
+      --color-accent:  #eb6c36;
+      --font-sans:     'Geist', 'Noto Sans SC', system-ui, sans-serif;
+      --font-serif:    'Instrument Serif', 'Noto Serif', serif;
+      --font-mono:     'Geist Mono', ui-monospace, monospace;
+    }
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 3rem 2rem;
+    }
+    .frame { max-width: 1280px; width: 100%; }
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      font-weight: 500;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.5rem;
+    }
+    h1 {
+      font-family: var(--font-serif);
+      font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem);
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      color: var(--color-ink);
+      margin-bottom: 1.5rem;
+    }
+    svg { width: 100%; min-width: 1000px; display: block; }
+    footer {
+      margin-top: 2rem;
+      padding-top: 1rem;
+      border-top: 1px solid rgba(45,49,66,0.12);
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      color: var(--color-muted);
+      letter-spacing: 0.08em;
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Fishbone · Diagram Design</p>
+    <h1>为什么 Blender 渲染检查反复未通过</h1>
+
+    <svg viewBox="-40 40 1280 620" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="fishbone-title fishbone-desc">
+      <title id="fishbone-title">渲染检查失败根因分析</title>
+      <desc id="fishbone-desc">Blender 渲染检查未通过的五类根因:提示、模型、宿主、规则与数据,其中宿主类别被确认为主因。</desc>
+      <defs>
+        <marker id="fishbone-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#eb6c36"/></marker>
+      </defs>
+
+      <rect x="-40" y="40" width="1280" height="620" fill="#f5f5f5"/>
+
+      <!-- spine -->
+      <line x1="0" y1="360" x2="1020" y2="360" stroke="#2d3142" stroke-width="1.2"/>
+
+      <!-- bone 1: above, attach 860, far (764,192) -->
+      <line x1="860" y1="360" x2="764" y2="192" stroke="#2d3142" stroke-width="1"/>
+      <line x1="828" y1="304" x2="796" y2="304" stroke="#7a8399" stroke-width="1"/>
+      <text x="792" y="300" fill="#4f5d75" font-size="9" font-family="'Geist Mono','Noto Sans SC',monospace" text-anchor="end">槽位描述含混</text>
+      <line x1="796" y1="248" x2="764" y2="248" stroke="#7a8399" stroke-width="1"/>
+      <text x="760" y="244" fill="#4f5d75" font-size="9" font-family="'Geist Mono','Noto Sans SC',monospace" text-anchor="end">缺对照基准图</text>
+      <rect x="700" y="168" width="128" height="30" rx="4" fill="#f5f5f5" stroke="#2d3142" stroke-width="1"/>
+      <text x="764" y="188" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">提示质量</text>
+
+      <!-- bone 2: below, attach 700, far (604,528) -->
+      <line x1="700" y1="360" x2="604" y2="528" stroke="#2d3142" stroke-width="1"/>
+      <line x1="668" y1="416" x2="636" y2="416" stroke="#7a8399" stroke-width="1"/>
+      <text x="632" y="432" fill="#4f5d75" font-size="9" font-family="'Geist Mono','Noto Sans SC',monospace" text-anchor="end">相机角度不当</text>
+      <line x1="636" y1="472" x2="604" y2="472" stroke="#7a8399" stroke-width="1"/>
+      <text x="600" y="488" fill="#4f5d75" font-size="9" font-family="'Geist Mono','Noto Sans SC',monospace" text-anchor="end">光照方案未固定</text>
+      <rect x="540" y="528" width="128" height="30" rx="4" fill="#f5f5f5" stroke="#2d3142" stroke-width="1"/>
+      <text x="604" y="548" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">渲染配置</text>
+
+      <!-- bone 3: above, attach 540, far (444,192) — confirmed root cause, accent -->
+      <line x1="540" y1="360" x2="444" y2="192" stroke="#eb6c36" stroke-width="1.2"/>
+      <line x1="508" y1="304" x2="476" y2="304" stroke="#7a8399" stroke-width="1"/>
+      <text x="472" y="300" fill="#4f5d75" font-size="9" font-family="'Geist Mono','Noto Sans SC',monospace" text-anchor="end">MCP 调用超时</text>
+      <line x1="476" y1="248" x2="444" y2="248" stroke="#7a8399" stroke-width="1"/>
+      <text x="440" y="244" fill="#4f5d75" font-size="9" font-family="'Geist Mono','Noto Sans SC',monospace" text-anchor="end">宿主计划漂移</text>
+      <rect x="380" y="168" width="128" height="30" rx="4" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1"/>
+      <text x="444" y="188" fill="#eb6c36" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">宿主集成</text>
+
+      <!-- bone 4: below, attach 380, far (284,528) -->
+      <line x1="380" y1="360" x2="284" y2="528" stroke="#2d3142" stroke-width="1"/>
+      <line x1="348" y1="416" x2="316" y2="416" stroke="#7a8399" stroke-width="1"/>
+      <text x="312" y="432" fill="#4f5d75" font-size="9" font-family="'Geist Mono','Noto Sans SC',monospace" text-anchor="end">间距规则过严</text>
+      <line x1="316" y1="472" x2="284" y2="472" stroke="#7a8399" stroke-width="1"/>
+      <text x="280" y="488" fill="#4f5d75" font-size="9" font-family="'Geist Mono','Noto Sans SC',monospace" text-anchor="end">坡度阈值歧义</text>
+      <rect x="220" y="528" width="128" height="30" rx="4" fill="#f5f5f5" stroke="#2d3142" stroke-width="1"/>
+      <text x="284" y="548" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">领域规则</text>
+
+      <!-- bone 5: above, attach 220, far (124,192) -->
+      <line x1="220" y1="360" x2="124" y2="192" stroke="#2d3142" stroke-width="1"/>
+      <line x1="188" y1="304" x2="156" y2="304" stroke="#7a8399" stroke-width="1"/>
+      <text x="152" y="300" fill="#4f5d75" font-size="9" font-family="'Geist Mono','Noto Sans SC',monospace" text-anchor="end">材质名不统一</text>
+      <line x1="156" y1="248" x2="124" y2="248" stroke="#7a8399" stroke-width="1"/>
+      <text x="120" y="244" fill="#4f5d75" font-size="9" font-family="'Geist Mono','Noto Sans SC',monospace" text-anchor="end">图层命名混乱</text>
+      <rect x="60" y="168" width="128" height="30" rx="4" fill="#f5f5f5" stroke="#2d3142" stroke-width="1"/>
+      <text x="124" y="188" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">输入数据</text>
+
+      <!-- effect box -->
+      <line x1="1020" y1="360" x2="1044" y2="360" stroke="#eb6c36" stroke-width="1.2" marker-end="url(#fishbone-arrow)"/>
+      <rect x="1052" y="328" width="180" height="64" rx="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1"/>
+      <text x="1142" y="354" fill="#eb6c36" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif" text-anchor="middle">渲染检查未通过</text>
+      <text x="1142" y="374" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">vision/ · render-check</text>
+
+      <!-- legend -->
+      <line x1="0" y1="600" x2="1200" y2="600" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <text x="0" y="622" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">LEGEND</text>
+      <line x1="80" y1="619" x2="108" y2="619" stroke="#eb6c36" stroke-width="1.2"/>
+      <text x="120" y="623" fill="#4f5d75" font-size="10" font-family="'Geist','Noto Sans SC',sans-serif">确认的根因(宿主集成)</text>
+      <line x1="320" y1="619" x2="348" y2="619" stroke="#2d3142" stroke-width="1"/>
+      <text x="360" y="623" fill="#4f5d75" font-size="10" font-family="'Geist','Noto Sans SC',sans-serif">待排查类别</text>
+    </svg>
+
+    <footer>openBIMAgent · 渲染检查根因分析 · 5 bones · fishbone</footer>
+  </div>
+</body>
+</html>

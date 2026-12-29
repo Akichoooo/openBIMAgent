@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>openBIMAgent 工具链现状</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper: #f5f5f5; --color-ink: #2d3142; --color-muted: #4f5d75;
+      --color-soft: #7a8399; --color-accent: #eb6c36;
+      --font-sans: 'Geist', 'Noto Sans SC', system-ui, sans-serif;
+      --font-serif: 'Instrument Serif', 'Noto Serif SC', serif;
+      --font-mono: 'Geist Mono', ui-monospace, monospace;
+    }
+    body { font-family: var(--font-sans); background: var(--color-paper); color: var(--color-ink);
+           min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 3rem 2rem; }
+    .frame { max-width: 1200px; width: 100%; }
+    .eyebrow { font-family: var(--font-mono); font-size: 0.66rem; font-weight: 500; letter-spacing: 0.18em;
+               text-transform: uppercase; color: var(--color-muted); margin-bottom: 0.5rem; }
+    h1 { font-family: var(--font-serif); font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem); font-weight: 400;
+         letter-spacing: -0.02em; line-height: 1.15; color: var(--color-ink); margin-bottom: 1.5rem; }
+    svg { width: 100%; min-width: 900px; display: block; }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">IT Current-State · openBIMAgent</p>
+    <h1>当前工具链现状(平台化之前)</h1>
+
+    <svg viewBox="0 0 1000 560" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="it-state-title it-state-desc">
+      <title id="it-state-title">当前 BIM 工具链现状</title>
+      <desc id="it-state-desc">现状图:方案与建模在 Blender 与 Vectorworks 中手工完成,文件经网盘与邮件在角色间拷贝交付,共享盘与手工交付是两大瓶颈。</desc>
+      <defs>
+        <marker id="its-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+        <marker id="its-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker>
+        <marker id="its-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#eb6c36"/></marker>
+      </defs>
+      <rect width="100%" height="100%" fill="#f5f5f5"/>
+
+      <!-- zone 1: DESIGN 方案 -->
+      <rect x="16" y="72" width="288" height="360" rx="8" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <rect x="36" y="64" width="96" height="16" fill="#f5f5f5"/>
+      <text x="40" y="77" fill="rgba(45,49,66,0.40)" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">DESIGN 方案</text>
+
+      <!-- zone 2: MODELING 建模 -->
+      <rect x="324" y="72" width="328" height="360" rx="8" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <rect x="344" y="64" width="120" height="16" fill="#f5f5f5"/>
+      <text x="348" y="77" fill="rgba(45,49,66,0.40)" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">MODELING 建模</text>
+
+      <!-- zone 3: DELIVERY 交付 -->
+      <rect x="672" y="72" width="312" height="360" rx="8" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <rect x="692" y="64" width="112" height="16" fill="#f5f5f5"/>
+      <text x="696" y="77" fill="rgba(45,49,66,0.40)" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">DELIVERY 交付</text>
+
+      <!-- ARROWS (before nodes) -->
+      <!-- brief → blender -->
+      <path d="M 264,140 H 332" fill="none" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#its-arrow-link)"/>
+      <rect x="272" y="120" width="52" height="16" rx="3" fill="#f5f5f5"/>
+      <text x="298" y="132" fill="#2e5aa8" font-size="9" font-weight="600" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">需求</text>
+      <!-- brief → vectorworks -->
+      <path d="M 264,168 H 316 Q 324,168 324,176 V 252 H 332" fill="none" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#its-arrow-link)"/>
+      <!-- blender → share drive -->
+      <path d="M 576,140 H 644 Q 652,140 652,148 V 164 H 660" fill="none" stroke="#eb6c36" stroke-width="1.4" stroke-dasharray="4,3" marker-end="url(#its-arrow-accent)"/>
+      <rect x="584" y="120" width="56" height="16" rx="3" fill="#f5f5f5"/>
+      <text x="612" y="132" fill="#eb6c36" font-size="9" font-weight="600" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">手工拷贝</text>
+      <!-- vectorworks → share drive -->
+      <path d="M 576,268 H 644 Q 652,268 652,260 V 196 H 660" fill="none" stroke="#eb6c36" stroke-width="1.4" stroke-dasharray="4,3" marker-end="url(#its-arrow-accent)"/>
+      <rect x="584" y="248" width="56" height="16" rx="3" fill="#f5f5f5"/>
+      <text x="612" y="260" fill="#eb6c36" font-size="9" font-weight="600" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">手工拷贝</text>
+      <!-- share drive → manual deliver -->
+      <line x1="660" y1="204" x2="688" y2="204" stroke="#eb6c36" stroke-width="1.4" marker-end="url(#its-arrow-accent)"/>
+      <rect x="658" y="180" width="36" height="16" rx="3" fill="#f5f5f5"/>
+      <text x="676" y="192" fill="#eb6c36" font-size="9" font-weight="600" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">复制</text>
+      <!-- share drive → mail -->
+      <path d="M 660,220 H 668 Q 676,220 676,228 V 316 H 684" fill="none" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#its-arrow-link)"/>
+      <rect x="682" y="252" width="48" height="16" rx="3" fill="#f5f5f5"/>
+      <text x="706" y="264" fill="#2e5aa8" font-size="9" font-weight="600" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">邮件</text>
+      <!-- manual deliver → client -->
+      <line x1="912" y1="188" x2="928" y2="204" stroke="#4f5d75" stroke-width="1" marker-end="url(#its-arrow)"/>
+      <path d="M 912,188 V 204 H 912" fill="none" stroke="#4f5d75" stroke-width="0"/>
+
+      <!-- NODES zone1 -->
+      <rect x="40" y="108" width="224" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+      <text x="60" y="134" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif">任务需求书</text>
+      <text x="60" y="152" fill="#4f5d75" font-size="10" font-family="'Geist Mono', monospace">brief · 邮件 / 微信</text>
+      <rect x="40" y="188" width="224" height="64" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+      <text x="60" y="214" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif">规范与标准库</text>
+      <text x="60" y="232" fill="#4f5d75" font-size="10" font-family="'Geist Mono', monospace">纸质 · PDF · 无结构化</text>
+
+      <!-- NODES zone2 -->
+      <rect x="348" y="108" width="228" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+      <text x="368" y="134" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif">Blender 手工建模</text>
+      <text x="368" y="152" fill="#4f5d75" font-size="10" font-family="'Geist Mono', monospace">表现 · 渲染 · 人工排查</text>
+      <rect x="348" y="236" width="228" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+      <text x="368" y="262" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif">Vectorworks 制图</text>
+      <text x="368" y="280" fill="#4f5d75" font-size="10" font-family="'Geist Mono', monospace">施工图 · 人工联动</text>
+      <rect x="348" y="340" width="228" height="64" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.30)" stroke-width="1" stroke-dasharray="4,3"/>
+      <text x="368" y="366" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif">无自动化校验</text>
+      <text x="368" y="384" fill="#4f5d75" font-size="10" font-family="'Geist Mono', monospace">规范核查全靠人</text>
+
+      <!-- NODES zone3: shared drive focal -->
+      <rect x="696" y="164" width="264" height="80" rx="6" fill="rgba(235,108,54,0.07)" stroke="#eb6c36" stroke-width="1.4"/>
+      <text x="716" y="192" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif">共享盘(版本混乱)</text>
+      <text x="716" y="210" fill="#eb6c36" font-size="10" font-family="'Geist Mono', monospace">无版本控制 · final_v3_真最终</text>
+      <text x="716" y="226" fill="#4f5d75" font-size="10" font-family="'Geist Mono', monospace">文件手工覆盖</text>
+      <rect x="696" y="288" width="264" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+      <text x="716" y="314" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif">邮件 / 网盘传输</text>
+      <text x="716" y="332" fill="#4f5d75" font-size="10" font-family="'Geist Mono', monospace">大文件 · 无留痕</text>
+      <rect x="696" y="372" width="264" height="52" rx="6" fill="rgba(235,108,54,0.07)" stroke="#eb6c36" stroke-width="1.4"/>
+      <text x="716" y="394" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC',sans-serif">手工交付业主</text>
+      <text x="716" y="410" fill="#eb6c36" font-size="10" font-family="'Geist Mono', monospace">打包 · 无 manifest · 追溯困难</text>
+
+      <!-- connector share→manual deliver -->
+      <path d="M 828,244 V 372" fill="none" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#its-arrow)"/>
+      <rect x="838" y="300" width="52" height="16" rx="3" fill="#f5f5f5"/>
+      <text x="864" y="312" fill="#7a8399" font-size="9" font-weight="600" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">最终版</text>
+
+      <!-- legend -->
+      <line x1="16" y1="464" x2="984" y2="464" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <text x="16" y="484" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">LEGEND</text>
+      <rect x="88" y="472" width="16" height="22" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+      <text x="112" y="488" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">现状工具</text>
+      <rect x="208" y="472" width="16" height="22" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.30)" stroke-width="1" stroke-dasharray="4,3"/>
+      <text x="232" y="488" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">缺失环节</text>
+      <rect x="336" y="472" width="16" height="22" rx="6" fill="rgba(235,108,54,0.07)" stroke="#eb6c36" stroke-width="1.4"/>
+      <text x="360" y="488" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">瓶颈 (focal)</text>
+      <line x1="480" y1="484" x2="512" y2="484" stroke="#eb6c36" stroke-width="1.4" stroke-dasharray="4,3" marker-end="url(#its-arrow-accent)"/>
+      <text x="520" y="488" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">手工文件搬运(痛点)</text>
+      <line x1="712" y1="484" x2="744" y2="484" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#its-arrow-link)"/>
+      <text x="752" y="488" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">外部文件流转</text>
+      <text x="16" y="516" fill="#7a8399" font-size="9" font-family="'Geist Mono', monospace">注:openBIMAgent 以 pipeline + 双 MCP host 自动化「方案→建模→校验→交付」,消解上图中的手工搬运与共享盘瓶颈。</text>
+    </svg>
+  </div>
+</body>
+</html>

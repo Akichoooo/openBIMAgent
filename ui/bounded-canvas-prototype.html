@@ -1,0 +1,737 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>openBIMAgent · 有界任务画布原型</title>
+  <style>
+    :root {
+      --p-ink-950: #090d12;
+      --p-ink-900: #0d1218;
+      --p-ink-850: #111820;
+      --p-ink-800: #151e27;
+      --p-ink-750: #1b2631;
+      --p-ink-700: #263442;
+      --p-slate-500: #718094;
+      --p-slate-400: #91a0b2;
+      --p-slate-300: #b5c1cf;
+      --p-slate-100: #edf2f7;
+      --p-blue-500: #5b8def;
+      --p-blue-400: #78a4f5;
+      --p-blue-alpha: rgba(91, 141, 239, .14);
+      --p-green-500: #44b78b;
+      --p-green-alpha: rgba(68, 183, 139, .12);
+      --p-amber-500: #d8a24a;
+      --p-amber-alpha: rgba(216, 162, 74, .13);
+      --p-red-500: #df7474;
+      --p-grid: rgba(145, 160, 178, .065);
+      --p-overlay: rgba(9, 13, 18, .72);
+      --p-transparent: transparent;
+
+      --bg-app: var(--p-ink-950);
+      --bg-panel: var(--p-ink-900);
+      --bg-raised: var(--p-ink-850);
+      --bg-control: var(--p-ink-800);
+      --bg-hover: var(--p-ink-750);
+      --bg-canvas: var(--p-ink-900);
+      --text-primary: var(--p-slate-100);
+      --text-secondary: var(--p-slate-300);
+      --text-muted: var(--p-slate-400);
+      --text-faint: var(--p-slate-500);
+      --border-default: var(--p-ink-700);
+      --accent-primary: var(--p-blue-400);
+      --accent-primary-strong: var(--p-blue-500);
+      --accent-soft: var(--p-blue-alpha);
+      --status-pass: var(--p-green-500);
+      --status-pass-bg: var(--p-green-alpha);
+      --status-warning: var(--p-amber-500);
+      --status-warning-bg: var(--p-amber-alpha);
+      --status-fail: var(--p-red-500);
+      --grid-line: var(--p-grid);
+      --drawer-overlay: var(--p-overlay);
+      --focus-ring: var(--p-blue-400);
+      --shadow-panel: 0 18px 50px rgba(0, 0, 0, .28);
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --radius-lg: 14px;
+      --space-1: 4px;
+      --space-2: 8px;
+      --space-3: 12px;
+      --space-4: 16px;
+      --space-5: 20px;
+      --space-6: 24px;
+      --topbar-h: 60px;
+    }
+
+    * { box-sizing: border-box; }
+    html, body { height: 100%; }
+    body {
+      margin: 0;
+      overflow: hidden;
+      color: var(--text-primary);
+      background: var(--bg-app);
+      font: 13px/1.5 Inter, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    }
+    button, input { font: inherit; }
+    button { color: inherit; }
+    button:focus-visible, input:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 2px;
+    }
+    button:disabled { cursor: not-allowed; opacity: .45; }
+    [hidden] { display: none !important; }
+
+    .topbar {
+      height: var(--topbar-h);
+      display: flex;
+      align-items: center;
+      gap: var(--space-4);
+      padding: 0 var(--space-4);
+      border-bottom: 1px solid var(--border-default);
+      background: var(--bg-panel);
+    }
+    .brand { display: flex; align-items: center; gap: var(--space-3); min-width: 220px; }
+    .brand-mark {
+      width: 30px; height: 30px; display: grid; place-items: center;
+      border: 1px solid var(--accent-primary); border-radius: var(--radius-sm);
+      color: var(--accent-primary); font-weight: 800; letter-spacing: -1px;
+    }
+    .brand-title { font-size: 14px; font-weight: 700; }
+    .brand-sub { color: var(--text-faint); font-size: 11px; }
+    .mode-switch {
+      display: flex; gap: 2px; padding: 3px;
+      border: 1px solid var(--border-default); border-radius: var(--radius-md);
+      background: var(--bg-control);
+    }
+    .mode-btn, .tab-btn, .view-btn, .ghost-btn, .icon-btn {
+      border: 0; background: var(--p-transparent); cursor: pointer;
+    }
+    .mode-btn { padding: 6px 11px; border-radius: var(--radius-sm); color: var(--text-muted); }
+    .mode-btn.active { color: var(--text-primary); background: var(--bg-hover); }
+    .top-status {
+      margin-left: auto; display: flex; align-items: center; gap: var(--space-3);
+      white-space: nowrap;
+    }
+    .phase-badge, .mini-badge, .status-pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      border-radius: 999px; white-space: nowrap;
+    }
+    .phase-badge {
+      padding: 6px 10px; color: var(--accent-primary);
+      background: var(--accent-soft); border: 1px solid var(--accent-primary-strong);
+      font-size: 12px;
+    }
+    .prototype-note { color: var(--text-faint); font-size: 11px; }
+    .ghost-btn, .icon-btn {
+      min-height: 34px; padding: 6px 10px; border: 1px solid var(--border-default);
+      border-radius: var(--radius-sm); color: var(--text-secondary);
+    }
+    .ghost-btn:hover, .icon-btn:hover { background: var(--bg-hover); }
+    #inspectorToggle { display: none; }
+
+    .workspace {
+      height: calc(100vh - var(--topbar-h));
+      display: grid;
+      grid-template-columns: 218px minmax(0, 1fr) 344px;
+      min-height: 0;
+    }
+    .stage-rail {
+      min-height: 0; display: flex; flex-direction: column;
+      padding: var(--space-5) var(--space-3);
+      border-right: 1px solid var(--border-default); background: var(--bg-panel);
+    }
+    .rail-label, .eyebrow {
+      color: var(--text-faint); font-size: 11px; font-weight: 700;
+      letter-spacing: .08em; text-transform: uppercase;
+    }
+    .rail-label { padding: 0 var(--space-2) var(--space-3); }
+    .stage-list { display: grid; gap: var(--space-2); }
+    .stage-item {
+      position: relative; display: grid; grid-template-columns: 28px minmax(0, 1fr);
+      gap: var(--space-3); align-items: start; width: 100%; padding: 12px 10px;
+      text-align: left; border: 1px solid var(--p-transparent); border-radius: var(--radius-md);
+      color: var(--text-muted); background: var(--p-transparent); cursor: pointer;
+    }
+    .stage-item:hover { background: var(--bg-control); }
+    .stage-item.active {
+      color: var(--text-primary); border-color: var(--accent-primary-strong);
+      background: var(--accent-soft);
+    }
+    .stage-item.locked { cursor: not-allowed; opacity: .45; }
+    .stage-index {
+      width: 26px; height: 26px; display: grid; place-items: center;
+      border: 1px solid var(--border-default); border-radius: 50%;
+      color: var(--text-faint); font-size: 11px; font-weight: 700;
+    }
+    .stage-item.done .stage-index { color: var(--status-pass); border-color: var(--status-pass); }
+    .stage-item.active .stage-index { color: var(--accent-primary); border-color: var(--accent-primary); }
+    .stage-name { display: block; color: inherit; font-weight: 650; }
+    .stage-desc { display: block; margin-top: 2px; color: var(--text-faint); font-size: 11px; }
+    .run-meta {
+      margin-top: auto; padding: var(--space-4); border: 1px solid var(--border-default);
+      border-radius: var(--radius-md); background: var(--bg-raised);
+    }
+    .run-meta-title { margin-bottom: var(--space-3); color: var(--text-secondary); font-weight: 650; }
+    .meta-row { display: flex; justify-content: space-between; gap: var(--space-3); margin-top: 7px; color: var(--text-faint); font-size: 11px; }
+    .meta-row code { color: var(--text-secondary); font-family: ui-monospace, monospace; }
+
+    .center-workspace { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--bg-canvas); }
+    .canvas-toolbar {
+      min-height: 52px; display: flex; align-items: center; gap: var(--space-3);
+      padding: 8px var(--space-4); border-bottom: 1px solid var(--border-default);
+    }
+    .view-tabs { display: flex; gap: var(--space-1); }
+    .view-btn { padding: 6px 10px; border-radius: var(--radius-sm); color: var(--text-muted); }
+    .view-btn.active { color: var(--text-primary); background: var(--bg-control); }
+    .canvas-identity { margin-left: auto; text-align: right; }
+    .canvas-identity strong { display: block; font-size: 12px; }
+    .canvas-identity span { color: var(--text-faint); font-size: 11px; }
+    .bounded-view { min-height: 0; flex: 1; display: flex; flex-direction: column; }
+    .engineering-canvas {
+      position: relative; min-height: 300px; flex: 1; overflow: hidden;
+      background-image: linear-gradient(var(--grid-line) 1px, transparent 1px), linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
+      background-size: 28px 28px;
+    }
+    .canvas-caption {
+      position: absolute; top: var(--space-4); left: var(--space-4); z-index: 2;
+      padding: 8px 10px; border: 1px solid var(--border-default); border-radius: var(--radius-sm);
+      background: var(--bg-panel); color: var(--text-muted); font-size: 11px;
+    }
+    .canvas-caption strong { color: var(--text-secondary); }
+    .evidence-tag {
+      position: absolute; top: var(--space-4); right: var(--space-4); z-index: 2;
+      padding: 7px 9px; border-radius: var(--radius-sm); color: var(--status-pass);
+      background: var(--status-pass-bg); font-size: 11px;
+    }
+    .network-svg { width: 100%; height: 100%; min-height: 360px; display: block; }
+    .pipe { stroke: var(--accent-primary); stroke-width: 8; stroke-linecap: round; }
+    .pipe-shadow { stroke: var(--border-default); stroke-width: 15; stroke-linecap: round; opacity: .45; }
+    .pipe-old { stroke: var(--text-faint); stroke-width: 3; stroke-dasharray: 8 8; }
+    .manhole { fill: var(--bg-raised); stroke: var(--text-secondary); stroke-width: 2; }
+    .manhole-active { stroke: var(--status-warning); stroke-width: 3; }
+    .svg-label { fill: var(--text-primary); font-size: 14px; font-weight: 700; }
+    .svg-sub { fill: var(--text-muted); font-size: 11px; }
+    .svg-dimension { fill: var(--accent-primary); font-size: 12px; }
+    .warning-callout {
+      position: absolute; right: 7%; bottom: 10%; width: min(260px, 38%);
+      padding: var(--space-3); border: 1px solid var(--status-warning);
+      border-radius: var(--radius-md); background: var(--bg-panel); box-shadow: var(--shadow-panel);
+    }
+    .warning-callout.resolved { border-color: var(--status-pass); }
+    .callout-title { display: flex; align-items: center; gap: 6px; font-weight: 650; }
+    .callout-body { margin-top: 5px; color: var(--text-muted); font-size: 11px; }
+    .canvas-metrics {
+      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+      border-top: 1px solid var(--border-default); border-bottom: 1px solid var(--border-default);
+      background: var(--bg-panel);
+    }
+    .metric { padding: 11px var(--space-4); border-right: 1px solid var(--border-default); }
+    .metric:last-child { border-right: 0; }
+    .metric-label { color: var(--text-faint); font-size: 11px; }
+    .metric-value { margin-top: 2px; color: var(--text-secondary); font-weight: 650; }
+    .version-zone { padding: 12px var(--space-4) 14px; background: var(--bg-panel); }
+    .version-heading { display: flex; justify-content: space-between; margin-bottom: 9px; color: var(--text-faint); font-size: 11px; }
+    .version-track { display: grid; grid-template-columns: repeat(4, minmax(120px, 1fr)); gap: var(--space-2); overflow-x: auto; }
+    .version-card {
+      min-width: 120px; padding: 10px; text-align: left;
+      border: 1px solid var(--border-default); border-radius: var(--radius-md);
+      background: var(--bg-raised); cursor: pointer;
+    }
+    .version-card.active { border-color: var(--accent-primary); background: var(--accent-soft); }
+    .version-card strong { display: block; font-size: 12px; }
+    .version-card span { color: var(--text-faint); font-size: 11px; }
+
+    .inspector {
+      min-height: 0; display: flex; flex-direction: column;
+      border-left: 1px solid var(--border-default); background: var(--bg-panel);
+    }
+    .inspector-tabs { display: grid; grid-template-columns: repeat(3, 1fr); padding: 10px 12px 0; border-bottom: 1px solid var(--border-default); }
+    .tab-btn { padding: 9px 6px 11px; color: var(--text-faint); border-bottom: 2px solid var(--p-transparent); }
+    .tab-btn.active { color: var(--text-primary); border-bottom-color: var(--accent-primary); }
+    .inspector-scroll { min-height: 0; flex: 1; overflow-y: auto; padding: var(--space-5); }
+    .inspector h2 { margin: 5px 0 6px; font-size: 20px; line-height: 1.25; }
+    .inspector-intro { margin: 0 0 var(--space-5); color: var(--text-muted); }
+    .gate-banner {
+      display: flex; gap: var(--space-3); padding: var(--space-3); margin-bottom: var(--space-4);
+      border: 1px solid var(--status-warning); border-radius: var(--radius-md);
+      color: var(--status-warning); background: var(--status-warning-bg);
+    }
+    .gate-banner.pass { color: var(--status-pass); border-color: var(--status-pass); background: var(--status-pass-bg); }
+    .gate-icon { font-size: 18px; line-height: 1.2; }
+    .gate-banner strong { display: block; color: inherit; }
+    .gate-banner span { color: var(--text-secondary); font-size: 11px; }
+    .section-title { margin: var(--space-5) 0 var(--space-3); color: var(--text-secondary); font-size: 12px; font-weight: 700; }
+    .check-list { display: grid; gap: var(--space-2); }
+    .check-item {
+      display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-3);
+      align-items: center; padding: var(--space-3); border: 1px solid var(--border-default);
+      border-radius: var(--radius-md); background: var(--bg-raised);
+    }
+    .check-name { font-weight: 650; }
+    .check-detail { margin-top: 3px; color: var(--text-faint); font-size: 11px; }
+    .status-pill { padding: 4px 8px; font-size: 11px; font-weight: 700; }
+    .status-pill.pass { color: var(--status-pass); background: var(--status-pass-bg); }
+    .status-pill.unknown { color: var(--status-warning); background: var(--status-warning-bg); }
+    .small-action {
+      margin-top: 9px; padding: 6px 9px; border: 1px solid var(--status-warning);
+      border-radius: var(--radius-sm); color: var(--status-warning); background: var(--p-transparent); cursor: pointer;
+    }
+    .lock-card, .chat-message, .evidence-row, .artifact-card {
+      padding: var(--space-3); border: 1px solid var(--border-default);
+      border-radius: var(--radius-md); background: var(--bg-raised);
+    }
+    .lock-card { display: flex; justify-content: space-between; gap: var(--space-3); color: var(--text-secondary); }
+    .action-area { padding: var(--space-4); border-top: 1px solid var(--border-default); background: var(--bg-panel); }
+    .primary-action {
+      width: 100%; min-height: 42px; padding: 10px 14px;
+      border: 1px solid var(--accent-primary-strong); border-radius: var(--radius-md);
+      color: var(--text-primary); background: var(--accent-primary-strong); font-weight: 700; cursor: pointer;
+    }
+    .action-hint { margin-top: 8px; color: var(--text-faint); font-size: 11px; text-align: center; }
+    .chat-message { margin-bottom: var(--space-3); color: var(--text-secondary); }
+    .chat-message.user { margin-left: var(--space-5); border-color: var(--accent-primary-strong); }
+    .chat-message small { display: block; margin-bottom: 4px; color: var(--text-faint); }
+    .chat-compose { display: flex; gap: var(--space-2); margin-top: var(--space-4); }
+    .chat-compose input { min-width: 0; flex: 1; padding: 9px; color: var(--text-primary); border: 1px solid var(--border-default); border-radius: var(--radius-sm); background: var(--bg-control); }
+    .evidence-row { display: flex; justify-content: space-between; gap: var(--space-3); margin-bottom: var(--space-2); }
+    .evidence-row code { color: var(--text-muted); font-size: 11px; }
+    .artifact-card { margin-bottom: var(--space-2); }
+    .artifact-top { display: flex; justify-content: space-between; gap: var(--space-3); }
+    .artifact-card p { margin: 5px 0 0; color: var(--text-faint); font-size: 11px; }
+
+    .legacy-view { position: relative; min-height: 0; flex: 1; overflow: hidden; background-color: var(--bg-canvas); background-image: radial-gradient(var(--grid-line) 1px, transparent 1px); background-size: 20px 20px; }
+    .legacy-banner {
+      position: absolute; z-index: 5; top: var(--space-4); left: 50%; transform: translateX(-50%);
+      display: flex; align-items: center; gap: var(--space-3); width: max-content; max-width: calc(100% - 32px);
+      padding: 10px 12px; border: 1px solid var(--status-warning); border-radius: var(--radius-md);
+      background: var(--bg-panel); box-shadow: var(--shadow-panel);
+    }
+    .legacy-banner span { color: var(--text-muted); font-size: 11px; }
+    .floating-card {
+      position: absolute; width: 210px; padding: var(--space-4);
+      border: 1px solid var(--border-default); border-radius: var(--radius-lg);
+      background: var(--bg-raised); box-shadow: var(--shadow-panel);
+    }
+    .floating-card h3 { margin: 0 0 7px; font-size: 14px; }
+    .floating-card p { margin: 0; color: var(--text-faint); font-size: 11px; }
+    .floating-card.one { top: 24%; left: 8%; transform: rotate(-2deg); }
+    .floating-card.two { top: 47%; left: 42%; transform: rotate(1.5deg); }
+    .floating-card.three { top: 18%; right: 5%; transform: rotate(2deg); }
+    .floating-card.four { bottom: 8%; left: 12%; transform: rotate(-1deg); }
+    .legacy-zoom { position: absolute; right: var(--space-4); bottom: var(--space-4); display: flex; gap: var(--space-2); }
+    .legacy-zoom span { padding: 8px 10px; border: 1px solid var(--border-default); border-radius: var(--radius-sm); background: var(--bg-panel); color: var(--text-muted); }
+    .legacy-link { position: absolute; height: 1px; background: var(--border-default); transform-origin: left center; }
+    .legacy-link.a { width: 34%; left: 24%; top: 40%; transform: rotate(18deg); }
+    .legacy-link.b { width: 26%; left: 55%; top: 42%; transform: rotate(-28deg); }
+
+    .toast {
+      position: fixed; z-index: 30; left: 50%; bottom: 24px; transform: translate(-50%, 16px);
+      max-width: calc(100% - 32px); padding: 10px 14px; border: 1px solid var(--border-default);
+      border-radius: var(--radius-md); color: var(--text-primary); background: var(--bg-raised);
+      box-shadow: var(--shadow-panel); opacity: 0; pointer-events: none; transition: .18s ease;
+    }
+    .toast.show { opacity: 1; transform: translate(-50%, 0); }
+    .drawer-backdrop { display: none; }
+    body.legacy .stage-rail { display: none; }
+    body.legacy .workspace { grid-template-columns: minmax(0, 1fr) 344px; }
+
+    @media (max-width: 1100px) {
+      .workspace { grid-template-columns: minmax(0, 1fr) 310px; grid-template-rows: auto minmax(0, 1fr); }
+      .stage-rail { grid-column: 1 / -1; display: block; padding: 8px 12px; border-right: 0; border-bottom: 1px solid var(--border-default); }
+      .rail-label, .run-meta, .stage-desc { display: none; }
+      .stage-list { display: grid; grid-template-columns: repeat(4, minmax(120px, 1fr)); gap: 6px; }
+      .stage-item { grid-template-columns: 24px minmax(0, 1fr); align-items: center; padding: 7px; }
+      .stage-index { width: 22px; height: 22px; }
+      .center-workspace { grid-row: 2; }
+      .inspector { grid-row: 2; }
+      .brand { min-width: auto; }
+      .brand-sub, .prototype-note { display: none; }
+      body.legacy .workspace { grid-template-columns: minmax(0, 1fr) 310px; grid-template-rows: minmax(0, 1fr); }
+      body.legacy .center-workspace, body.legacy .inspector { grid-row: 1; }
+    }
+    @media (max-width: 760px) {
+      .topbar { gap: 8px; padding: 0 10px; }
+      .brand-title { font-size: 12px; }
+      .brand-mark { width: 26px; height: 26px; }
+      .mode-switch { margin-left: auto; }
+      .mode-btn { padding: 5px 7px; font-size: 11px; }
+      .top-status { margin-left: 0; gap: 6px; }
+      .phase-badge, #resetDemo { display: none; }
+      #inspectorToggle { display: inline-flex; }
+      .workspace, body.legacy .workspace { grid-template-columns: minmax(0, 1fr); }
+      .stage-rail { overflow-x: auto; }
+      .stage-list { min-width: 510px; }
+      .inspector {
+        position: fixed; z-index: 20; top: var(--topbar-h); right: 0; bottom: 0; width: min(360px, 92vw);
+        transform: translateX(102%); transition: transform .2s ease; box-shadow: var(--shadow-panel);
+      }
+      .inspector.open { transform: translateX(0); }
+      .drawer-backdrop { position: fixed; z-index: 19; inset: var(--topbar-h) 0 0; background: var(--drawer-overlay); }
+      .drawer-backdrop.show { display: block; }
+      .canvas-toolbar { padding-inline: 10px; }
+      .canvas-identity span { display: none; }
+      .view-btn { padding-inline: 7px; }
+      .canvas-metrics { grid-template-columns: repeat(2, 1fr); }
+      .metric:nth-child(2) { border-right: 0; }
+      .metric:nth-child(-n+2) { border-bottom: 1px solid var(--border-default); }
+      .version-track { grid-template-columns: repeat(4, 132px); }
+      .warning-callout { right: 4%; bottom: 5%; width: 54%; }
+      .evidence-tag { display: none; }
+      .network-svg { min-height: 320px; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { scroll-behavior: auto !important; transition: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">BIM</div>
+      <div>
+        <div class="brand-title">openBIMAgent</div>
+        <div class="brand-sub">演示项目 · 污水支管 WX-03</div>
+      </div>
+    </div>
+    <div class="mode-switch" aria-label="布局对照">
+      <button class="mode-btn active" id="boundedMode" type="button">有界任务画布</button>
+      <button class="mode-btn" id="legacyMode" type="button">无限画布对照</button>
+    </div>
+    <div class="top-status">
+      <span class="prototype-note">静态原型 · 非真实工程数据</span>
+      <span class="phase-badge" id="phaseBadge">S1 → S2 · 待人工确认</span>
+      <button class="ghost-btn" id="resetDemo" type="button">重置演示</button>
+      <button class="icon-btn" id="inspectorToggle" type="button">审查面板</button>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <aside class="stage-rail" aria-label="任务阶段">
+      <div class="rail-label">任务阶段 / 有向流程</div>
+      <div class="stage-list">
+        <button class="stage-item done" data-stage="0" type="button">
+          <span class="stage-index">01</span><span><span class="stage-name">S0 · 需求草稿</span><span class="stage-desc">语义解析与初始 IR</span></span>
+        </button>
+        <button class="stage-item done" data-stage="1" type="button">
+          <span class="stage-index">02</span><span><span class="stage-name">自动修复</span><span class="stage-desc">S0 → S1 · 候选比选</span></span>
+        </button>
+        <button class="stage-item active" data-stage="2" type="button">
+          <span class="stage-index">03</span><span><span class="stage-name">人工确认</span><span class="stage-desc">S1 → S2 · 校核与锁定</span></span>
+        </button>
+        <button class="stage-item locked" data-stage="3" type="button" aria-disabled="true">
+          <span class="stage-index">04</span><span><span class="stage-name">交付与经验</span><span class="stage-desc">S2 · IFC / IDS / 准入</span></span>
+        </button>
+      </div>
+      <div class="run-meta">
+        <div class="run-meta-title">当前运行边界</div>
+        <div class="meta-row"><span>需求版本</span><code>req-r3</code></div>
+        <div class="meta-row"><span>工作版本</span><code id="railVersion">v7</code></div>
+        <div class="meta-row"><span>规则包</span><code>municipal-r12</code></div>
+        <div class="meta-row"><span>路径锁</span><span>3 / 3</span></div>
+      </div>
+    </aside>
+
+    <main class="center-workspace">
+      <div class="canvas-toolbar">
+        <div class="view-tabs" aria-label="工程视图">
+          <button class="view-btn active" type="button" data-view="plan">平面</button>
+          <button class="view-btn" type="button" data-view="section">纵断面</button>
+          <button class="view-btn" type="button" data-view="compare">前后对比</button>
+        </div>
+        <div class="canvas-identity"><strong id="versionIdentity">当前工作版本 · v7</strong><span id="viewDescription">固定工程坐标 · 当前阶段只看必要信息</span></div>
+      </div>
+
+      <section class="bounded-view" id="boundedView">
+        <div class="engineering-canvas">
+          <div class="canvas-caption"><strong id="drawingTitle">污水平面图</strong> · 比例 1:250 · OpenSCAD 证据图</div>
+          <div class="evidence-tag">同源 IR · rev 7</div>
+          <svg class="network-svg" viewBox="0 0 900 500" role="img" aria-label="污水支管平面与节点标注">
+            <path class="pipe-shadow" d="M145 300 L430 245 L735 155" />
+            <path class="pipe-old" d="M145 300 L430 315 L735 155" />
+            <path class="pipe" d="M145 300 L430 245 L735 155" />
+            <line x1="178" y1="346" x2="401" y2="310" stroke="var(--text-faint)" stroke-width="1" />
+            <line x1="178" y1="340" x2="178" y2="352" stroke="var(--text-faint)" />
+            <line x1="401" y1="304" x2="401" y2="316" stroke="var(--text-faint)" />
+            <text class="svg-dimension" x="245" y="340">L = 42.6 m</text>
+            <g transform="translate(145 300)"><circle class="manhole" r="18"/><text class="svg-label" x="-22" y="48">W-01</text><text class="svg-sub" x="-34" y="65">底高程 8.420 m</text></g>
+            <g transform="translate(430 245)"><circle class="manhole manhole-active" id="activeNode" r="18"/><text class="svg-label" x="-20" y="-34">W-02</text><text class="svg-sub" x="-45" y="-51">底高程 8.302 m</text></g>
+            <g transform="translate(735 155)"><circle class="manhole" r="18"/><text class="svg-label" x="-20" y="48">W-03</text><text class="svg-sub" x="-38" y="65">底高程 8.126 m</text></g>
+            <g transform="translate(525 165)"><rect x="0" y="0" width="170" height="54" rx="8" fill="var(--bg-panel)" stroke="var(--border-default)"/><text class="svg-label" x="12" y="22">P-02 · DN400</text><text class="svg-sub" x="12" y="41">i = 0.0030 · 重力流</text></g>
+            <g transform="translate(285 120)"><rect x="0" y="0" width="128" height="30" rx="6" fill="var(--status-warning-bg)" stroke="var(--status-warning)" id="svgUnknownBox"/><text x="12" y="20" fill="var(--status-warning)" font-size="11" id="svgUnknownText">交叉净距：UNKNOWN</text></g>
+          </svg>
+          <div class="warning-callout" id="canvasCallout">
+            <div class="callout-title" id="calloutTitle">△ W-02 附近仍有 1 项 UNKNOWN</div>
+            <div class="callout-body" id="calloutBody">交叉垂直净距缺探测证据。当前阶段应停在人工确认，不允许直接导出。</div>
+          </div>
+        </div>
+        <div class="canvas-metrics">
+          <div class="metric"><div class="metric-label">硬违规 FAIL</div><div class="metric-value">0 项</div></div>
+          <div class="metric"><div class="metric-label">待核实 UNKNOWN</div><div class="metric-value" id="unknownMetric">1 项</div></div>
+          <div class="metric"><div class="metric-label">已锁定对象</div><div class="metric-value">3 / 3</div></div>
+          <div class="metric"><div class="metric-label">自动修复</div><div class="metric-value">4 轮 · 1 次回滚</div></div>
+        </div>
+        <div class="version-zone">
+          <div class="version-heading"><span>版本轨道 · 只读历史不覆盖当前版本</span><span id="versionNotice">当前编辑基线：v7</span></div>
+          <div class="version-track">
+            <button class="version-card" data-version="v4" type="button"><strong>v4 · 需求草稿</strong><span>S0 · 初始候选</span></button>
+            <button class="version-card" data-version="v5" type="button"><strong>v5 · 坡度修复</strong><span>消除 2 项 FAIL</span></button>
+            <button class="version-card" data-version="v6" type="button"><strong>v6 · 碰撞回滚</strong><span>保留安全快照</span></button>
+            <button class="version-card active" data-version="v7" type="button"><strong>v7 · 当前 S1</strong><span>待人工确认</span></button>
+          </div>
+        </div>
+      </section>
+
+      <section class="legacy-view" id="legacyView" hidden>
+        <div class="legacy-banner"><strong>无限画布对照</strong><span>卡片可自由漂移，但当前阶段、唯一主行动和工程焦点变弱。</span><button class="ghost-btn" id="backBounded" type="button">返回推荐布局</button></div>
+        <div class="legacy-link a"></div><div class="legacy-link b"></div>
+        <div class="floating-card one"><h3>需求卡片</h3><p>“请修复这支管……”<br>与当前校核状态分离，用户需要自行寻找下一步。</p></div>
+        <div class="floating-card two"><h3>三维视口</h3><p>画布占据主要空间，但 UNKNOWN、锁定状态和交付门禁在别的卡片里。</p></div>
+        <div class="floating-card three"><h3>规则检查</h3><p>FAIL 0 · UNKNOWN 1<br>主按钮仍可能在远处显示“继续生成”。</p></div>
+        <div class="floating-card four"><h3>版本 v5 / v6 / v7</h3><p>版本作为自由卡片散开，缺少明确的当前基线和阶段归属。</p></div>
+        <div class="legacy-zoom"><span>＋</span><span>－</span><span>73%</span></div>
+      </section>
+    </main>
+
+    <aside class="inspector" id="inspector" aria-label="阶段工作面板">
+      <div class="inspector-tabs">
+        <button class="tab-btn active" data-tab="review" type="button">审查</button>
+        <button class="tab-btn" data-tab="chat" type="button">对话</button>
+        <button class="tab-btn" data-tab="evidence" type="button">证据</button>
+      </div>
+      <div class="inspector-scroll">
+        <div id="tab-review">
+          <section data-panel="0" hidden>
+            <div class="eyebrow">阶段 01 / 需求与语义</div><h2>S0 需求草稿</h2>
+            <p class="inspector-intro">对话只负责补齐条件和生成语义草稿，中央画布始终展示同一工程对象。</p>
+            <div class="check-list"><div class="check-item"><div><div class="check-name">需求版本 req-r3</div><div class="check-detail">管径、系统、起终点已明确</div></div><span class="status-pill pass">完整</span></div><div class="check-item"><div><div class="check-name">UtilityCandidate</div><div class="check-detail">3 节点 · 2 管段</div></div><span class="status-pill pass">已生成</span></div></div>
+          </section>
+          <section data-panel="1" hidden>
+            <div class="eyebrow">阶段 02 / 自动修复</div><h2>S0 → S1 候选比选</h2>
+            <p class="inspector-intro">版本沿时间线排列，不在画布中自由漂移；每次接受或回滚都有明确依据。</p>
+            <div class="check-list"><div class="check-item"><div><div class="check-name">确定性修复</div><div class="check-detail">4 轮 · 消除 2 项 FAIL</div></div><span class="status-pill pass">完成</span></div><div class="check-item"><div><div class="check-name">v6 碰撞退化</div><div class="check-detail">已回到安全快照</div></div><span class="status-pill pass">已回滚</span></div></div>
+          </section>
+          <section data-panel="2">
+            <div class="eyebrow">当前阶段 / 人工确认</div><h2>确认 S1，再冻结为 S2</h2>
+            <p class="inspector-intro">这里不再问“你想构建什么”，只回答：当前能不能确认，为什么不能。</p>
+            <div class="gate-banner" id="gateBanner"><div class="gate-icon" id="gateIcon">△</div><div><strong id="gateTitle">1 项 UNKNOWN 阻止确认</strong><span id="gateText">UNKNOWN 不等于通过，也不会被主按钮绕过。</span></div></div>
+            <div class="section-title">工程校核</div>
+            <div class="check-list">
+              <div class="check-item"><div><div class="check-name">设计坡度</div><div class="check-detail">i = 0.0030 · 规则 4.1.9</div></div><span class="status-pill pass">PASS</span></div>
+              <div class="check-item"><div><div class="check-name">覆土与管径</div><div class="check-detail">DN400 · 内外径取自 IR</div></div><span class="status-pill pass">PASS</span></div>
+              <div class="check-item"><div><div class="check-name">交叉垂直净距</div><div class="check-detail">W-02 附近 · 待补测</div><button class="small-action" id="resolveUnknown" type="button">模拟补测并复核</button></div><span class="status-pill unknown" id="unknownPill">UNKNOWN</span></div>
+            </div>
+            <div class="section-title">确认范围</div>
+            <div class="lock-card"><span>对象路径锁</span><strong>3 / 3 已锁定</strong></div>
+          </section>
+          <section data-panel="3" hidden>
+            <div class="eyebrow">阶段 04 / 交付与经验</div><h2>S2 交付证据</h2>
+            <p class="inspector-intro">宿主、IFC、IDS 与经验准入分层显示，不把“文件已下载”当作“交付已验证”。</p>
+            <div id="deliveryGate" class="gate-banner"><div class="gate-icon">◇</div><div><strong id="deliveryGateTitle">等待生成交付证据</strong><span>先完成 IFC / IDS，再判断经验是否可激活。</span></div></div>
+            <div class="section-title">交付清单</div>
+            <div class="artifact-card"><div class="artifact-top"><strong>宿主执行回执</strong><span class="status-pill pass">已回读</span></div><p>host-receipt · rev 8</p></div>
+            <div class="artifact-card"><div class="artifact-top"><strong>IFC4X3 文件</strong><span class="status-pill unknown" data-delivery-status>待生成</span></div><p>生成状态与 Schema 校验分开记录</p></div>
+            <div class="artifact-card"><div class="artifact-top"><strong>IDS / 几何读回</strong><span class="status-pill unknown" data-delivery-status>待生成</span></div><p>不允许用宿主成功替代 IFC / IDS 成功</p></div>
+            <div class="section-title">经验准入</div>
+            <div class="lock-card"><span>CASE-req-r3-v8</span><strong id="experienceStatus">待验证</strong></div>
+          </section>
+        </div>
+
+        <div id="tab-chat" hidden>
+          <div class="eyebrow">辅助对话 / 不抢占工程画布</div><h2>围绕当前阶段提问</h2>
+          <div class="chat-message"><small>Agent</small>当前仅剩 W-02 附近交叉垂直净距为 UNKNOWN。补测并复核前，我不会确认 S2。</div>
+          <div class="chat-message user"><small>你</small>为什么现在不能导出？</div>
+          <div class="chat-message"><small>Agent</small>UNKNOWN 不是 PASS。交付门禁需要可执行校核与完整证据。</div>
+          <div id="chatExtra"></div>
+          <div class="chat-compose"><input id="chatInput" aria-label="演示消息" placeholder="输入一条演示消息"><button class="ghost-btn" id="sendChat" type="button">发送</button></div>
+        </div>
+
+        <div id="tab-evidence" hidden>
+          <div class="eyebrow">证据 / 当前版本</div><h2>可复核，而非只看状态灯</h2>
+          <p class="inspector-intro">所有数字都回到当前版本、规则与回执，不混入其他需求版本。</p>
+          <div class="evidence-row"><span>需求版本</span><code>req-r3</code></div>
+          <div class="evidence-row"><span>S0 → S1</span><code>v4 → v7</code></div>
+          <div class="evidence-row"><span>规则上下文</span><code>municipal-r12</code></div>
+          <div class="evidence-row"><span>Candidate Hash</span><code>8f2c…a710</code></div>
+          <div class="evidence-row"><span>宿主回执</span><code>待 S2 冻结</code></div>
+          <div class="section-title">设计分工</div>
+          <div class="artifact-card"><strong>Three.js</strong><p>交互检查、构件选择、冲突定位、共享相机。</p></div>
+          <div class="artifact-card"><strong>OpenSCAD</strong><p>确定性证据图、VLM 输入、版本归档；此原型用示意图代替真实渲染。</p></div>
+        </div>
+      </div>
+      <div class="action-area">
+        <button class="primary-action" id="advanceButton" type="button" disabled>处理 UNKNOWN 后可确认</button>
+        <div class="action-hint" id="actionHint">主行动由当前阶段与门禁共同决定</div>
+      </div>
+    </aside>
+  </div>
+
+  <div class="drawer-backdrop" id="drawerBackdrop"></div>
+  <div class="toast" id="toast" role="status"></div>
+
+  <script>
+    const state = { stage: 2, confirmed: false, resolved: false, delivered: false, version: 'v7', mode: 'bounded' };
+    const phaseText = ['S0 · 需求草稿', 'S0 → S1 · 自动修复', 'S1 → S2 · 待人工确认', 'S2 · 交付与经验'];
+    const $ = (id) => document.getElementById(id);
+    let toastTimer;
+
+    function toast(message) {
+      $('toast').textContent = message;
+      $('toast').classList.add('show');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => $('toast').classList.remove('show'), 2400);
+    }
+
+    function setMode(mode) {
+      state.mode = mode;
+      document.body.classList.toggle('legacy', mode === 'legacy');
+      $('boundedView').hidden = mode !== 'bounded';
+      $('legacyView').hidden = mode !== 'legacy';
+      $('boundedMode').classList.toggle('active', mode === 'bounded');
+      $('legacyMode').classList.toggle('active', mode === 'legacy');
+      $('viewDescription').textContent = mode === 'bounded' ? '固定工程坐标 · 当前阶段只看必要信息' : '对照模式 · 自由卡片与缩放';
+    }
+
+    function setStage(stage) {
+      if (stage === 3 && !state.confirmed) {
+        toast('S2 仍被锁定：先闭合 UNKNOWN 并人工确认 S1');
+        return;
+      }
+      state.stage = stage;
+      document.querySelectorAll('[data-stage]').forEach((button) => {
+        const index = Number(button.dataset.stage);
+        button.classList.toggle('active', index === stage);
+        button.classList.toggle('done', index < stage || (index === 3 && state.delivered));
+        button.classList.toggle('locked', index === 3 && !state.confirmed);
+        button.setAttribute('aria-disabled', index === 3 && !state.confirmed ? 'true' : 'false');
+      });
+      document.querySelectorAll('[data-panel]').forEach((panel) => { panel.hidden = Number(panel.dataset.panel) !== stage; });
+      $('phaseBadge').textContent = phaseText[stage];
+      updateAction();
+      if (window.innerWidth <= 760) closeInspector();
+    }
+
+    function updateAction() {
+      const button = $('advanceButton');
+      const hint = $('actionHint');
+      button.disabled = false;
+      if (state.stage === 0) {
+        button.textContent = '查看自动修复过程'; hint.textContent = '进入下一阶段，不跳级';
+      } else if (state.stage === 1) {
+        button.textContent = '进入 S1 人工确认'; hint.textContent = '候选已比选，交由人工确认';
+      } else if (state.stage === 2) {
+        button.disabled = !state.resolved;
+        button.textContent = state.confirmed ? '再次进入 S2 交付区' : state.resolved ? '确认 S1 并冻结为 S2' : '处理 UNKNOWN 后可确认';
+        hint.textContent = state.resolved ? '当前校核已闭合，确认动作将留下人工回执' : 'UNKNOWN 不等于 PASS，主行动保持禁用';
+      } else {
+        button.disabled = state.delivered;
+        button.textContent = state.delivered ? '交付与经验准入已完成' : '模拟生成 IFC / IDS 证据';
+        hint.textContent = state.delivered ? '这是布局演示，未生成任何真实工程文件' : '只有证据完整后，经验才进入激活库';
+      }
+    }
+
+    function resolveUnknown() {
+      state.resolved = true;
+      $('unknownPill').textContent = 'PASS';
+      $('unknownPill').className = 'status-pill pass';
+      $('resolveUnknown').hidden = true;
+      $('gateBanner').classList.add('pass');
+      $('gateIcon').textContent = '✓';
+      $('gateTitle').textContent = '校核已闭合，可以人工确认';
+      $('gateText').textContent = '主按钮只在全部阻塞项消除后解锁。';
+      $('unknownMetric').textContent = '0 项';
+      $('canvasCallout').classList.add('resolved');
+      $('calloutTitle').textContent = '✓ 交叉垂直净距已复核';
+      $('calloutBody').textContent = '补测净距 0.18 m，满足当前规则。现在可以人工确认 S1。';
+      $('svgUnknownText').textContent = '交叉净距：PASS · 0.18 m';
+      $('svgUnknownText').setAttribute('fill', 'var(--status-pass)');
+      $('svgUnknownBox').setAttribute('stroke', 'var(--status-pass)');
+      $('svgUnknownBox').setAttribute('fill', 'var(--status-pass-bg)');
+      $('activeNode').classList.remove('manhole-active');
+      updateAction();
+      toast('UNKNOWN 已闭合，S2 确认按钮现在才解锁');
+    }
+
+    function advance() {
+      if (state.stage < 2) { setStage(state.stage + 1); return; }
+      if (state.stage === 2) {
+        if (!state.resolved) return;
+        state.confirmed = true;
+        setStage(3);
+        toast('已记录人工确认回执，进入 S2 交付区');
+        return;
+      }
+      state.delivered = true;
+      document.querySelectorAll('[data-delivery-status]').forEach((pill) => { pill.textContent = 'PASS'; pill.className = 'status-pill pass'; });
+      $('deliveryGate').classList.add('pass');
+      $('deliveryGateTitle').textContent = '交付证据完整，经验可以激活';
+      $('experienceStatus').textContent = 'ACTIVE · 已准入';
+      document.querySelector('[data-stage="3"]').classList.add('done');
+      updateAction();
+      toast('IFC / IDS 已通过，经验状态更新为 ACTIVE');
+    }
+
+    function selectVersion(version) {
+      state.version = version;
+      document.querySelectorAll('[data-version]').forEach((card) => card.classList.toggle('active', card.dataset.version === version));
+      const current = version === 'v7';
+      $('versionIdentity').textContent = current ? '当前工作版本 · v7' : `历史只读 · ${version}`;
+      $('versionNotice').textContent = current ? '当前编辑基线：v7' : `正在查看 ${version}，不会覆盖当前 v7`;
+      if (!current) toast(`${version} 为历史只读版本，当前工作基线仍是 v7`);
+    }
+
+    function setTab(tab) {
+      document.querySelectorAll('[data-tab]').forEach((button) => button.classList.toggle('active', button.dataset.tab === tab));
+      ['review', 'chat', 'evidence'].forEach((name) => { $(`tab-${name}`).hidden = name !== tab; });
+    }
+
+    function openInspector() { $('inspector').classList.add('open'); $('drawerBackdrop').classList.add('show'); }
+    function closeInspector() { $('inspector').classList.remove('open'); $('drawerBackdrop').classList.remove('show'); }
+
+    function resetDemo() {
+      state.stage = 2; state.confirmed = false; state.resolved = false; state.delivered = false;
+      $('unknownPill').textContent = 'UNKNOWN'; $('unknownPill').className = 'status-pill unknown';
+      $('resolveUnknown').hidden = false; $('gateBanner').classList.remove('pass'); $('gateIcon').textContent = '△';
+      $('gateTitle').textContent = '1 项 UNKNOWN 阻止确认'; $('gateText').textContent = 'UNKNOWN 不等于通过，也不会被主按钮绕过。';
+      $('unknownMetric').textContent = '1 项'; $('canvasCallout').classList.remove('resolved');
+      $('calloutTitle').textContent = '△ W-02 附近仍有 1 项 UNKNOWN';
+      $('calloutBody').textContent = '交叉垂直净距缺探测证据。当前阶段应停在人工确认，不允许直接导出。';
+      $('svgUnknownText').textContent = '交叉净距：UNKNOWN'; $('svgUnknownText').setAttribute('fill', 'var(--status-warning)');
+      $('svgUnknownBox').setAttribute('stroke', 'var(--status-warning)'); $('svgUnknownBox').setAttribute('fill', 'var(--status-warning-bg)');
+      $('activeNode').classList.add('manhole-active');
+      document.querySelectorAll('[data-delivery-status]').forEach((pill) => { pill.textContent = '待生成'; pill.className = 'status-pill unknown'; });
+      $('deliveryGate').classList.remove('pass'); $('deliveryGateTitle').textContent = '等待生成交付证据'; $('experienceStatus').textContent = '待验证';
+      setMode('bounded'); setTab('review'); selectVersion('v7'); setStage(2); toast('演示已重置到 S1 人工确认');
+    }
+
+    document.querySelectorAll('[data-stage]').forEach((button) => button.addEventListener('click', () => setStage(Number(button.dataset.stage))));
+    document.querySelectorAll('[data-version]').forEach((button) => button.addEventListener('click', () => selectVersion(button.dataset.version)));
+    document.querySelectorAll('[data-tab]').forEach((button) => button.addEventListener('click', () => setTab(button.dataset.tab)));
+    document.querySelectorAll('[data-view]').forEach((button) => button.addEventListener('click', () => {
+      document.querySelectorAll('[data-view]').forEach((item) => item.classList.toggle('active', item === button));
+      const names = { plan: '污水平面图', section: '污水纵断面（布局示意）', compare: 'v5 / v7 前后对比（布局示意）' };
+      $('drawingTitle').textContent = names[button.dataset.view];
+      toast('原型只切换视图标题，真实实现应复用同源 IR 渲染');
+    }));
+    $('boundedMode').addEventListener('click', () => setMode('bounded'));
+    $('legacyMode').addEventListener('click', () => setMode('legacy'));
+    $('backBounded').addEventListener('click', () => setMode('bounded'));
+    $('resolveUnknown').addEventListener('click', resolveUnknown);
+    $('advanceButton').addEventListener('click', advance);
+    $('resetDemo').addEventListener('click', resetDemo);
+    $('inspectorToggle').addEventListener('click', openInspector);
+    $('drawerBackdrop').addEventListener('click', closeInspector);
+    document.addEventListener('keydown', (event) => { if (event.key === 'Escape') closeInspector(); });
+    $('sendChat').addEventListener('click', () => {
+      const text = $('chatInput').value.trim();
+      if (!text) return;
+      const message = document.createElement('div'); message.className = 'chat-message user';
+      const label = document.createElement('small'); label.textContent = '你';
+      message.append(label, document.createTextNode(text)); $('chatExtra').appendChild(message);
+      const reply = document.createElement('div'); reply.className = 'chat-message';
+      const replyLabel = document.createElement('small'); replyLabel.textContent = 'Agent';
+      reply.append(replyLabel, document.createTextNode('这是静态布局原型，未连接模型。真实页面中，对话仍围绕当前阶段与证据回答。'));
+      $('chatExtra').appendChild(reply); $('chatInput').value = '';
+    });
+  </script>
+</body>
+</html>

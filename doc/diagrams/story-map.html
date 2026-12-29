@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>openBIMAgent · M0–M2 故事地图</title>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  body{background:#f5f5f5;color:#2d3142;font-family:'Geist','Noto Sans SC',sans-serif;margin:0;padding:2.5rem 3rem;max-width:1800px;}
+  .eyebrow{font-family:'Geist Mono',monospace;font-size:11px;letter-spacing:.18em;text-transform:uppercase;color:#7a8399;margin:0;}
+  h1{font-family:'Instrument Serif','Noto Serif SC',serif;font-weight:400;font-size:1.75rem;margin:.35rem 0 .2rem;}
+  .sub{color:#4f5d75;font-size:14px;margin:0;max-width:880px;}
+  .diagram{margin:1.25rem 0 0;}
+  svg{width:100%;height:auto;display:block;}
+  .insight{font-family:'Instrument Serif','Noto Serif SC',serif;font-style:italic;font-size:15px;color:#4f5d75;border-left:2px solid #eb6c36;padding-left:14px;margin:1.1rem 0 0;max-width:940px;}
+  footer{margin-top:2rem;border-top:1px solid rgba(45,49,66,.12);padding-top:.8rem;font-family:'Geist Mono',monospace;font-size:10px;color:#7a8399;letter-spacing:.08em;}
+</style>
+</head>
+<body>
+<header>
+  <p class="eyebrow">OPENBIMAGENT · STORY MAP</p>
+  <h1>故事地图 — 管线执行 × 双主机交付 × 市政求解 × 服务化</h1>
+  <p class="sub">四个活动行沿叙事顺序展开,按 M0 / M1 / M1.5 / M2 四个发布切片切分;RELEASE CUT 线标在当前主线 municipal_utility 验收(切片 M1.5)之后。</p>
+</header>
+<figure class="diagram">
+<svg role="img" aria-labelledby="storymap-title storymap-desc" viewBox="0 0 1700 1018" xmlns="http://www.w3.org/2000/svg">
+<title id="storymap-title">openBIMAgent M0–M2 故事地图</title>
+<desc id="storymap-desc">故事地图按四个活动行与四个里程碑切片组织用户故事,并标出当前主线市政管网的发布切线。</desc>
+<rect width="100%" height="100%" fill="#f5f5f5"/>
+
+<!-- ===== geometry: 4 activity columns =====
+  col1 x=140 w=380 (管线执行)  col2 x=540 w=380 (双主机交付)
+  col3 x=940 w=380 (市政求解)  col4 x=1340 w=340 (服务化) -->
+
+<!-- ===== column separators (dashed, before cards) ===== -->
+<g stroke="rgba(45,49,66,0.10)" stroke-width="0.8" stroke-dasharray="4,4">
+  <line x1="530" y1="130" x2="530" y2="880"/>
+  <line x1="930" y1="130" x2="930" y2="880"/>
+  <line x1="1330" y1="130" x2="1330" y2="880"/>
+</g>
+
+<!-- ===== slice bands ===== -->
+<g fill="rgba(45,49,66,0.02)"><rect x="24" y="252" width="1652" height="160" rx="4"/></g>
+<rect x="24" y="572" width="1652" height="160" rx="4" fill="rgba(45,49,66,0.02)"/>
+<g font-family="'Geist Mono',monospace" font-size="8" fill="#7a8399" letter-spacing="0.14em">
+  <text x="32" y="272">SLICE · M0</text>
+  <text x="32" y="352">SLICE · M1</text>
+  <text x="32" y="432">SLICE · M1.5</text>
+  <text x="32" y="592">SLICE · M2</text>
+</g>
+
+<!-- ===== backbone activity cards ===== -->
+<g fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1">
+  <rect x="140" y="80"  width="380" height="52" rx="6"/>
+  <rect x="540" y="80"  width="380" height="52" rx="6"/>
+  <rect x="940" y="80"  width="380" height="52" rx="6"/>
+  <rect x="1340" y="80" width="340" height="52" rx="6"/>
+</g>
+<g font-family="'Geist Mono',monospace" font-size="7.5" fill="#7a8399" letter-spacing="0.14em">
+  <text x="152" y="98">ACTIVITY 1</text><text x="552" y="98">ACTIVITY 2</text>
+  <text x="952" y="98">ACTIVITY 3</text><text x="1352" y="98">ACTIVITY 4</text>
+</g>
+<g font-family="'Geist','Noto Sans SC',sans-serif" font-size="13" font-weight="600" fill="#2d3142">
+  <text x="152" y="120">管线执行 — Playbook → 交付</text>
+  <text x="552" y="120">双主机交付 — Blender / Vectorworks</text>
+  <text x="952" y="120">市政求解 — municipal_utility 主线</text>
+  <text x="1352" y="120">服务化 — 远程接入与治理</text>
+</g>
+
+<!-- ===== walking skeleton row ===== -->
+<g fill="#ffffff" stroke="#2d3142" stroke-width="1">
+  <rect x="140" y="156" width="182" height="36" rx="4"/>
+  <rect x="338" y="156" width="182" height="36" rx="4"/>
+  <rect x="540" y="156" width="182" height="36" rx="4"/>
+  <rect x="738" y="156" width="182" height="36" rx="4"/>
+  <rect x="940" y="156" width="182" height="36" rx="4"/>
+  <rect x="1138" y="156" width="182" height="36" rx="4"/>
+  <rect x="1340" y="156" width="160" height="36" rx="4"/>
+  <rect x="1516" y="156" width="164" height="36" rx="4"/>
+</g>
+<g font-family="'Geist','Noto Sans SC',sans-serif" font-size="11" font-weight="600" fill="#2d3142" text-anchor="middle">
+  <text x="231" y="178">Clarify 澄清槽位</text>
+  <text x="429" y="178">Planner 产 IR</text>
+  <text x="631" y="178">Blender 装配</text>
+  <text x="829" y="178">Vectorworks 对比</text>
+  <text x="1031" y="178">拓扑 → 路径求解</text>
+  <text x="1229" y="178">水力 → 坡度求解</text>
+  <text x="1420" y="178">SSE 订阅事件流</text>
+  <text x="1598" y="178">OpenAPI 触发运行</text>
+</g>
+
+<!-- ===== slice M0 ===== -->
+<g fill="#ffffff" stroke="#2d3142" stroke-width="1">
+  <rect x="140" y="284" width="370" height="48" rx="4"/>
+  <rect x="540" y="284" width="370" height="48" rx="4"/>
+  <rect x="940" y="284" width="370" height="48" rx="4"/>
+  <rect x="1340" y="284" width="340" height="48" rx="4"/>
+</g>
+<g font-family="'Geist','Noto Sans SC',sans-serif" font-size="11.5" font-weight="600" fill="#2d3142">
+  <text x="154" y="304">资产装配管线跑通 run_pipeline</text>
+  <text x="554" y="304">blender_mcp 类型化工具接入</text>
+  <text x="954" y="304">domain pack 目录结构与规格装载</text>
+  <text x="1354" y="304">本地 CLI 单机全流程演练</text>
+</g>
+<g font-family="'Geist Mono',monospace" font-size="8.5" fill="#7a8399">
+  <text x="154" y="322">assembly/pipeline.py · batch_executor.py</text>
+  <text x="554" y="322">mcp_servers/blender_mcp · typed tools</text>
+  <text x="954" y="322">domain_packs/municipal_utility</text>
+  <text x="1354" y="322">cli.py · playbook → deliver</text>
+</g>
+
+<!-- ===== slice M1 ===== -->
+<g fill="#ffffff" stroke="#2d3142" stroke-width="1">
+  <rect x="140" y="364" width="370" height="48" rx="4"/>
+  <rect x="540" y="364" width="370" height="48" rx="4"/>
+  <rect x="940" y="364" width="370" height="48" rx="4"/>
+</g>
+<g font-family="'Geist','Noto Sans SC',sans-serif" font-size="11.5" font-weight="600" fill="#2d3142">
+  <text x="154" y="384">G1–G2: CompiledUtilityIR + typed plans</text>
+  <text x="554" y="384">G3: 双主机语义快照对比通过</text>
+  <text x="954" y="384">G5: RuleEvidence 规则证据落地</text>
+</g>
+<g font-family="'Geist Mono',monospace" font-size="8.5" fill="#7a8399">
+  <text x="154" y="402">utility/ + assembly/blender_plan.py · G1 G2</text>
+  <text x="554" y="402">semantic_snapshot.py · vectorworks_plan.py</text>
+  <text x="954" y="402">schemas/rule_evidence · gate 输入</text>
+</g>
+
+<!-- ===== slice M1.5 (release cut line below this band) ===== -->
+<g fill="#ffffff" stroke="#2d3142" stroke-width="1">
+  <rect x="140" y="444" width="370" height="48" rx="4"/>
+  <rect x="540" y="444" width="370" height="48" rx="4"/>
+  <!-- riskiest card: T2 route solver -->
+  <rect x="940" y="444" width="370" height="48" rx="4" fill="rgba(235,108,54,0.05)" stroke="#eb6c36" stroke-width="1" stroke-dasharray="4,4"/>
+  <rect x="1340" y="444" width="340" height="48" rx="4"/>
+</g>
+<g font-family="'Geist','Noto Sans SC',sans-serif" font-size="11.5" font-weight="600" fill="#2d3142">
+  <text x="154" y="464">G4/G6/G7: IFC·IDS + manifest + resume</text>
+  <text x="554" y="464">T7: real host 双主机验收通过</text>
+  <text x="954" y="464" fill="#eb6c36">T1–T3: 拓扑 / route / hydraulic 求解器</text>
+  <text x="1354" y="464">内部审批面: HITL 队列可用</text>
+</g>
+<g font-family="'Geist Mono',monospace" font-size="8.5" fill="#7a8399">
+  <text x="154" y="482">deliver/ · session/ /tree fork · G4 G6 G7</text>
+  <text x="554" y="482">T7 · blender + vectorworks 双跑</text>
+  <text x="954" y="482" fill="#eb6c36">utility/network · route · hydraulic · RISK</text>
+  <text x="1354" y="482">orchestrator/approvals · batch_executor</text>
+</g>
+<!-- RISK tag -->
+<rect x="1238" y="448" width="34" height="13" rx="2" fill="transparent" stroke="#eb6c36" stroke-width="0.8"/>
+<text x="1255" y="458" text-anchor="middle" font-family="'Geist Mono',monospace" font-size="7" fill="#eb6c36" letter-spacing="0.08em">RISK</text>
+
+<!-- ===== release cut line ===== -->
+<line x1="24" y1="536" x2="1676" y2="536" stroke="#eb6c36" stroke-width="1.5"/>
+<rect x="1490" y="540" width="186" height="14" rx="2" fill="#f5f5f5"/>
+<text x="1676" y="551" text-anchor="end" font-family="'Geist Mono',monospace" font-size="8" fill="#eb6c36" letter-spacing="0.14em">RELEASE CUT · 当前主线 MUNICIPAL_UTILITY</text>
+
+<!-- ===== slice M2 (below cut) ===== -->
+<g fill="#ffffff" stroke="rgba(45,49,66,0.30)" stroke-width="1" stroke-dasharray="4,3">
+  <rect x="140" y="604" width="370" height="48" rx="4"/>
+  <rect x="540" y="604" width="370" height="48" rx="4"/>
+  <rect x="940" y="604" width="370" height="48" rx="4"/>
+  <rect x="1340" y="604" width="340" height="48" rx="4"/>
+</g>
+<g font-family="'Geist','Noto Sans SC',sans-serif" font-size="11.5" font-weight="600" fill="#2d3142">
+  <text x="154" y="624">离线 E2E 基准纳入 CI 门槛</text>
+  <text x="554" y="624">domain pack 版本化发布流程</text>
+  <text x="954" y="624">T4–T6: 证据/门禁/基准扩展到其他 pack</text>
+  <text x="1354" y="624">认证 + payload 隐私脱敏</text>
+</g>
+<g font-family="'Geist Mono',monospace" font-size="8.5" fill="#7a8399">
+  <text x="154" y="642">bench/offline_e2e · T6 CI gate</text>
+  <text x="554" y="642">domain_packs/* · release notes</text>
+  <text x="954" y="642">T4 rule evidence · T5 domain gate</text>
+  <text x="1354" y="642">server/auth · redact · idempotency-key</text>
+</g>
+
+<!-- ===== annotation ===== -->
+<rect x="24" y="700" width="430" height="64" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+<text x="38" y="722" font-family="'Geist Mono',monospace" font-size="8" fill="#4f5d75" letter-spacing="0.14em">READ ORDER</text>
+<text x="38" y="742" font-family="'Geist','Noto Sans SC',sans-serif" font-size="11" fill="#2d3142">左→右为用户叙事顺序,上→下为发布优先级;</text>
+<text x="38" y="758" font-family="'Geist','Noto Sans SC',sans-serif" font-size="11" fill="#2d3142">切线下方 M2 属 GA 后范围,当前为虚线待办。</text>
+
+<!-- ===== legend ===== -->
+<line x1="24" y1="950" x2="1676" y2="950" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+<text x="24" y="966" fill="#4f5d75" font-size="8" font-family="'Geist Mono',monospace" letter-spacing="0.14em">LEGEND</text>
+<g font-family="'Geist Mono',monospace" font-size="9" fill="#4f5d75">
+  <rect x="130" y="956" width="28" height="12" rx="3" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+  <text x="166" y="966">已排期故事卡</text>
+  <rect x="300" y="956" width="28" height="12" rx="3" fill="rgba(235,108,54,0.05)" stroke="#eb6c36" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="336" y="966">最高风险故事(T2 route)</text>
+  <rect x="540" y="956" width="28" height="12" rx="3" fill="#ffffff" stroke="rgba(45,49,66,0.30)" stroke-width="1" stroke-dasharray="4,3"/>
+  <text x="576" y="966">切线后(GA 后范围)</text>
+  <line x1="770" y1="962" x2="822" y2="962" stroke="#eb6c36" stroke-width="1.5"/>
+  <text x="834" y="966">RELEASE CUT 切线</text>
+</g>
+</svg>
+</figure>
+<p class="insight">洞察:切线画在 M1.5 之后 —— 意味着「可发布的市政管网」最小闭环 = 管线跑通 + 双主机语义一致 + T1–T3 三个求解器坐标正确;T2 route 求解器是唯一被标 RISK 的故事,因为它同时被管线执行列(G1 的 IR 契约)和市政求解列(T1 拓扑输出)夹住,任何一端延期都直接推迟切线。</p>
+<footer>OPENBIMAGENT · doc/diagrams/story-map.html · 4 activities · slices M0/M1/M1.5/M2 · release cut @ municipal_utility</footer>
+</body>
+</html>

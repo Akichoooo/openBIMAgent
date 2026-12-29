@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>三个 Domain Pack 能力对比 · openBIMAgent</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper:  #f5f5f5;
+      --color-ink:    #2d3142;
+      --color-muted:  #4f5d75;
+      --color-accent: #eb6c36;
+      --font-sans:    'Geist', 'Noto Sans SC', system-ui, sans-serif;
+      --font-serif:   'Instrument Serif', serif;
+      --font-mono:    'Geist Mono', ui-monospace, monospace;
+    }
+    body { font-family: var(--font-sans); background: var(--color-paper); color: var(--color-ink); min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 3rem 2rem; }
+    .frame { max-width: 1200px; width: 100%; }
+    .eyebrow { font-family: var(--font-mono); font-size: 0.66rem; font-weight: 500; letter-spacing: 0.18em; text-transform: uppercase; color: var(--color-muted); margin-bottom: 0.5rem; }
+    h1 { font-family: var(--font-serif); font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem); font-weight: 400; letter-spacing: -0.02em; line-height: 1.15; margin-bottom: 1.5rem; }
+    svg { width: 100%; min-width: 760px; display: block; }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Radar · openBIMAgent</p>
+    <h1>三个 Domain Pack 能力对比</h1>
+
+    <svg viewBox="0 0 1000 560" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="radar-title radar-desc">
+      <title id="radar-title">三个 Domain Pack 能力对比</title>
+      <desc id="radar-desc">雷达图示意 municipal_utility、edo_cyberpunk_district 与 single_asset_hero 三个 domain pack 在求解器、规则、视觉、交付、自动化五个维度上的 0–10 评分对比。</desc>
+      <defs></defs>
+
+      <rect width="100%" height="100%" fill="#f5f5f5"/>
+
+      <!-- grid rings: cx=500 cy=240 R=160, fractions 0.2-1.0 -->
+      <!-- f=0.2: 500,208 530,230 519,266 481,266 470,230 -->
+      <polygon points="500,208 530,230 519,266 481,266 470,230" fill="none" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <!-- f=0.4 -->
+      <polygon points="500,176 561,220 538,292 462,292 439,220" fill="none" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <!-- f=0.6 -->
+      <polygon points="500,144 591,211 556,317 444,317 409,211" fill="none" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <!-- f=0.8 -->
+      <polygon points="500,112 622,201 575,343 425,343 378,201" fill="none" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <!-- f=1.0 outer -->
+      <polygon points="500,80 652,191 594,369 406,369 348,191" fill="none" stroke="rgba(45,49,66,0.20)" stroke-width="0.8"/>
+
+      <!-- spokes -->
+      <line x1="500" y1="240" x2="500" y2="80" stroke="rgba(45,49,66,0.20)" stroke-width="0.8"/>
+      <line x1="500" y1="240" x2="652" y2="191" stroke="rgba(45,49,66,0.20)" stroke-width="0.8"/>
+      <line x1="500" y1="240" x2="594" y2="369" stroke="rgba(45,49,66,0.20)" stroke-width="0.8"/>
+      <line x1="500" y1="240" x2="406" y2="369" stroke="rgba(45,49,66,0.20)" stroke-width="0.8"/>
+      <line x1="500" y1="240" x2="348" y2="191" stroke="rgba(45,49,66,0.20)" stroke-width="0.8"/>
+
+      <!-- axis labels -->
+      <text x="500" y="60" fill="#2d3142" font-size="11" font-weight="600" font-family="'Geist', 'Noto Sans SC', sans-serif" text-anchor="middle">求解器</text>
+      <text x="668" y="189" fill="#2d3142" font-size="11" font-weight="600" font-family="'Geist', 'Noto Sans SC', sans-serif" text-anchor="start">规则</text>
+      <text x="610" y="386" fill="#2d3142" font-size="11" font-weight="600" font-family="'Geist', 'Noto Sans SC', sans-serif" text-anchor="start">视觉</text>
+      <text x="390" y="386" fill="#2d3142" font-size="11" font-weight="600" font-family="'Geist', 'Noto Sans SC', sans-serif" text-anchor="end">交付</text>
+      <text x="332" y="189" fill="#2d3142" font-size="11" font-weight="600" font-family="'Geist', 'Noto Sans SC', sans-serif" text-anchor="end">自动化</text>
+
+      <!-- scale ticks on top axis -->
+      <text x="494" y="211" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="end">2</text>
+      <text x="494" y="179" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="end">4</text>
+      <text x="494" y="147" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="end">6</text>
+      <text x="494" y="115" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="end">8</text>
+      <text x="494" y="83" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="end">10</text>
+
+      <!-- series (smallest area first) -->
+      <!-- single_asset_hero [6,6,9,7,6] -->
+      <polygon points="500,144 591,210 585,356 434,331 409,210" fill="rgba(184,145,90,0.18)" stroke="#b8915a" stroke-width="1.5"/>
+      <!-- edo_cyberpunk_district [7,8,10,8,7] -->
+      <polygon points="500,128 622,200 594,369 425,344 393,205" fill="rgba(94,122,155,0.18)" stroke="#5e7a9b" stroke-width="1.5"/>
+      <!-- municipal_utility FOCAL [9,9,7,9,8] -->
+      <polygon points="500,96 637,196 566,331 415,356 378,200" fill="rgba(235,108,54,0.18)" stroke="#eb6c36" stroke-width="1.8"/>
+      <circle cx="500" cy="96" r="4" fill="#eb6c36"/>
+      <circle cx="637" cy="196" r="4" fill="#eb6c36"/>
+      <circle cx="566" cy="331" r="4" fill="#eb6c36"/>
+      <circle cx="415" cy="356" r="4" fill="#eb6c36"/>
+      <circle cx="378" cy="200" r="4" fill="#eb6c36"/>
+
+      <line x1="40" y1="462" x2="960" y2="462" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <text x="40" y="478" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.18em">LEGEND</text>
+      <rect x="40" y="488" width="16" height="8" rx="2" fill="rgba(235,108,54,0.18)" stroke="#eb6c36" stroke-width="1"/>
+      <text x="64" y="497" fill="#4f5d75" font-size="8.5" font-family="'Geist', 'Noto Sans SC', sans-serif">municipal_utility(主线)</text>
+      <rect x="250" y="488" width="16" height="8" rx="2" fill="rgba(94,122,155,0.18)" stroke="#5e7a9b" stroke-width="1"/>
+      <text x="274" y="497" fill="#4f5d75" font-size="8.5" font-family="'Geist', 'Noto Sans SC', sans-serif">edo_cyberpunk_district</text>
+      <rect x="460" y="488" width="16" height="8" rx="2" fill="rgba(184,145,90,0.18)" stroke="#b8915a" stroke-width="1"/>
+      <text x="484" y="497" fill="#4f5d75" font-size="8.5" font-family="'Geist', 'Noto Sans SC', sans-serif">single_asset_hero · 示意评分</text>
+    </svg>
+  </div>
+</body>
+</html>
