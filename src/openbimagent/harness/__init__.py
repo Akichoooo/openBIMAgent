@@ -1,14 +1,14 @@
-"""openBIMAgent 统一工程 Harness 内核。
+"""openBIMAgent 统一工程 Harness 内核（纯底层工程控制内核，零对 server/providers/vision/utility 反向依赖）。
 
 收口 RunSpec / RunContext / RunAttempt / ExecutionMandate / 8+5 确定性门禁体系 /
-PolicyEngine / RunController / ToolGateway / 轻量 Intent-Receipt / 统一 ExperienceService /
-RunProjection 以及 MunicipalApplicationService，服务 API、Chat、Workbench 与 CLI。
+GateChain / PolicyEngine / RunController / ToolGateway / 轻量 Intent-Receipt /
+多态存储仓储 / 统一 ExperienceService 与 RunProjection。
 """
 
 from __future__ import annotations
 
-from openbimagent.harness.container import AppContainer
 from openbimagent.harness.gate_chain import (
+    CompletionGate,
     CrossModalAgreementGate,
     DeterministicConvergenceGate,
     ExperimentIsolationGate,
@@ -27,6 +27,8 @@ from openbimagent.harness.gates import (
     GateVerdict,
     LockCompatibilityReport,
     build_gate_status_rail,
+    can_claim_success,
+    evaluate_completion_gate,
     evaluate_convergence_gate,
     evaluate_cross_modal_agreement_gate,
     evaluate_experiment_isolation_gate,
@@ -75,8 +77,8 @@ __all__ = [
     "ActionPolicyRule",
     "ActionRuleContext",
     "ActionableDiagnostic",
-    "AppContainer",
     "BudgetExceededError",
+    "CompletionGate",
     "CrossModalAgreementGate",
     "DeterministicConvergenceGate",
     "EventLogRepository",
@@ -112,7 +114,9 @@ __all__ = [
     "active_run_context",
     "assert_online_provider_allowed",
     "build_gate_status_rail",
+    "can_claim_success",
     "default_action_policy_rules",
+    "evaluate_completion_gate",
     "evaluate_convergence_gate",
     "evaluate_cross_modal_agreement_gate",
     "evaluate_experiment_isolation_gate",

@@ -15,31 +15,21 @@ from openbimagent.core.loop import AgentLoop
 from openbimagent.harness.experience import ApplicabilityScope, ExperienceService
 from openbimagent.harness.gates import (
     GateVerdict,
-    build_gate_status_rail,
-    evaluate_convergence_gate,
+    can_claim_success,
     evaluate_cross_modal_agreement_gate,
-    evaluate_experiment_isolation_gate,
-    evaluate_lock_compatibility_gate,
-    evaluate_monotonic_rollback_gate,
     evaluate_stagnation_gate,
-    evaluate_stop_gate_policy,
     summarize_gate_interceptions,
 )
 from openbimagent.harness.policy import (
     IntentReceiptLedger,
-    PolicyEngine,
     RunController,
     ToolGateway,
-    build_cache_friendly_agent_prompt,
-    fork_sandbox_candidates,
 )
 from openbimagent.harness.projection import project_run
-from openbimagent.harness.service import MunicipalApplicationService, add_harness_routes
 from openbimagent.harness.spec import (
     BudgetExceededError,
     OfflineModeViolationError,
     RunContext,
-    RunLimits,
     RunSpec,
     TokenLedger,
     assert_online_provider_allowed,
@@ -47,6 +37,7 @@ from openbimagent.harness.spec import (
     run_context_scope,
 )
 from openbimagent.providers import dialects
+from openbimagent.server.municipal.service import add_harness_routes
 from openbimagent.server.municipal_workflow import MunicipalWorkflowStore, WorkflowError, add_municipal_workflow
 from openbimagent.session.schema import EventType
 from openbimagent.session.store import SessionStore
@@ -317,13 +308,46 @@ def test_p0_8_and_e1_to_e10_experience_service_isolation_and_s2_gate(tmp_path: P
     promoted_self, r_self = svc.promote_s1_to_s2(rec.record_id, confirmed_by="engineer-a", verified_task_id="T1")
     assert promoted_self is None and r_self.verdict is GateVerdict.BLOCK
 
-    # 跨任务 + 人工确认 → 晋升 S2
+    # 反例：禁止仅凭调用方自报 replay_verified=True 或裸 task_id 绕过实证验真
+    promoted_fake, r_fake = svc.promote_s1_to_s2(
+        rec.record_id, confirmed_by="engineer-a", verified_task_id="T2", replay_verified=True
+    )
+    assert promoted_fake is None and r_fake.verdict is GateVerdict.BLOCK
+
+    # 登记服务端可核验的真实回放工件 + SHA-256 凭据，再由人工确认 → 晋升 S2
+    import hashlib
+
+    replay_file = tmp_path / "replay_t2.json"
+    replay_file.write_text('{"task":"T2","executable":true}', encoding="utf-8")
+    replay_sha = hashlib.sha256(replay_file.read_bytes()).hexdigest()
+    ev_rec, ev_receipt = svc.record_verification_evidence(
+        rec.record_id,
+        verified_task_id="T2",
+        verified_candidate_sha256="c" * 64,
+        validation_passed=True,
+        host_receipt_id="rcpt-vw-002",
+        replay_artifact_path=str(replay_file),
+        replay_artifact_sha256=replay_sha,
+    )
+    assert ev_rec is not None and ev_receipt.passed
     promoted, r_ok = svc.promote_s1_to_s2(rec.record_id, confirmed_by="engineer-a", verified_task_id="T2")
     assert promoted is not None and promoted.stage == "S2" and r_ok.passed
 
     # 当前同任务/同会话检索被防自污染拦截；其他任务正常命中
     assert svc.retrieve(failure_modes=["MU-ELEV-001"], current_task_id="T1")["items"] == []
     assert len(svc.retrieve(failure_modes=["MU-ELEV-001"], current_task_id="T3")["items"]) == 1
+
+    # 反例：完整 7 字段适用域隔离——模型/Prompt/工具/宿主任一版本更换均必须排除
+    for changed in (
+        {"model_profile": "other-model"},
+        {"prompt_version": "v99"},
+        {"tool_version": "openbimagent-tools@9.0"},
+        {"host_version": "revit-host-v3.0"},
+    ):
+        diff_scope = ApplicabilityScope(**changed)
+        miss = svc.retrieve(failure_modes=["MU-ELEV-001"], scope=diff_scope, current_task_id="T3")
+        assert miss["items"] == [], f"更换适用域 {changed} 后不应命中旧经验"
+        assert any("mismatch" in r for r in miss["excluded_reasons"])
 
     # 基线实验组强制拦截经验检索
     baseline_spec = RunSpec(session_id="sess-3", experiment_group="baseline")
@@ -398,13 +422,66 @@ def test_gate_canaries_and_mandate_attenuation(tmp_path: Path) -> None:
     reconciled = ledger_b.reconcile_orphaned_intents()
     assert len(reconciled) == 1 and reconciled[0].status == "needs_reconcile"
 
-    # RunController 受控循环：禁止越权动作 + 确定性收敛
+    # 跨模态一致性：视觉缺失/不可用默认 fail-closed 阻断，不得 ALLOW
+    ok_missing, rec_missing = evaluate_cross_modal_agreement_gate({"executable": True, "issues": []}, None)
+    assert ok_missing is False and rec_missing.verdict is GateVerdict.BLOCK
+    ok_unavail, rec_unavail = evaluate_cross_modal_agreement_gate(
+        {"executable": True, "issues": []}, {"status": "unavailable", "failure_code": "no_vlm"}
+    )
+    assert ok_unavail is False and rec_unavail.verdict in {GateVerdict.BLOCK, GateVerdict.REVIEW_REQUIRED}
+
+    # 反例：需求版本与 Mandate 不匹配 / 存在 pending_reconfirm 锁 → 统一完成门与 RunController 绝不返回 completed
+    mismatch_state = {
+        "revision": 1,
+        "requirement_revision": 99,  # 与 spec.requirement_revision=2 失配
+        "candidate": _sample_candidate(0.004),
+        "candidate_sha256": "a" * 64,
+        "validation": _mock_validator(_sample_candidate(0.004)),
+        "visual": {"status": "unavailable"},
+    }
+    assert can_claim_success(mismatch_state, mandate=ctx.mandate) is False
     ctrl = RunController()
-    st_bad = {"revision": 1, "requirement_revision": 2, "candidate": _sample_candidate(0.001), "candidate_sha256": "a" * 64, "validation": _mock_validator(_sample_candidate(0.001))}
+    out_mismatch = ctrl.run_controlled_loop(
+        ctx=ctx,
+        goal="失配授权防伪完成",
+        initial_state=mismatch_state,
+        propose_action=lambda _s, _p, _step: {"action": "stop", "rationale": "试图直接完成"},
+        execute_action=lambda _a, _args, st: st,
+    )
+    assert out_mismatch["terminal_status"] == "blocked"
+
+    pending_lock_state = {
+        "revision": 1,
+        "requirement_revision": 2,
+        "candidate": _sample_candidate(0.004),
+        "candidate_sha256": "a" * 64,
+        "validation": _mock_validator(_sample_candidate(0.004)),
+        "visual": {"status": "pass", "verification_qa": [{"question_id": "vq-1", "verdict": "PASS", "evidence": "净距与坡度均已核验通过"}]},
+        "pending_lock_resolutions": [{"path": "/nodes/0/invert_m", "status": "pending_reconfirm", "reason": "待续认"}],
+    }
+    assert can_claim_success(pending_lock_state, mandate=ctx.mandate) is False
+    out_pending_lock = ctrl.run_controlled_loop(
+        ctx=ctx,
+        goal="待续认旧锁防伪完成",
+        initial_state=pending_lock_state,
+        propose_action=lambda _s, _p, _step: {"action": "stop", "rationale": "试图绕过旧锁完成"},
+        execute_action=lambda _a, _args, st: st,
+    )
+    assert out_pending_lock["terminal_status"] == "blocked"
+
+    # RunController 正常闭环：禁止越权动作 + 确定性修复 + 有效跨模态视觉核验 → 确定性收敛完成
+    st_bad = {
+        "revision": 1,
+        "requirement_revision": 2,
+        "candidate": _sample_candidate(0.001),
+        "candidate_sha256": "a" * 64,
+        "validation": _mock_validator(_sample_candidate(0.001)),
+    }
     step_seq = [
         {"action": "export_host", "rationale": "尝试未经确认直接导出（应被 PolicyEngine 拒绝）"},
         {"action": "deterministic_repair", "rationale": "调坡至 0.004"},
-        {"action": "stop", "rationale": "已完成修复申请收口"},
+        {"action": "visual_critic", "rationale": "完成多视角封闭式视觉核验"},
+        {"action": "stop", "rationale": "已完成确定性与视觉双核验，申请收口"},
     ]
 
     def exec_act(act: str, _args: dict, st: dict) -> dict:
@@ -413,11 +490,20 @@ def test_gate_canaries_and_mandate_attenuation(tmp_path: Path) -> None:
             c["segments"][0]["design_slope"] = 0.004
             st["candidate"] = c
             st["validation"] = _mock_validator(c)
+        elif act == "visual_critic":
+            st["visual"] = {
+                "status": "pass",
+                "verification_qa": [
+                    {"question_id": "vq-1", "verdict": "PASS", "evidence": "纵断面坡度连续向下，无冲突"}
+                ],
+                "issues": [],
+                "patches": [],
+            }
         return st
 
     out = ctrl.run_controlled_loop(
         ctx=ctx,
-        goal="修复坡度",
+        goal="修复坡度并完成视觉核验",
         initial_state=st_bad,
         propose_action=lambda _s, _p, step: step_seq[min(step - 1, len(step_seq) - 1)],
         execute_action=exec_act,

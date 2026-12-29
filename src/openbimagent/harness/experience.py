@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
@@ -30,6 +31,8 @@ from openbimagent.harness.gates import GateReceipt, GateVerdict, evaluate_experi
 from openbimagent.harness.spec import RunSpec, canonical_sha256
 
 EXPERIENCE_SCHEMA_VERSION = 2
+
+ScopeCompatibilityMode = Literal["exact", "minor_compatible"]
 
 FailureAttribution = Literal[
     "algorithm_strategy",
@@ -96,8 +99,24 @@ class ApplicabilityScope(BaseModel):
     host_version: str = "dual-host-v1.1"
 
 
+class ReplayVerificationEvidence(BaseModel):
+    """服务端可核验的跨任务/回放验真凭据（E-3 + E-8，禁止裸布尔伪造晋升）。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    evidence_id: str = Field(default_factory=lambda: f"evd-{uuid4().hex[:10]}")
+    record_id: str
+    verified_task_id: str = Field(min_length=1)
+    verified_candidate_sha256: str = Field(min_length=8)
+    validation_passed: bool = False
+    host_receipt_id: str | None = None
+    replay_artifact_path: str | None = None
+    replay_artifact_sha256: str | None = None
+    recorded_at: str = Field(default_factory=_utc_now)
+
+
 class ExperienceRecord(BaseModel):
-    """单一真值经验记录（支持 S0/S1/S2/RETIRED + 正负轨迹对）。"""
+    """单一真值经验记录（支持 S0/S1/S2/RETIRED + 正负轨迹对 + 服务端验真凭据）。"""
 
     model_config = ConfigDict(frozen=True)
 
@@ -118,6 +137,7 @@ class ExperienceRecord(BaseModel):
     human_decision: dict[str, Any] | None = None
     host_receipt_id: str | None = None
     verified_task_ids: tuple[str, ...] = ()
+    verification_evidences: tuple[dict[str, Any], ...] = ()
     replay_verified: bool = False
     human_confirmed_s2: bool = False
     confirmed_by: str | None = None
@@ -342,6 +362,96 @@ class ExperienceService:
         )
         return saved, receipt
 
+    @staticmethod
+    def _validate_evidence_payload(
+        rec: ExperienceRecord,
+        raw: ReplayVerificationEvidence | dict[str, Any],
+    ) -> tuple[ReplayVerificationEvidence | None, str]:
+        try:
+            ev = raw if isinstance(raw, ReplayVerificationEvidence) else ReplayVerificationEvidence.model_validate(
+                {**raw, "record_id": raw.get("record_id") or rec.record_id}
+            )
+        except Exception as exc:
+            return None, f"验真凭据结构非法：{exc}"
+        if ev.record_id != rec.record_id:
+            return None, f"验真凭据 record_id={ev.record_id} 与目标经验 {rec.record_id} 不匹配"
+        if ev.verified_task_id == rec.source_task_id:
+            return None, f"禁止同任务自证（verified_task_id == source_task_id == {rec.source_task_id}）"
+        if not ev.validation_passed:
+            return None, "验真凭据显示 validation_passed=False，不可用于 S2 晋升"
+        has_host_receipt = bool(str(ev.host_receipt_id or "").strip())
+        has_valid_artifact = False
+        if ev.replay_artifact_path:
+            p = Path(ev.replay_artifact_path)
+            if not p.is_file():
+                return None, f"回放验真工件文件不存在：{p}"
+            if ev.replay_artifact_sha256:
+                actual = hashlib.sha256(p.read_bytes()).hexdigest()
+                if actual != ev.replay_artifact_sha256:
+                    return None, "回放验真工件 SHA-256 校验不匹配（文件被篡改或版本漂移）"
+            has_valid_artifact = True
+        if not has_host_receipt and not has_valid_artifact:
+            return None, "缺少可核验的宿主回执 ID（host_receipt_id）或真实落盘回放工件（replay_artifact_path）"
+        return ev, "ok"
+
+    def record_verification_evidence(
+        self,
+        record_id: str,
+        *,
+        verified_task_id: str,
+        verified_candidate_sha256: str,
+        validation_passed: bool,
+        host_receipt_id: str | None = None,
+        replay_artifact_path: str | None = None,
+        replay_artifact_sha256: str | None = None,
+    ) -> tuple[ExperienceRecord | None, GateReceipt]:
+        """登记一条由服务端落盘校验的跨任务/回放验真凭据（供后续 S1→S2 人工晋升核验）。"""
+        with self._lock:
+            rec = self._load_records().get(record_id)
+            if rec is None:
+                return None, GateReceipt(
+                    gate_id="experience_verification_evidence",
+                    stage="experience",
+                    verdict=GateVerdict.BLOCK,
+                    reason=f"未找到经验记录 {record_id}。",
+                )
+            ev, err = self._validate_evidence_payload(
+                rec,
+                {
+                    "record_id": record_id,
+                    "verified_task_id": verified_task_id,
+                    "verified_candidate_sha256": verified_candidate_sha256,
+                    "validation_passed": validation_passed,
+                    "host_receipt_id": host_receipt_id,
+                    "replay_artifact_path": replay_artifact_path,
+                    "replay_artifact_sha256": replay_artifact_sha256,
+                },
+            )
+            if ev is None:
+                return None, GateReceipt(
+                    gate_id="experience_verification_evidence",
+                    stage="experience",
+                    verdict=GateVerdict.BLOCK,
+                    reason=f"验真凭据未通过核验：{err}",
+                )
+            updated = rec.model_copy(
+                update={
+                    "verified_task_ids": tuple(sorted({*rec.verified_task_ids, ev.verified_task_id})),
+                    "verification_evidences": (*rec.verification_evidences, ev.model_dump(mode="json")),
+                    "replay_verified": bool(rec.replay_verified or ev.replay_artifact_path),
+                    "updated_at": _utc_now(),
+                }
+            )
+            saved = self._save_record(updated)
+            return saved, GateReceipt(
+                gate_id="experience_verification_evidence",
+                stage="experience",
+                verdict=GateVerdict.ALLOW,
+                candidate_sha256=saved.candidate_sha256,
+                reason=f"已登记服务端跨任务/回放验真凭据 {ev.evidence_id}（task={ev.verified_task_id}）。",
+                metadata={"evidence_id": ev.evidence_id, "verified_task_id": ev.verified_task_id},
+            )
+
     def promote_s1_to_s2(
         self,
         record_id: str,
@@ -350,8 +460,12 @@ class ExperienceService:
         confirmation_note: str = "",
         verified_task_id: str | None = None,
         replay_verified: bool = False,
+        verification_evidence: ReplayVerificationEvidence | dict[str, Any] | None = None,
     ) -> tuple[ExperienceRecord | None, GateReceipt]:
-        """E-2 + E-3 强制门禁：S1 → S2 必须人工确认 AND 具备独立跨任务 ID 或离线回放验真。"""
+        """E-2 + E-3 强制门禁：S1 → S2 必须人工确认 AND 具备服务端核验的独立任务回执或真实回放工件。
+
+        严禁调用方仅传 ``replay_verified=True`` 或裸字符串 ``verified_task_id`` 绕过真实验真。
+        """
         with self._lock:
             rec = self._load_records().get(record_id)
             if rec is None:
@@ -375,26 +489,45 @@ class ExperienceService:
                     verdict=GateVerdict.REQUIRE_HUMAN,
                     reason="S1 → S2 必须提供显式人工确认人标识（confirmed_by），严禁自动激活。",
                 )
-            verified_ids = set(rec.verified_task_ids)
-            if verified_task_id and verified_task_id != rec.source_task_id:
-                verified_ids.add(str(verified_task_id))
-            has_cross_task = any(tid != rec.source_task_id for tid in verified_ids)
-            eff_replay = bool(rec.replay_verified or replay_verified)
-            if not has_cross_task and not eff_replay:
+
+            all_evidences = list(rec.verification_evidences)
+            if verification_evidence is not None:
+                parsed_ev, err = self._validate_evidence_payload(rec, verification_evidence)
+                if parsed_ev is None:
+                    return None, GateReceipt(
+                        gate_id="experience_s2_promotion",
+                        stage="experience",
+                        verdict=GateVerdict.BLOCK,
+                        reason=f"提交的验真凭据无效：{err}",
+                    )
+                all_evidences.append(parsed_ev.model_dump(mode="json"))
+
+            valid_evidences: list[ReplayVerificationEvidence] = []
+            for item in all_evidences:
+                parsed_ev, _ = self._validate_evidence_payload(rec, item)
+                if parsed_ev is not None:
+                    valid_evidences.append(parsed_ev)
+
+            if not valid_evidences:
                 return None, GateReceipt(
                     gate_id="experience_s2_promotion",
                     stage="experience",
                     verdict=GateVerdict.BLOCK,
                     reason=(
-                        f"禁止同一次运行自我证明（source_task_id={rec.source_task_id}）："
-                        "S1 → S2 必须提供不同 task_id 的有效复验结果或离线基准回放验真。"
+                        f"缺少服务端核验的独立跨任务回执或真实落盘回放工件（source_task_id={rec.source_task_id}）："
+                        "禁止仅凭调用方自报 replay_verified=True 或裸 task_id 晋升 S2。"
                     ),
                 )
+
+            verified_ids = {ev.verified_task_id for ev in valid_evidences}
+            if verified_task_id and verified_task_id in verified_ids:
+                verified_ids.add(str(verified_task_id))
             updated = rec.model_copy(
                 update={
                     "stage": "S2",
                     "verified_task_ids": tuple(sorted(verified_ids)),
-                    "replay_verified": eff_replay,
+                    "verification_evidences": tuple(ev.model_dump(mode="json") for ev in valid_evidences),
+                    "replay_verified": any(bool(ev.replay_artifact_path) for ev in valid_evidences),
                     "human_confirmed_s2": True,
                     "confirmed_by": str(confirmed_by).strip(),
                     "confirmation_note": str(confirmation_note or "").strip()[:500],
@@ -407,9 +540,52 @@ class ExperienceService:
                 stage="experience",
                 verdict=GateVerdict.ALLOW,
                 candidate_sha256=saved.candidate_sha256,
-                reason=f"经验 {saved.record_id} 已通过跨任务/回放验真与人工确认（{saved.confirmed_by}），正式晋升为 S2。",
-                metadata={"record_id": saved.record_id, "verified_task_ids": list(saved.verified_task_ids)},
+                reason=f"经验 {saved.record_id} 已通过服务端实证核验（{len(valid_evidences)} 条凭据）与人工确认（{saved.confirmed_by}），正式晋升为 S2。",
+                metadata={
+                    "record_id": saved.record_id,
+                    "verified_task_ids": list(saved.verified_task_ids),
+                    "evidence_ids": [ev.evidence_id for ev in valid_evidences],
+                },
             )
+
+    @staticmethod
+    def _major_version_tag(ver: str) -> str:
+        s = str(ver or "").strip()
+        if "@" in s:
+            prefix, v = s.rsplit("@", 1)
+            return f"{prefix}@{v.split('.', 1)[0]}"
+        return s.split(".", 1)[0]
+
+    @classmethod
+    def _scope_mismatch_reason(
+        cls,
+        rec_scope: ApplicabilityScope,
+        query_scope: ApplicabilityScope,
+        *,
+        compatibility: ScopeCompatibilityMode = "exact",
+    ) -> str | None:
+        """E-4 完整 7 字段适用域比对（精确匹配优先；minor_compatible 仅放宽工具/宿主同主版本）。"""
+        if rec_scope.requirement_type != query_scope.requirement_type:
+            return "requirement_type_mismatch"
+        if rec_scope.rule_pack_version != query_scope.rule_pack_version:
+            return "rule_pack_mismatch"
+        if query_scope.rule_context_sha256 and rec_scope.rule_context_sha256 and rec_scope.rule_context_sha256 != query_scope.rule_context_sha256:
+            return "rule_context_sha_mismatch"
+        if rec_scope.model_profile != query_scope.model_profile:
+            return "model_profile_mismatch"
+        if rec_scope.prompt_version != query_scope.prompt_version:
+            return "prompt_version_mismatch"
+        if compatibility == "minor_compatible":
+            if cls._major_version_tag(rec_scope.tool_version) != cls._major_version_tag(query_scope.tool_version):
+                return "tool_version_mismatch"
+            if cls._major_version_tag(rec_scope.host_version) != cls._major_version_tag(query_scope.host_version):
+                return "host_version_mismatch"
+        else:
+            if rec_scope.tool_version != query_scope.tool_version:
+                return "tool_version_mismatch"
+            if rec_scope.host_version != query_scope.host_version:
+                return "host_version_mismatch"
+        return None
 
     def retrieve(
         self,
@@ -420,8 +596,9 @@ class ExperienceService:
         current_task_id: str | None = None,
         current_session_id: str | None = None,
         top_k: int = 3,
+        compatibility: ScopeCompatibilityMode = "exact",
     ) -> dict[str, Any]:
-        """仅检索已激活 S2 经验，严格执行适用域隔离与 P0-8/E-10 防自污染门禁。"""
+        """仅检索已激活 S2 经验，严格执行完整 7 字段适用域隔离与 P0-8/E-10 防自污染门禁。"""
         if run_spec is not None:
             ok_iso, iso_receipt = evaluate_experiment_isolation_gate(run_spec, operation="experience_read")
             if not ok_iso:
@@ -455,15 +632,10 @@ class ExperienceService:
                 if not ok_entry:
                     excluded.append(f"{rec.record_id}:experiment_isolation_blocked")
                     continue
-            # E-4 适用域隔离校验
-            if rec.scope.requirement_type != eff_scope.requirement_type:
-                excluded.append(f"{rec.record_id}:requirement_type_mismatch")
-                continue
-            if rec.scope.rule_pack_version != eff_scope.rule_pack_version:
-                excluded.append(f"{rec.record_id}:rule_pack_mismatch")
-                continue
-            if eff_scope.rule_context_sha256 and rec.scope.rule_context_sha256 and rec.scope.rule_context_sha256 != eff_scope.rule_context_sha256:
-                excluded.append(f"{rec.record_id}:rule_context_sha_mismatch")
+            # E-4 完整 7 字段适用域隔离校验（含 model/prompt/tool/host 版本）
+            scope_err = self._scope_mismatch_reason(rec.scope, eff_scope, compatibility=compatibility)
+            if scope_err is not None:
+                excluded.append(f"{rec.record_id}:{scope_err}")
                 continue
 
             overlap = query_modes & set(rec.failure_modes)

@@ -694,7 +694,7 @@ def test_step4_http_interrupt_resume_and_interactive_questions(
 
     start = api_client.post(
         "/api/v1/runs",
-        json={"brief": "打断续跑回归任务", "playbook": "municipal_utility", "permission_mode": "auto"},
+        json={"brief": "打断续跑回归任务", "playbook": "municipal_utility", "permission_mode": "auto", "engine": "offline"},
     )
     assert start.status_code == 200
     assert start.json()["permission_mode"] == "auto"

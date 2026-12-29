@@ -445,7 +445,11 @@ class MunicipalWorkflowStore:
                 proposals = repair_proposer(deepcopy(state)) if repair_proposer else []
                 proposals = [item for item in proposals if isinstance(item, dict) and item.get("path")]
                 if proposals:
-                    from openbimagent.harness.gates import evaluate_monotonic_rollback_gate
+                    from openbimagent.harness.gate_chain import (
+                        GateChain,
+                        GateEvaluationContext,
+                        MonotonicRollbackGate,
+                    )
 
                     candidate = deepcopy(state["candidate"])
                     for patch in proposals:
@@ -454,17 +458,22 @@ class MunicipalWorkflowStore:
                         _replace(candidate, patch["path"], patch.get("value"))
                     self._check_locks(state, candidate)
                     result = self.validator(candidate, state.get("rule_context"))
-                    # P0-2：确定性修复同样过单调防退化回滚门（含 FAIL/UNKNOWN/REVIEW_REQUIRED 与 executable 校验）
-                    det_allowed, det_receipt = evaluate_monotonic_rollback_gate(
-                        state.get("validation"),
-                        result,
-                        source="automatic",
-                        candidate_sha256=_hash(candidate),
-                        requirement_revision=requirement_revision,
-                        locked_paths=tuple(
-                            str(item.get("path")) for item in (state.get("locks") or []) if isinstance(item, dict) and item.get("path")
-                        ),
+                    # P0-2：统一经 GateChain(MonotonicRollbackGate) 裁决防退化回滚
+                    det_chain = GateChain([MonotonicRollbackGate()]).evaluate_all(
+                        GateEvaluationContext(
+                            before_validation=state.get("validation"),
+                            after_validation=result,
+                            candidate=candidate,
+                            candidate_sha256=_hash(candidate),
+                            requirement_revision=requirement_revision,
+                            source="automatic",
+                            locked_paths=tuple(
+                                str(item.get("path")) for item in (state.get("locks") or []) if isinstance(item, dict) and item.get("path")
+                            ),
+                        )
                     )
+                    det_allowed = det_chain.passed
+                    det_receipt = det_chain.blocking_receipt or det_chain.receipts[0]
                     state.setdefault("gate_receipts", []).append(det_receipt.model_dump(mode="json"))
                     audit.setdefault("gate_receipts", []).append(det_receipt.model_dump(mode="json"))
                     if not det_allowed:
@@ -552,21 +561,37 @@ class MunicipalWorkflowStore:
             patches = [item for item in (last_report.get("patches") or [])
                        if isinstance(item, dict) and item.get("path")]
             if not patches:
-                from openbimagent.harness.gates import evaluate_convergence_gate
+                from openbimagent.harness.gate_chain import (
+                    CompletionGate,
+                    CrossModalAgreementGate,
+                    DeterministicConvergenceGate,
+                    GateChain,
+                    GateEvaluationContext,
+                )
 
                 rounds_completed = round_idx
                 with self._guard:
                     state = self._require_current(sid, snapshot)
-                    # P0-3 + 跨模态一致性交叉门：收敛只能由确定性状态决定，视觉报告无补丁不得在 executable=False 时宣称收敛
-                    conv_ok, conv_receipt = evaluate_convergence_gate(
-                        state.get("validation"),
-                        last_report,
-                        candidate_sha256=state.get("candidate_sha256"),
-                        requirement_revision=requirement_revision,
+                    # P0-3 + 跨模态一致性交叉门 + 完成门：统一经 GateChain 裁决，禁止绕过
+                    preview_state = {**deepcopy(state), "visual": deepcopy(last_report)}
+                    conv_chain = GateChain(
+                        [CrossModalAgreementGate(), DeterministicConvergenceGate(), CompletionGate()]
+                    ).evaluate_all(
+                        GateEvaluationContext(
+                            after_validation=state.get("validation"),
+                            visual_report=last_report,
+                            candidate=state.get("candidate"),
+                            candidate_sha256=state.get("candidate_sha256"),
+                            requirement_revision=requirement_revision,
+                            extra={"municipal_state": preview_state, "require_visual": True},
+                        )
                     )
+                    conv_ok = conv_chain.passed
+                    conv_receipt = conv_chain.blocking_receipt or conv_chain.receipts[-1]
                     converged = bool(conv_ok)
-                    state.setdefault("gate_receipts", []).append(conv_receipt.model_dump(mode="json"))
-                    audit.setdefault("gate_receipts", []).append(conv_receipt.model_dump(mode="json"))
+                    for rec in conv_chain.receipts:
+                        state.setdefault("gate_receipts", []).append(rec.model_dump(mode="json"))
+                        audit.setdefault("gate_receipts", []).append(rec.model_dump(mode="json"))
                     state.update(visual=deepcopy(last_report), confirmation=None, proposal=None, updated_at=_now())
                     state["auto_retry_rounds"] = max(int(state.get("auto_retry_rounds", 0)), round_idx)
                     state["history"].append({
@@ -579,7 +604,11 @@ class MunicipalWorkflowStore:
                 break
 
             with self._guard:
-                from openbimagent.harness.gates import evaluate_monotonic_rollback_gate
+                from openbimagent.harness.gate_chain import (
+                    GateChain,
+                    GateEvaluationContext,
+                    MonotonicRollbackGate,
+                )
 
                 state = self._require_current(sid, snapshot)
                 candidate = deepcopy(state["candidate"])
@@ -591,17 +620,22 @@ class MunicipalWorkflowStore:
                 result = self.validator(candidate, state.get("rule_context"))
                 before = _hard_failure_keys(state.get("validation") or {})
                 after = _hard_failure_keys(result)
-                # P0-1 严格单调防退化回滚门：覆盖 FAIL、UNKNOWN、REVIEW_REQUIRED、新违规码、碰撞引入与 executable 退化
-                vis_allowed, vis_receipt = evaluate_monotonic_rollback_gate(
-                    state.get("validation") or {},
-                    result,
-                    source="visual",
-                    candidate_sha256=_hash(candidate),
-                    requirement_revision=requirement_revision,
-                    locked_paths=tuple(
-                        str(item.get("path")) for item in (state.get("locks") or []) if isinstance(item, dict) and item.get("path")
-                    ),
+                # P0-1 严格单调防退化回滚门：经 GateChain 统一裁决 FAIL/UNKNOWN/REVIEW_REQUIRED/退化
+                vis_chain = GateChain([MonotonicRollbackGate()]).evaluate_all(
+                    GateEvaluationContext(
+                        before_validation=state.get("validation") or {},
+                        after_validation=result,
+                        candidate=candidate,
+                        candidate_sha256=_hash(candidate),
+                        requirement_revision=requirement_revision,
+                        source="visual",
+                        locked_paths=tuple(
+                            str(item.get("path")) for item in (state.get("locks") or []) if isinstance(item, dict) and item.get("path")
+                        ),
+                    )
                 )
+                vis_allowed = vis_chain.passed
+                vis_receipt = vis_chain.blocking_receipt or vis_chain.receipts[0]
                 state.setdefault("gate_receipts", []).append(vis_receipt.model_dump(mode="json"))
                 audit.setdefault("gate_receipts", []).append(vis_receipt.model_dump(mode="json"))
                 if not vis_allowed:
@@ -712,24 +746,37 @@ class MunicipalWorkflowStore:
         path.write_text(json.dumps({"session_id": sid, "runs": runs}, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
 
     def confirm(self, sid: str, body: dict) -> dict:
+        from openbimagent.harness.gates import evaluate_completion_gate
+
         with self._guard:
             state = self._current(sid, body.get("base_revision"), body.get("candidate_sha256"))
-            unresolved_conflicts = [
-                item for item in (state.get("pending_lock_resolutions") or [])
-                if isinstance(item, dict) and item.get("status") == "conflict_requires_human"
+            pending_locks = [
+                item for item in (state.get("pending_lock_resolutions") or []) if isinstance(item, dict)
             ]
-            if unresolved_conflicts:
+            if any(item.get("status") == "conflict_requires_human" for item in pending_locks):
                 raise WorkflowError("需求变更后存在未处理的冲突人工锁，请先在旧锁复核门禁中选择保留或解锁。")
+            if pending_locks:
+                raise WorkflowError("需求变更后存在待续认旧锁（pending_reconfirm），请先完成旧锁复核后再确认。")
             if not state["validation"].get("executable"):
                 raise WorkflowError("还有未解决的硬约束或必要资料缺失。请处理问题列表后确认。")
             if body.get("reviewed") is not True:
                 raise WorkflowError("请核对当前模型及检查范围后明确确认。", 422)
             if body.get("review_token") != _review_token(state):
                 raise WorkflowError("检查结果已更新，请重新加载并核对当前证据后确认。")
+            # 统一完成门核验：confirm() 即人工显式复核并签章（reviewed=True + review_token 绑定视觉证据哈希），
+            # 因此此处放行已人工审阅的视觉状态（含 review_required / not_run），但仍严格阻断任何确定性/旧锁问题
+            gate_ok, gate_receipt = evaluate_completion_gate(
+                {**state, "visual": None},
+                require_visual=False,
+                require_human_confirmation=False,
+            )
+            state.setdefault("gate_receipts", []).append(gate_receipt.model_dump(mode="json"))
+            if not gate_ok:
+                raise WorkflowError(gate_receipt.reason)
             state["confirmation"] = {"revision": state["revision"], "candidate_sha256": state["candidate_sha256"],
                                      "validation_sha256": _hash(state["validation"]),
                                      "visual_sha256": _hash(state["visual"]) if state.get("visual") else None,
-                                     "visual_review": "reviewed" if state.get("visual") and state["visual"].get("status") != "unavailable" else "not_run_acknowledged",
+                                     "visual_review": "reviewed" if state.get("visual") and state["visual"].get("status") != "unavailable" and not state["visual"].get("failure_code") else "not_run_acknowledged",
                                      "at": _now(), "actor": "human:web-operator"}
             state["history"].append({"action": "confirm", **state["confirmation"]})
             return self._write(sid, state)
@@ -744,10 +791,20 @@ class MunicipalWorkflowStore:
 
     def _export(self, sid: str, body: dict, exporter: Callable) -> dict:
         with self._guard:
+            from openbimagent.harness.gates import evaluate_completion_gate
+
             state = self._current(sid, body.get("base_revision"), body.get("candidate_sha256"))
             confirmation = state.get("confirmation")
             if not confirmation or confirmation["revision"] != state["revision"] or confirmation["candidate_sha256"] != state["candidate_sha256"]:
                 raise WorkflowError("请先确认当前版本，修改参数后需要重新确认。")
+            export_ok, export_receipt = evaluate_completion_gate(
+                {**state, "visual": None},
+                require_visual=False,
+                require_human_confirmation=True,
+            )
+            state.setdefault("gate_receipts", []).append(export_receipt.model_dump(mode="json"))
+            if not export_ok:
+                raise WorkflowError(export_receipt.reason)
             if body.get("confirm") is not True or body.get("host") not in {"vectorworks", "blender"}:
                 raise WorkflowError("请选择宿主并确认执行。", 422)
             attempts = [item for item in [*state["history"], state.get("delivery", {})]
@@ -914,10 +971,20 @@ class MunicipalWorkflowStore:
     def retry_ifc(self, sid: str, body: dict, retryer: Callable) -> dict:
         """Rebuild the IFC stage only; the host receipt and host file are reused unchanged."""
         with self._guard:
+            from openbimagent.harness.gates import evaluate_completion_gate
+
             state = self._current(sid, body.get("base_revision"), body.get("candidate_sha256"))
             confirmation = state.get("confirmation")
             if not confirmation or confirmation["revision"] != state["revision"] or confirmation["candidate_sha256"] != state["candidate_sha256"]:
                 raise WorkflowError("请先确认当前版本，修改参数后需要重新确认。")
+            export_ok, export_receipt = evaluate_completion_gate(
+                {**state, "visual": None},
+                require_visual=False,
+                require_human_confirmation=True,
+            )
+            state.setdefault("gate_receipts", []).append(export_receipt.model_dump(mode="json"))
+            if not export_ok:
+                raise WorkflowError(export_receipt.reason)
             if body.get("confirm") is not True:
                 raise WorkflowError("请明确确认重试 IFC。", 422)
             delivery = state.get("delivery") or {}

@@ -14,6 +14,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 from openbimagent.harness.gates import (
     GateReceipt,
     GateVerdict,
+    evaluate_completion_gate,
     evaluate_convergence_gate,
     evaluate_cross_modal_agreement_gate,
     evaluate_experiment_isolation_gate,
@@ -80,7 +81,7 @@ class MonotonicRollbackGate:
 
 
 class CrossModalAgreementGate:
-    """确定性校核 × 视觉 Critic 跨模态一致性交叉门。"""
+    """确定性校核 × 视觉 Critic 跨模态一致性交叉门（默认 fail-closed）。"""
 
     gate_id = "cross_modal_agreement"
     stage = "vision"
@@ -92,6 +93,7 @@ class CrossModalAgreementGate:
             ctx.visual_report,
             candidate_sha256=ctx.candidate_sha256,
             requirement_revision=ctx.requirement_revision,
+            require_visual=bool(ctx.extra.get("require_visual", True)),
         )
         return receipt
 
@@ -109,6 +111,35 @@ class DeterministicConvergenceGate:
             ctx.visual_report,
             candidate_sha256=ctx.candidate_sha256,
             requirement_revision=ctx.requirement_revision,
+            require_visual=bool(ctx.extra.get("require_visual", True)),
+        )
+        return receipt
+
+
+class CompletionGate:
+    """唯一权威任务完成判定门（核验确定性、Mandate、待复核锁、跨模态视觉与可选确认/交付）。"""
+
+    gate_id = "completion_gate"
+    stage = "runtime"
+    priority = 35
+
+    def evaluate(self, ctx: GateEvaluationContext) -> GateReceipt:
+        municipal_state = ctx.extra.get("municipal_state")
+        if not isinstance(municipal_state, dict):
+            municipal_state = {
+                "candidate": ctx.candidate,
+                "candidate_sha256": ctx.candidate_sha256,
+                "requirement_revision": ctx.requirement_revision,
+                "validation": ctx.after_validation if ctx.after_validation is not None else ctx.before_validation,
+                "visual": ctx.visual_report,
+                "pending_lock_resolutions": ctx.extra.get("pending_lock_resolutions") or [],
+            }
+        _, receipt = evaluate_completion_gate(
+            municipal_state,
+            mandate=ctx.extra.get("mandate"),
+            require_visual=bool(ctx.extra.get("require_visual", True)),
+            require_human_confirmation=bool(ctx.extra.get("require_human_confirmation", False)),
+            require_delivery=bool(ctx.extra.get("require_delivery", False)),
         )
         return receipt
 
@@ -274,6 +305,7 @@ class GateChain:
 
 
 __all__ = [
+    "CompletionGate",
     "CrossModalAgreementGate",
     "DeterministicConvergenceGate",
     "ExperimentIsolationGate",

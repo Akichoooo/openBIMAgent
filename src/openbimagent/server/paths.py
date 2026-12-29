@@ -29,6 +29,24 @@ _sessions_dir = sessions_dir
 _WORKFLOW_LOCK = threading.Lock()
 _DEFAULT_WORKFLOW_STORE: Any = None
 _WORKFLOW_STORE_FACTORY: Callable[[Path], Any] | None = None
+_LLM_RESOLVER: Callable[[], Any] | None = None
+
+
+def register_llm_resolver(resolver: Callable[[], Any]) -> None:
+    global _LLM_RESOLVER
+    with _WORKFLOW_LOCK:
+        _LLM_RESOLVER = resolver
+
+
+def resolve_registered_llm() -> Any:
+    with _WORKFLOW_LOCK:
+        fn = _LLM_RESOLVER
+    if fn is None:
+        import importlib
+
+        mod = importlib.import_module("openbimagent.server.chat")
+        fn = mod._resolve_llm
+    return fn()
 
 
 def set_default_workflow_store(store: Any) -> None:

@@ -59,22 +59,37 @@ _resumable_runs = _DEFAULT_RUN_REGISTRY.resumable_runs
 _session_sse_budget = _DEFAULT_RUN_REGISTRY.sse_budget
 
 
+def _default_registry() -> RunStateRegistry:
+    """保持默认注册表与模块级兼容别名指向同一份对象，杜绝测试重绑 _runs 后出现双写分裂。"""
+    if _DEFAULT_RUN_REGISTRY.lock is not _run_lock:
+        _DEFAULT_RUN_REGISTRY.lock = _run_lock
+    if _DEFAULT_RUN_REGISTRY.runs is not _runs:
+        _DEFAULT_RUN_REGISTRY.runs = _runs
+    if _DEFAULT_RUN_REGISTRY.cancel_events is not _run_cancel_events:
+        _DEFAULT_RUN_REGISTRY.cancel_events = _run_cancel_events
+    if _DEFAULT_RUN_REGISTRY.threads is not _run_threads:
+        _DEFAULT_RUN_REGISTRY.threads = _run_threads
+    if _DEFAULT_RUN_REGISTRY.resumable_runs is not _resumable_runs:
+        _DEFAULT_RUN_REGISTRY.resumable_runs = _resumable_runs
+    return _DEFAULT_RUN_REGISTRY
+
+
 def _evict_terminated_runs_locked() -> None:
     """在持有 _run_lock 时按结束时间淘汰超限的已终结 run，防内存泄漏。"""
-    _DEFAULT_RUN_REGISTRY.evict_terminated_locked()
+    _default_registry().evict_terminated_locked()
 
 
 def _consume_steer_queue(session_id: str, store: Any | None = None, *, phase: str = "") -> tuple[str, ...]:
     """取出当前 run 中待消费的 steer 指令；传入 store 时落盘收据与用户纠偏消息。"""
-    return _DEFAULT_RUN_REGISTRY.consume_steer_queue(session_id, store, phase=phase)
+    return _default_registry().consume_steer_queue(session_id, store, phase=phase)
 
 
 def _update_run(session_id: str, **fields: Any) -> None:
-    _DEFAULT_RUN_REGISTRY.update(session_id, **fields)
+    _default_registry().update(session_id, **fields)
 
 
 def _get_run_snapshot(session_id: str) -> dict[str, Any] | None:
-    return _DEFAULT_RUN_REGISTRY.snapshot(session_id)
+    return _default_registry().snapshot(session_id)
 
 
 def _call_run_pipeline(run_pipeline_fn: Any, /, **kwargs: Any) -> Any:
@@ -362,29 +377,58 @@ def _execute_run_scoped(
                 cancel_event=effective_cancel,
             )
 
+        from openbimagent.harness.policy import ToolGateway
         from openbimagent.utility.constraint_overlay import (
             constraints_file_path,
             load_project_constraints,
         )
 
         active_overlay = load_project_constraints() if constraints_file_path().is_file() else None
+        run_gateway = ToolGateway(run_context=run_ctx)
 
-        pipeline_result = _call_run_pipeline(
-            run_pipeline,
-            playbook_path=playbook,
-            out_dir=out_dir,
-            sessions_dir=sessions_dir,
-            session_id=session_id,
-            registry=registry,
-            brief=brief,
-            input_func=lambda _prompt="": "",
-            approval_fn=_steered_approval_fn,
-            utility_solver_input=solver_input,
-            cancel_event=effective_cancel,
-            steer_callback=lambda: _consume_steer_queue(session_id),
-            constraint_overlay=active_overlay,
-            question_callback=_run_question_callback,
+        def _invoke_pipeline_via_gateway(_args: dict[str, Any], *, cancel_event: threading.Event | None = None) -> dict[str, Any]:
+            eff_cancel = cancel_event if (cancel_event is not None and cancel_event.is_set()) else effective_cancel
+            res = _call_run_pipeline(
+                run_pipeline,
+                playbook_path=playbook,
+                out_dir=out_dir,
+                sessions_dir=sessions_dir,
+                session_id=session_id,
+                registry=registry,
+                brief=brief,
+                input_func=lambda _prompt="": "",
+                approval_fn=_steered_approval_fn,
+                utility_solver_input=solver_input,
+                cancel_event=eff_cancel,
+                steer_callback=lambda: _consume_steer_queue(session_id),
+                constraint_overlay=active_overlay,
+                question_callback=_run_question_callback,
+                run_context=run_ctx,
+                tool_gateway=run_gateway,
+            )
+            return {
+                "llm_view": f"pipeline completed: ok={getattr(res, 'ok', None)}",
+                "pipeline_result": res,
+            }
+
+        run_gateway.register(
+            "run_pipeline",
+            _invoke_pipeline_via_gateway,
+            timeout_s=float(_run_timeout_s()),
+            writes_host=False,
         )
+        gw_outcome = run_gateway.invoke(
+            "run_pipeline",
+            {"session_id": session_id, "playbook": playbook.parent.name},
+            mandate=run_ctx.mandate,
+            cancel_event=effective_cancel,
+        )
+        if gw_outcome.status == "timeout":
+            effective_cancel.set()
+            raise TimeoutError(gw_outcome.llm_view)
+        if gw_outcome.status in {"error", "denied"}:
+            raise RuntimeError(gw_outcome.llm_view)
+        pipeline_result = gw_outcome.ui_view.get("pipeline_result")
         _consume_steer_queue(session_id, store, phase="post_pipeline")
         now_iso = datetime.now(timezone.utc).isoformat()
         if pipeline_result is None:
@@ -1653,12 +1697,9 @@ def add_runs(app: FastAPI) -> None:
         def _read_chain() -> list[dict[str, Any]]:
             from openbimagent.session.store import SessionStore
 
-            # 返回该会话落盘的全部事件（按时间稳定正序），而非只回溯 _head 所在单链：
-            # 分支写入、门禁 checkpoint 与并行工具事件不在 head 单链上，走单链会漏成 0 事件。
-            items = SessionStore(path).load()
-            indexed = list(enumerate(items))
-            indexed.sort(key=lambda pair: (str(getattr(pair[1], "timestamp", "") or ""), pair[0]))
-            return [ev.model_dump(mode="json") for _, ev in indexed]
+            # 严格沿当前有效分支头（head）回溯，避免把已 rewind 废弃分支的事件重新暴露给前端。
+            items = SessionStore(path).get_event_chain()
+            return [ev.model_dump(mode="json") for ev in items]
 
         try:
             # 移出主 event loop，避免 JSONL 磁盘读取阻塞 3D 实时渲染与 SSE

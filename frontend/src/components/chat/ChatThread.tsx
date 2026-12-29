@@ -1635,8 +1635,37 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                   {
                     id: "vision",
                     label: "视觉",
-                    status: municipalState.visual ? (municipalState.visual.failure_code ? "unknown" : "pass") : "idle",
-                    summary: municipalState.visual ? "已完成多视角核验" : "未运行视觉复核",
+                    status: !municipalState.visual
+                      ? "idle"
+                      : municipalState.visual.failure_code ||
+                          ["unavailable", "unknown", "error", ""].includes(
+                            String(municipalState.visual.status || "").toLowerCase(),
+                          )
+                        ? "unknown"
+                        : ["fail", "failed", "blocked"].includes(
+                              String(municipalState.visual.status || "").toLowerCase(),
+                            )
+                          ? "fail"
+                          : String(municipalState.visual.status || "").toLowerCase() === "review_required" ||
+                              (Array.isArray(municipalState.visual.issues) && municipalState.visual.issues.length > 0)
+                            ? "review_required"
+                            : ["pass", "ok", "passed", "observed"].includes(
+                                  String(municipalState.visual.status || "").toLowerCase(),
+                                )
+                              ? "pass"
+                              : "unknown",
+                    summary: !municipalState.visual
+                      ? "未运行视觉复核"
+                      : municipalState.visual.failure_code ||
+                          ["unavailable", "unknown", "error"].includes(
+                            String(municipalState.visual.status || "").toLowerCase(),
+                          )
+                        ? `视觉不可用/未知（${municipalState.visual.failure_code || municipalState.visual.status || "unknown"}）`
+                        : ["pass", "ok", "passed", "observed"].includes(
+                              String(municipalState.visual.status || "").toLowerCase(),
+                            )
+                          ? "已完成多视角核验"
+                          : `视觉待复核（${municipalState.visual.status || "unknown"}）`,
                   },
                   {
                     id: "locks_approval",

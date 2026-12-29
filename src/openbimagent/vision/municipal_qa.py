@@ -267,30 +267,126 @@ def evaluate_visual_qa_report(
     validation: dict[str, Any] | None,
     answers: list[VisualVerificationAnswer | dict[str, Any]],
     *,
+    expected_questions: list[VisualVerificationQuestion | dict[str, Any]] | None = None,
+    min_confidence: float = 0.5,
     candidate_sha256: str | None = None,
     requirement_revision: int | None = None,
 ) -> tuple[bool, dict[str, Any], GateReceipt]:
-    """聚合封闭式视觉问答结果并送入跨模态一致性交叉门（P0-1 + P0-3 + 跨模态门）。"""
+    """聚合封闭式视觉问答结果并送入跨模态一致性交叉门（P0-1 + P0-3 + 跨模态门，严禁空答案假通过）。
+
+    强制校核：
+    1. 答案列表为空 → 立即 fail-closed 阻断（status="unknown", verdict=BLOCK）；
+    2. 提供 expected_questions 时校验 100% 题目覆盖率，缺题按 UNKNOWN 阻断；
+    3. 答案证据为空/过短（<4 字符）或置信度低于 min_confidence → 降级 UNKNOWN 阻断。
+    """
+    from openbimagent.harness.gates import GateVerdict
+
     parsed = [
         a if isinstance(a, VisualVerificationAnswer) else VisualVerificationAnswer.model_validate(a)
-        for a in answers
+        for a in (answers or [])
     ]
-    failed = [a for a in parsed if a.verdict == "FAIL"]
-    unknown = [a for a in parsed if a.verdict == "UNKNOWN"]
-    status = "fail" if failed else ("unknown" if unknown else "pass")
+    expected_ids: list[str] = []
+    for q in expected_questions or []:
+        qid = q.question_id if isinstance(q, VisualVerificationQuestion) else str(q.get("question_id") or "")
+        if qid:
+            expected_ids.append(qid)
+
+    if not parsed:
+        visual_report = {
+            "status": "unknown",
+            "verification_qa": [],
+            "coverage": 0.0,
+            "missing_question_ids": expected_ids,
+            "issues": [
+                {
+                    "question_id": "vq-empty",
+                    "status": "unknown",
+                    "severity": "error",
+                    "detail": "视觉核验问答答案列表为空，按 fail-closed 禁止通过。",
+                }
+            ],
+        }
+        receipt = GateReceipt(
+            gate_id="visual_qa_coverage",
+            stage="vision",
+            verdict=GateVerdict.BLOCK,
+            candidate_sha256=candidate_sha256,
+            requirement_revision=requirement_revision,
+            reason="视觉核验问答答案列表为空，禁止空答案假通过（fail-closed）。",
+            metadata={"answer_count": 0, "expected_count": len(expected_ids), "coverage": 0.0},
+        )
+        return False, visual_report, receipt
+
+    answered_ids = {a.question_id for a in parsed}
+    missing_ids = [qid for qid in expected_ids if qid not in answered_ids]
+    coverage = (
+        round((len(expected_ids) - len(missing_ids)) / len(expected_ids), 4)
+        if expected_ids
+        else 1.0
+    )
+
+    issues: list[dict[str, Any]] = []
+    effective_qa: list[dict[str, Any]] = []
+    has_fail = False
+    has_unknown = bool(missing_ids)
+
+    for a in parsed:
+        ev_text = a.evidence.strip()
+        verdict = a.verdict
+        low_evidence = len(ev_text) < 4
+        low_conf = float(a.confidence) < float(min_confidence)
+        if verdict == "PASS" and (low_evidence or low_conf):
+            verdict = "UNKNOWN"
+            reason_parts = []
+            if low_evidence:
+                reason_parts.append("证据内容过短")
+            if low_conf:
+                reason_parts.append(f"置信度 {a.confidence:.2f} < {min_confidence:.2f}")
+            issues.append(
+                {
+                    "question_id": a.question_id,
+                    "status": "unknown",
+                    "severity": "error",
+                    "detail": f"问题 {a.question_id} 降级为 UNKNOWN（{'、'.join(reason_parts)}）：{ev_text}",
+                }
+            )
+            has_unknown = True
+        elif verdict == "FAIL":
+            has_fail = True
+            issues.append(
+                {"question_id": a.question_id, "status": "fail", "severity": "error", "detail": ev_text}
+            )
+        elif verdict == "UNKNOWN":
+            has_unknown = True
+            issues.append(
+                {"question_id": a.question_id, "status": "unknown", "severity": "error", "detail": ev_text}
+            )
+        effective_qa.append({**a.model_dump(mode="json"), "verdict": verdict})
+
+    for qid in missing_ids:
+        issues.append(
+            {
+                "question_id": qid,
+                "status": "unknown",
+                "severity": "error",
+                "detail": f"缺少必检视觉核验问题 {qid} 的答案，按 fail-closed 判 UNKNOWN。",
+            }
+        )
+
+    status = "fail" if has_fail else ("unknown" if has_unknown else "pass")
     visual_report = {
         "status": status,
-        "verification_qa": [a.model_dump(mode="json") for a in parsed],
-        "issues": [
-            {"question_id": a.question_id, "status": a.verdict.lower(), "severity": "error", "detail": a.evidence}
-            for a in [*failed, *unknown]
-        ],
+        "verification_qa": effective_qa,
+        "coverage": coverage,
+        "missing_question_ids": missing_ids,
+        "issues": issues,
     }
     ok, receipt = evaluate_cross_modal_agreement_gate(
         validation,
         visual_report,
         candidate_sha256=candidate_sha256,
         requirement_revision=requirement_revision,
+        require_visual=True,
     )
     return ok, visual_report, receipt
 

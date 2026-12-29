@@ -172,10 +172,10 @@ def register_providers_routes(app: FastAPI, wb: Any) -> None:
         has_models = any(p.get("models") for p in merged_providers if p.get("enabled", True))
         active_current = str(raw_base.get("model") or "").strip() if has_models else str(raw_base.get("model") or "").strip()
 
-        # 与 /chat 完全同一判定源，避免「已配置 Key 但前端误报未配置模型」
-        from openbimagent.server.chat import _resolve_llm
+        # 与 /chat 完全同一判定源（经 server.paths 弱注册解析，避免 chat ↔ workbench 环依赖）
+        from openbimagent.server.paths import resolve_registered_llm
 
-        resolved = _resolve_llm()
+        resolved = resolve_registered_llm()
         llm_ready = resolved is not None
         baseline_info: dict[str, Any] = {
             "model": str(raw_base.get("model") or "").strip(),
@@ -232,9 +232,9 @@ def register_providers_routes(app: FastAPI, wb: Any) -> None:
             wb._update_env_file({"GLM_API_KEY": ""})
         except Exception:
             pass
-        from openbimagent.server.chat import _resolve_llm
+        from openbimagent.server.paths import resolve_registered_llm
 
-        return JSONResponse(content={"status": "success", "message": "已清除基线模型配置", "llm_ready": _resolve_llm() is not None})
+        return JSONResponse(content={"status": "success", "message": "已清除基线模型配置", "llm_ready": resolve_registered_llm() is not None})
 
     @app.post(
         "/api/v1/settings/models/baseline/probe",
@@ -242,9 +242,9 @@ def register_providers_routes(app: FastAPI, wb: Any) -> None:
         tags=["Workbench"],
     )
     async def probe_baseline_model() -> JSONResponse:
-        from openbimagent.server.chat import _resolve_llm
+        from openbimagent.server.paths import resolve_registered_llm
 
-        resolved = _resolve_llm()
+        resolved = resolve_registered_llm()
         if resolved is None:
             return JSONResponse(content={"status": "error", "latency_ms": 0, "error": "未配置完整模型（模型名 / Base URL / API Key 缺一不可）"})
         model, base_url, api_key = resolved

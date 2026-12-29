@@ -194,6 +194,7 @@ def _solve_milp_subset(
     allow_tier2_encasement: bool,
     max_burial_depth_m: float,
     max_drop_height_m: float,
+    objective_node_coeff: tuple[int, float] | None = None,
 ) -> tuple[bool, list[ConstraintSpec], dict[str, Any]]:
     """构造并求解线性/混合整数规划，返回 (feasible, all_constraint_specs, solution_payload)。"""
     n_nodes = len(nodes)
@@ -375,6 +376,10 @@ def _solve_milp_subset(
             np.inf,
         )
 
+    if objective_node_coeff is not None:
+        target_col, target_sign = objective_node_coeff
+        c = np.zeros(n_vars, dtype=float)
+        c[target_col] = float(target_sign)
     constraints = LinearConstraint(np.vstack(rows), l_vec, u_vec) if rows else None
     res = milp(c=c, integrality=integrality, bounds=Bounds(lb, ub), constraints=constraints)
     if not res.success or res.x is None:
@@ -525,18 +530,40 @@ def optimize_municipal_network_globally(
                 }
             )
 
-    # 反事实合法区间（针对少量未锁定节点，在其余约束下计算每个节点合法标高上下界 [z_min, z_max]）
+    # 真实反事实可行区间：在全套覆土、坡度、障碍净距与人工锁约束下，通过 HiGHS MILP 逐节点精确求 min(z_i) 与 max(z_i)
     intervals: dict[str, tuple[float, float]] = {}
     if compute_feasible_intervals and len(nodes) <= 12:
         for i, node in enumerate(nodes):
             nid = str(node["node_id"])
             if nid in locked_nodes:
-                intervals[nid] = (locked_nodes[nid][1], locked_nodes[nid][1])
+                v_lock = round(float(locked_nodes[nid][1]), 4)
+                intervals[nid] = (v_lock, v_lock)
                 continue
-            ground = float(node.get("ground_m", node.get("ground_elevation_m", 0.0)))
-            # 基于最优解周围的局部覆土/埋深包络给出快速合法区间
-            z_opt = inverts[nid]
-            intervals[nid] = (round(max(ground - max_burial_depth_m, z_opt - 1.0), 3), round(min(ground - 0.7, z_opt + 0.5), 3))
+            ok_min, _, sol_min = _solve_milp_subset(
+                nodes=nodes,
+                segments=segments,
+                obstacles=obstacles,
+                locked_nodes=locked_nodes,
+                active_ids=None,
+                allow_tier2_encasement=allow_tier2_encasement,
+                max_burial_depth_m=max_burial_depth_m,
+                max_drop_height_m=max_drop_height_m,
+                objective_node_coeff=(i, 1.0),
+            )
+            ok_max, _, sol_max = _solve_milp_subset(
+                nodes=nodes,
+                segments=segments,
+                obstacles=obstacles,
+                locked_nodes=locked_nodes,
+                active_ids=None,
+                allow_tier2_encasement=allow_tier2_encasement,
+                max_burial_depth_m=max_burial_depth_m,
+                max_drop_height_m=max_drop_height_m,
+                objective_node_coeff=(i, -1.0),
+            )
+            z_low = float(sol_min["inverts"][nid]) if ok_min else float(inverts[nid])
+            z_high = float(sol_max["inverts"][nid]) if ok_max else float(inverts[nid])
+            intervals[nid] = (round(min(z_low, z_high), 4), round(max(z_low, z_high), 4))
 
     return GlobalOptimizeResult(
         feasible=True,

@@ -351,6 +351,8 @@ class AgentLoop:
         vision_checker: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         stop_gate: Callable[[str], str | None] | None = None,
         compaction_retain: list[str] | None = None,
+        tool_gateway: Any | None = None,
+        mandate: Any | None = None,
     ) -> None:
         """挂载工具(≤8,超出报错)并绑定 session 树;system prompt 超 token 预算即配置错误。
 
@@ -381,6 +383,8 @@ class AgentLoop:
         self.vision_checker = vision_checker
         self.stop_gate = stop_gate
         self.compaction_retain = list(compaction_retain or [])
+        self.tool_gateway = tool_gateway
+        self.mandate = mandate
         # 进程内成功结果缓存只做同一 AgentLoop 的重试去重；跨重启幂等仍由宿主 receipt 协议负责。
         self._mcp_result_cache: dict[tuple[str, str, str], dict[str, Any]] = {}
         self.depth = depth
@@ -458,11 +462,10 @@ class AgentLoop:
         return len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
     def _maybe_compact(self) -> None:
-        from openbimagent.harness.spec import RunLimits
-
-        # C-1 / C-2：预留输出空间并使用真实 usage 校准的压缩压力线
+        # C-1 / C-2：预留 4096 输出空间并使用真实 usage 校准的 80% 压缩压力线（零对 harness 反向导入）
         context_win = self._context_window()
-        token_budget = RunLimits().compaction_threshold_tokens(context_win)
+        usable_tokens = max(1024, int(context_win) - 4096)
+        token_budget = int(usable_tokens * 0.80)
         budget = min(int(context_win * CONTEXT_BUDGET_RATIO), int(token_budget * max(1.0, self._calibrated_bytes_per_token)))
         if self._estimate_tokens() <= budget:
             return
@@ -703,8 +706,6 @@ class AgentLoop:
             if not tool_calls:
                 # P0-4 收口门禁（彻底取消 fail-open）：连续无有效整改达上限进入 BLOCKED/ESCALATE，绝不放行。
                 if self.stop_gate is not None:
-                    from openbimagent.harness.gates import evaluate_stop_gate_policy
-
                     feedback: str | None
                     try:
                         feedback = self.stop_gate(content)
@@ -712,16 +713,27 @@ class AgentLoop:
                         feedback = f"stop-gate 异常(fail-closed): {exc}"
                     if feedback:
                         self._stop_blocks += 1
-                        decision, receipt = evaluate_stop_gate_policy(
-                            self._stop_blocks,
-                            max_no_progress=MAX_STOP_GATE_BLOCKS,
-                            feedback=feedback,
+                        escalated = self._stop_blocks >= max(1, int(MAX_STOP_GATE_BLOCKS))
+                        reason_text = (
+                            f"收口门禁连续 {self._stop_blocks} 次无有效整改，强制进入 BLOCKED/ESCALATE：{feedback}"
+                            if escalated
+                            else f"收口门禁未通过（第 {self._stop_blocks}/{MAX_STOP_GATE_BLOCKS} 次）：{feedback}"
                         )
-                        self.last_stop_gate_receipt = receipt.model_dump(mode="json")
-                        self.session.append_new(EventType.CUSTOM, receipt.to_event_payload())
-                        if decision == "escalate":
+                        receipt_payload: dict[str, Any] = {
+                            "customType": "gate_receipt",
+                            "gate_id": "stop_gate",
+                            "stage": "runtime",
+                            "verdict": "require_human" if escalated else "block",
+                            "passed": False,
+                            "reason": reason_text,
+                            "no_progress_blocks": self._stop_blocks,
+                            "max_no_progress": MAX_STOP_GATE_BLOCKS,
+                        }
+                        self.last_stop_gate_receipt = dict(receipt_payload)
+                        self.session.append_new(EventType.CUSTOM, receipt_payload)
+                        if escalated:
                             self.last_terminal_status = "blocked"
-                            escalate_msg = f"[BLOCKED/ESCALATE] {receipt.reason}"
+                            escalate_msg = f"[BLOCKED/ESCALATE] {reason_text}"
                             self.session.append_new(
                                 EventType.MESSAGE,
                                 {
@@ -798,6 +810,25 @@ class AgentLoop:
         """权限审批门:未挂载工具、typed 写操作和自由脚本先过白名单/ceiling，再执行。"""
         if name not in self.tools:
             return _tool_result("denied", f"工具 {name} 未挂载到当前 AgentLoop。", {"permission": "tool_not_mounted"})
+        # H-8 / M-6 强制授权检查：任何父/子 AgentLoop 若绑定 Mandate，先过 Mandate 权限硬拦截
+        if self.mandate is not None:
+            allowed_tools = getattr(self.mandate, "allowed_tools", None)
+            if allowed_tools is not None and name not in allowed_tools:
+                return _tool_result(
+                    "denied",
+                    f"ExecutionMandate 拒绝工具 {name}（depth={getattr(self.mandate, 'depth', '?')}）。",
+                    {"permission": "mandate_denied", "error_code": "MANDATE_TOOL_DENIED"},
+                )
+            can_write_host = getattr(self.mandate, "can_write_host", True)
+            is_host_write = name == "deliver" or (
+                name == "mcp_call" and str(args.get("tool") or "") in {"execute_plan", "execute_code", "execute_vs_code"}
+            )
+            if is_host_write and not can_write_host:
+                return _tool_result(
+                    "denied",
+                    f"ExecutionMandate 拒绝宿主写操作 {name}（子 Agent 禁止写宿主）。",
+                    {"permission": "mandate_host_write_denied", "error_code": "MANDATE_HOST_WRITE_DENIED"},
+                )
         doom = self._check_doom_loop(name, args)
         if doom is not None:
             return doom
@@ -911,6 +942,32 @@ class AgentLoop:
             "subagent": self._tool_subagent,
             "deliver": self._tool_deliver,
         }[name]
+        if self.tool_gateway is not None:
+            is_host_write = name == "deliver" or (
+                name == "mcp_call" and str(args.get("tool") or "") in {"execute_plan", "execute_code", "execute_vs_code"}
+            )
+            gw_name = f"{name}:host_write" if is_host_write else name
+            self.tool_gateway.register(
+                gw_name,
+                lambda raw_args, _h=handler: _h(raw_args),
+                writes_host=is_host_write,
+            )
+            gw_res = self.tool_gateway.invoke(
+                gw_name,
+                args,
+                mandate=self.mandate,
+                cancel_event=self._cancel_event,
+            )
+            if gw_res.status in {"denied", "timeout", "error"}:
+                return _tool_result(
+                    "denied" if gw_res.status == "denied" else "error",
+                    gw_res.llm_view,
+                    dict(gw_res.ui_view),
+                )
+            ui = gw_res.ui_view
+            if isinstance(ui, dict) and {"status", "llm_view", "ui_view"} <= set(ui.keys()):
+                return ui
+            return _tool_result("ok", gw_res.llm_view, ui if isinstance(ui, dict) else {"value": ui})
         return handler(args)
 
     def _check_doom_loop(self, name: str, args: dict[str, Any]) -> dict[str, Any] | None:

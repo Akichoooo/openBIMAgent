@@ -23,6 +23,15 @@ from typing import Any
 
 import httpx
 
+from openbimagent.providers.dialect_adapters import (
+    CallableDialectAdapter,
+    DialectChatRequest,
+    DialectError,
+    DialectRegistry,
+    UnknownDialectError,
+    default_dialect_registry,
+)
+
 ABORT_POLL_INTERVAL_S = 0.5
 """cancel_event 轮询间隔(ARCH §6.5:全程可 abort 且返回部分结果)。"""
 
@@ -220,10 +229,6 @@ PROVIDER_TYPE_MAP: dict[str, Dialect] = {
 """models.toml provider.type → 方言映射。"""
 
 
-class DialectError(RuntimeError):
-    """方言层调用失败(连接/协议/参数);熔断与降级的判定输入。"""
-
-
 class WAFChallengeError(httpx.TransportError):
     """Aliyun WAF/CDN 返回 HTML 挑战页(非 SSE/JSON),通常因速率限流触发。
 
@@ -261,7 +266,6 @@ def chat(
     (google-genai 方言走 SDK,忽略 extra_params)。
     """
     from openbimagent.harness.spec import active_run_context, assert_online_provider_allowed
-    from openbimagent.providers.dialect_adapters import DialectChatRequest, default_dialect_registry
 
     assert_online_provider_allowed(f"dialects.chat:{dialect}")
     ctx = active_run_context()
@@ -272,7 +276,10 @@ def chat(
         except Exception:
             req_bytes = None
     registry = kwargs.get("dialect_registry") or default_dialect_registry()
-    adapter = registry.resolve(dialect)
+    try:
+        adapter = registry.resolve(dialect)
+    except UnknownDialectError as exc:
+        raise DialectError(str(exc)) from exc
     result = adapter.chat(
         DialectChatRequest(
             model=model,
@@ -1468,3 +1475,89 @@ class CircuitBreaker:
         self._fails[model] = self._fails.get(model, 0) + 1
         if model in self._opened_at or self._fails[model] >= self.failures:
             self._opened_at[model] = self._clock()
+
+
+def _register_builtin_dialects() -> None:
+    """单向向 dialect_adapters 注册 4 种内置方言（调用时动态读取本模块 _chat_*，兼容测试 monkeypatch）。"""
+    DialectRegistry.register_builtin(
+        CallableDialectAdapter(
+            "openai-completions",
+            lambda r: _chat_openai_completions(
+                model=r.model,
+                messages=r.messages,
+                base_url=r.base_url,
+                api_key=r.api_key,
+                tools=r.tools,
+                tool_choice=r.tool_choice,
+                timeout_s=r.timeout_s,
+                cancel_event=r.cancel_event,
+                cancel_reason=r.cancel_reason,
+                default_headers=r.default_headers,
+                extra_params=r.extra_params,
+                on_delta=r.on_delta,
+                diagnostics=r.diagnostics,
+            ),
+        )
+    )
+    DialectRegistry.register_builtin(
+        CallableDialectAdapter(
+            "google-genai",
+            lambda r: _chat_google_genai(
+                model=r.model,
+                messages=r.messages,
+                base_url=r.base_url,
+                api_key=r.api_key,
+                tools=r.tools,
+                tool_choice=r.tool_choice,
+                timeout_s=r.timeout_s,
+                cancel_event=r.cancel_event,
+                cancel_reason=r.cancel_reason,
+                default_headers=r.default_headers,
+                on_delta=r.on_delta,
+                diagnostics=r.diagnostics,
+            ),
+        )
+    )
+    DialectRegistry.register_builtin(
+        CallableDialectAdapter(
+            "anthropic",
+            lambda r: _chat_anthropic(
+                model=r.model,
+                messages=r.messages,
+                base_url=r.base_url,
+                api_key=r.api_key,
+                tools=r.tools,
+                tool_choice=r.tool_choice,
+                timeout_s=r.timeout_s,
+                cancel_event=r.cancel_event,
+                cancel_reason=r.cancel_reason,
+                default_headers=r.default_headers,
+                extra_params=r.extra_params,
+                on_delta=r.on_delta,
+                diagnostics=r.diagnostics,
+            ),
+        )
+    )
+    DialectRegistry.register_builtin(
+        CallableDialectAdapter(
+            "openai-responses",
+            lambda r: _chat_openai_responses(
+                model=r.model,
+                messages=r.messages,
+                base_url=r.base_url,
+                api_key=r.api_key,
+                tools=r.tools,
+                tool_choice=r.tool_choice,
+                timeout_s=r.timeout_s,
+                cancel_event=r.cancel_event,
+                cancel_reason=r.cancel_reason,
+                default_headers=r.default_headers,
+                extra_params=r.extra_params,
+                on_delta=r.on_delta,
+                diagnostics=r.diagnostics,
+            ),
+        )
+    )
+
+
+_register_builtin_dialects()

@@ -12,6 +12,8 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextvars
+import inspect
 import json
 import threading
 import time
@@ -28,7 +30,8 @@ from openbimagent.harness.gates import (
     GateReceipt,
     GateVerdict,
     blocking_issue_identities,
-    evaluate_convergence_gate,
+    can_claim_success,
+    evaluate_completion_gate,
     evaluate_monotonic_rollback_gate,
     evaluate_stagnation_gate,
     evaluate_stop_gate_policy,
@@ -195,7 +198,13 @@ class PolicyEngine:
             allowed_actions=tuple(allowed),
             forbidden_actions=tuple(forbidden),
             required_human_actions=tuple(required_human),
-            can_claim_success=bool(has_candidate and executable and not blocking and not has_lock_conflicts),
+            can_claim_success=can_claim_success(
+                state,
+                mandate=mandate,
+                require_visual=True,
+                require_human_confirmation=False,
+                require_delivery=False,
+            ),
             mandate_id=mandate.mandate_id if mandate else None,
             requirement_revision=req_rev,
             candidate_sha256=cand_sha,
@@ -235,7 +244,7 @@ class ToolGateway:
     def register(
         self,
         name: str,
-        handler: Callable[[dict[str, Any]], dict[str, Any]],
+        handler: Callable[..., dict[str, Any]],
         *,
         arg_model: type[BaseModel] | None = None,
         timeout_s: float = 90.0,
@@ -243,7 +252,7 @@ class ToolGateway:
     ) -> None:
         self._handlers[name] = handler
         self._schemas[name] = arg_model
-        self._timeouts[name] = max(1.0, float(timeout_s))
+        self._timeouts[name] = max(0.005, float(timeout_s))
         if writes_host:
             self._write_tools.add(name)
 
@@ -259,6 +268,7 @@ class ToolGateway:
         mandate: ExecutionMandate | None = None,
         idempotency_key: str | None = None,
         timeout_s: float | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> ToolGatewayResult:
         started = time.perf_counter()
         raw_args = dict(args or {})
@@ -329,7 +339,18 @@ class ToolGateway:
                     )
                 )
 
-        # 3. 预算与截止时间检查
+        # 3. 预算、截止时间与取消信号检查
+        parent_cancel = cancel_event or (self._ctx.cancel_event if self._ctx else None)
+        if parent_cancel is not None and parent_cancel.is_set():
+            return self._record_audit(
+                ToolGatewayResult(
+                    tool_name=name,
+                    status="denied",
+                    llm_view=f"运行已取消，拒绝执行工具 {name}。",
+                    ui_view={"error_code": "CANCELLED"},
+                    duration_ms=int((time.perf_counter() - started) * 1000),
+                )
+            )
         if self._ctx is not None:
             try:
                 self._ctx.check_deadline()
@@ -352,25 +373,83 @@ class ToolGateway:
             if cached is not None:
                 return cached.model_copy(update={"status": "idempotent_replay", "duration_ms": 0})
 
-        # 5. 单步有界超时执行
-        eff_timeout = float(timeout_s) if timeout_s is not None else self._timeouts.get(name, 90.0)
+        # 5. 非阻塞超时 + 显式 contextvars/RunContext 透传 + 协作取消 + 迟到回执登记
+        eff_timeout = max(0.005, float(timeout_s) if timeout_s is not None else self._timeouts.get(name, 90.0))
         handler = self._handlers[name]
+        step_cancel = threading.Event()
+        if parent_cancel is not None and parent_cancel.is_set():
+            step_cancel.set()
+
+        captured_ctx = contextvars.copy_context()
+        bound_run_ctx = self._ctx
+        writes_host = name in self._write_tools
+
+        def _call_handler() -> Any:
+            try:
+                sig = inspect.signature(handler)
+                accepts_cancel = "cancel_event" in sig.parameters
+            except (TypeError, ValueError):
+                accepts_cancel = False
+
+            def _exec() -> Any:
+                if accepts_cancel:
+                    return handler(raw_args, cancel_event=step_cancel)
+                return handler(raw_args)
+
+            if bound_run_ctx is not None:
+                with run_context_scope(bound_run_ctx):
+                    return _exec()
+            return _exec()
+
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="openbim-toolgw")
+        future = pool.submit(captured_ctx.run, _call_handler)
         try:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                future = pool.submit(handler, raw_args)
-                output = future.result(timeout=eff_timeout)
+            output = future.result(timeout=eff_timeout)
         except concurrent.futures.TimeoutError:
+            # 立即触发协作取消并以 wait=False 释放主线程，绝不阻塞等待慢/卡死工作线程
+            step_cancel.set()
+            pool.shutdown(wait=False, cancel_futures=True)
+
+            def _on_late_done(fut: concurrent.futures.Future[Any]) -> None:
+                late_err: str | None = None
+                try:
+                    fut.result()
+                except Exception as exc:  # noqa: BLE001
+                    late_err = f"{type(exc).__name__}: {exc}"
+                with self._lock:
+                    self._audit_log.append(
+                        {
+                            "at": _utc_now(),
+                            "tool_name": name,
+                            "status": "late_receipt",
+                            "idempotency_key": idempotency_key,
+                            "writes_host": writes_host,
+                            "reconcile_required": writes_host,
+                            "late_error": late_err,
+                        }
+                    )
+
+            future.add_done_callback(_on_late_done)
             return self._record_audit(
                 ToolGatewayResult(
                     tool_name=name,
                     status="timeout",
-                    llm_view=f"工具 {name} 执行超过单步超时上限 ({eff_timeout:.0f}s)。",
-                    ui_view={"error_code": "TOOL_TIMEOUT", "timeout_s": eff_timeout},
+                    llm_view=(
+                        f"工具 {name} 执行超过单步超时上限 ({eff_timeout:.3g}s)，已停止等待并发送协作取消；"
+                        "注意：超时不代表外部副作用已回滚，如涉及宿主写入须对账核实。"
+                    ),
+                    ui_view={
+                        "error_code": "TOOL_TIMEOUT",
+                        "timeout_s": eff_timeout,
+                        "cancel_signaled": True,
+                        "side_effect_unconfirmed": writes_host,
+                    },
                     duration_ms=int((time.perf_counter() - started) * 1000),
                     idempotency_key=idempotency_key,
                 )
             )
         except Exception as exc:
+            pool.shutdown(wait=False)
             return self._record_audit(
                 ToolGatewayResult(
                     tool_name=name,
@@ -381,9 +460,11 @@ class ToolGateway:
                     idempotency_key=idempotency_key,
                 )
             )
+        else:
+            pool.shutdown(wait=False)
 
         ui_view = output if isinstance(output, dict) else {"value": output}
-        llm_view = str(ui_view.get("llm_view") or json.dumps(ui_view, ensure_ascii=False)[:4000])
+        llm_view = str(ui_view.get("llm_view") or json.dumps(ui_view, ensure_ascii=False, default=str)[:4000])
         res = ToolGatewayResult(
             tool_name=name,
             status="ok",
@@ -626,17 +707,37 @@ class SandboxBranchResult(BaseModel):
     patches: list[dict[str, Any]] = Field(default_factory=list)
 
 
+def _json_pointer_tokens(path: str) -> list[str]:
+    if not isinstance(path, str) or not path.startswith("/") or path == "/":
+        raise ValueError(f"参数路径无效：{path!r}")
+    return [part.replace("~1", "/").replace("~0", "~") for part in path[1:].split("/")]
+
+
+def _json_pointer_get(doc: Any, path: str) -> Any:
+    cur = doc
+    for key in _json_pointer_tokens(path):
+        cur = cur[int(key)] if isinstance(cur, list) else cur[key]
+    return cur
+
+
+def _json_pointer_set(doc: Any, path: str, replacement: Any) -> None:
+    keys = _json_pointer_tokens(path)
+    parent = doc
+    for key in keys[:-1]:
+        parent = parent[int(key)] if isinstance(parent, list) else parent[key]
+    last = int(keys[-1]) if isinstance(parent, list) else keys[-1]
+    parent[last] = deepcopy(replacement)
+
+
 def fork_sandbox_candidates(
     state: dict[str, Any],
     *,
     validator: Callable[[dict[str, Any], dict[str, Any] | None], dict[str, Any]],
     branches: list[tuple[str, list[dict[str, Any]]]],
     max_branches: int = 3,
+    cost_evaluator: Callable[[dict[str, Any]], dict[str, Any] | float] | None = None,
 ) -> dict[str, Any]:
     """A-6 Verifier-Guided Best-of-N 沙箱并行探索：不写宿主、不激活经验，按确定性帕累托字典序选优。"""
-    from openbimagent.server.municipal_workflow import _at, _replace
-    from openbimagent.utility.candidate import compute_engineering_cost
-
     base_candidate = deepcopy(state.get("candidate") or {})
     rule_context = state.get("rule_context")
     locks = [item for item in (state.get("locks") or []) if isinstance(item, dict)]
@@ -656,10 +757,10 @@ def fork_sandbox_candidates(
                 lock_violation = f"分支 {strategy} 试图修改已锁定路径 {path}"
                 break
             try:
-                if "old_value" in patch and _at(cand, path) != patch["old_value"]:
+                if "old_value" in patch and _json_pointer_get(cand, path) != patch["old_value"]:
                     apply_err = f"路径 {path} 旧值不匹配"
                     break
-                _replace(cand, path, patch.get("value"))
+                _json_pointer_set(cand, path, patch.get("value"))
             except Exception as exc:
                 apply_err = str(exc)
                 break
@@ -668,10 +769,13 @@ def fork_sandbox_candidates(
             continue
         val = validator(cand, rule_context)
         blocking = blocking_issue_identities(val)
-        try:
-            cost = float(compute_engineering_cost(cand).get("total_cost_score") or 0.0)
-        except Exception:
-            cost = 0.0
+        cost = 0.0
+        if cost_evaluator is not None:
+            try:
+                raw_cost = cost_evaluator(cand)
+                cost = float(raw_cost.get("total_cost_score") or 0.0) if isinstance(raw_cost, dict) else float(raw_cost)
+            except Exception:
+                cost = 0.0
         scored.append(
             SandboxBranchResult(
                 branch_id=branch_id,
@@ -829,22 +933,23 @@ class RunController:
                     break
 
                 if action == "stop":
-                    conv_ok, conv_receipt = evaluate_convergence_gate(
-                        state.get("validation"),
-                        state.get("visual"),
-                        candidate_sha256=state.get("candidate_sha256"),
-                        requirement_revision=state.get("requirement_revision"),
+                    comp_ok, comp_receipt = evaluate_completion_gate(
+                        state,
+                        mandate=ctx.mandate,
+                        require_visual=True,
+                        require_human_confirmation=False,
+                        require_delivery=False,
                     )
-                    receipts.append(conv_receipt.model_dump(mode="json"))
-                    if conv_ok:
+                    receipts.append(comp_receipt.model_dump(mode="json"))
+                    if comp_ok:
                         terminal_status = "completed"
-                        terminal_reason = "确定性工程门禁与跨模态校验全部通过"
+                        terminal_reason = "确定性工程门禁、授权绑定、旧锁复核与跨模态视觉校验全部通过"
                         break
                     stop_no_progress += 1
                     sg_decision, sg_receipt = evaluate_stop_gate_policy(
                         stop_no_progress,
                         max_no_progress=ctx.spec.limits.stop_gate_max_no_progress,
-                        feedback=conv_receipt.reason,
+                        feedback=comp_receipt.reason,
                         candidate_sha256=state.get("candidate_sha256"),
                         requirement_revision=state.get("requirement_revision"),
                     )

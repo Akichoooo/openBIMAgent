@@ -437,6 +437,17 @@ def _cmd_agent(args: argparse.Namespace) -> int:
         previous_profile = os.environ.get("OPENBIMAGENT_PROFILE")
         os.environ["OPENBIMAGENT_PROFILE"] = args.profile
     approval_callback = (lambda name, a: True) if args.yes else None
+    from openbimagent.harness.policy import ToolGateway
+    from openbimagent.harness.spec import RunContext, RunSpec, run_context_scope
+
+    run_spec = RunSpec(
+        session_id=store.session_id,
+        engine="offline" if os.environ.get("OPENBIMAGENT_ENGINE") == "offline" else "model",
+        model_profile=args.profile or os.environ.get("OPENBIMAGENT_PROFILE") or "official",
+    )
+    run_ctx = RunContext.create(run_spec, can_write_host=bool(args.yes))
+    tool_gateway = ToolGateway(run_context=run_ctx)
+
     subagent_runtime = None
     if "subagent" in list(args.tools):
         try:
@@ -448,6 +459,8 @@ def _cmd_agent(args: argparse.Namespace) -> int:
                 agents_dir=AGENTS_DIR,
                 approval_callback=approval_callback,
                 workdir=Path(args.workdir) if args.workdir else Path.cwd(),
+                run_context=run_ctx,
+                parent_cancel_event=run_ctx.cancel_event,
             )
         except Exception:
             subagent_runtime = None
@@ -461,8 +474,11 @@ def _cmd_agent(args: argparse.Namespace) -> int:
             system_prompt=args.system_prompt,
             role="orchestrator",
             subagent_runtime=subagent_runtime,
+            tool_gateway=tool_gateway,
+            mandate=run_ctx.mandate,
         )
-        content = loop.run(args.task)
+        with run_context_scope(run_ctx):
+            content = loop.run(args.task, cancel_event=run_ctx.cancel_event)
     except Exception as exc:
         if args.as_json:
             print(json.dumps({"status": "error", "error": str(exc), "session_id": store.session_id}, ensure_ascii=False))

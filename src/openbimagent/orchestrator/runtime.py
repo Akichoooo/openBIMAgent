@@ -154,6 +154,8 @@ class LocalSubagentRuntime:
         rehydrate: bool = True,
         enable_ipc: bool = False,
         ipc_timeout_s: float = 5.0,
+        run_context: Any | None = None,
+        parent_cancel_event: threading.Event | None = None,
     ) -> None:
         if not 1 <= max_background_workers <= MAX_BACKGROUND_SUBAGENTS:
             raise ValueError(f"max_background_workers 必须在 1..{MAX_BACKGROUND_SUBAGENTS}")
@@ -163,6 +165,11 @@ class LocalSubagentRuntime:
         self.chat_fn = chat_fn
         self.workdir = Path(workdir).resolve() if workdir is not None else Path.cwd()
         self.child_runner = child_runner or self._default_child_runner
+        self.run_context = run_context
+        self.parent_cancel_event = parent_cancel_event
+        self._request_mandates: dict[str, Any] = {}
+        self._request_parent_ctx: dict[str, Any] = {}
+        self._request_parent_cancel: dict[str, threading.Event] = {}
         self.approval_broker = ApprovalBroker(
             approval_callback=approval_callback,
             default_timeout_s=approval_timeout_s,
@@ -193,13 +200,27 @@ class LocalSubagentRuntime:
             self._lease.release()
             raise
 
-    def run(self, request: SubagentRequest, *, parent_session: SessionStore) -> SubagentResultEnvelope:
+    def run(
+        self,
+        request: SubagentRequest,
+        *,
+        parent_session: SessionStore,
+        mandate: Any | None = None,
+        parent_ctx: Any | None = None,
+        parent_cancel_event: threading.Event | None = None,
+    ) -> SubagentResultEnvelope:
         """同步执行 foreground 请求；background 必须使用 submit()，避免误阻塞父代理。"""
         if request.execution_mode is not ExecutionMode.FOREGROUND:
             raise SubagentRuntimeError("background 请求必须使用 submit()，再通过 status/cancel/join 管理")
         with self._shutdown_lock:
             if self._executor is None:
                 raise SubagentRuntimeError("Runtime 已关闭，不能再执行 foreground 请求")
+            if mandate is not None:
+                self._request_mandates[request.request_id] = mandate
+            if parent_ctx is not None:
+                self._request_parent_ctx[request.request_id] = parent_ctx
+            if parent_cancel_event is not None:
+                self._request_parent_cancel[request.request_id] = parent_cancel_event
             prepared = self._prepare(request, parent_session, status=SubagentStatus.CREATED)
             self._active_foreground.add(request.request_id)
         try:
@@ -207,8 +228,19 @@ class LocalSubagentRuntime:
         finally:
             with self._shutdown_lock:
                 self._active_foreground.discard(request.request_id)
+                self._request_mandates.pop(request.request_id, None)
+                self._request_parent_ctx.pop(request.request_id, None)
+                self._request_parent_cancel.pop(request.request_id, None)
 
-    def submit(self, request: SubagentRequest, *, parent_session: SessionStore) -> SubagentHandle:
+    def submit(
+        self,
+        request: SubagentRequest,
+        *,
+        parent_session: SessionStore,
+        mandate: Any | None = None,
+        parent_ctx: Any | None = None,
+        parent_cancel_event: threading.Event | None = None,
+    ) -> SubagentHandle:
         """提交 P1a 进程内 background 请求，立即返回稳定 handle。"""
         if request.execution_mode is not ExecutionMode.BACKGROUND:
             raise SubagentRuntimeError("submit() 仅接受 execution_mode=background")
@@ -219,6 +251,12 @@ class LocalSubagentRuntime:
             with self._background_lock:
                 if request.request_id in self._background:
                     raise SubagentRuntimeError(f"request_id 已存在: {request.request_id}")
+            if mandate is not None:
+                self._request_mandates[request.request_id] = mandate
+            if parent_ctx is not None:
+                self._request_parent_ctx[request.request_id] = parent_ctx
+            if parent_cancel_event is not None:
+                self._request_parent_cancel[request.request_id] = parent_cancel_event
             prepared = self._prepare(request, parent_session, status=SubagentStatus.QUEUED)
             with self._background_lock:
                 self._background[request.request_id] = prepared
@@ -1104,8 +1142,89 @@ class LocalSubagentRuntime:
                 cancel_event=cancel_event,
             )
 
+        # M-4 / M-6 / M-8：构造独立收窄的子 ExecutionMandate + 强制 ToolGateway + 共享预算/父级取消信号
+        from openbimagent.harness.policy import ToolGateway
+        from openbimagent.harness.spec import ExecutionMandate, RunContext, RunSpec, active_run_context, run_context_scope
+
+        parent_ctx = self._request_parent_ctx.get(request.request_id) or self.run_context or active_run_context()
+        explicit_mandate = self._request_mandates.get(request.request_id)
+        if explicit_mandate is not None:
+            child_mandate = (
+                explicit_mandate
+                if getattr(explicit_mandate, "depth", 0) >= 1 and not getattr(explicit_mandate, "can_write_host", True)
+                else explicit_mandate.narrow(allowed_tools=tuple(tools), for_subagent=True)
+            )
+        elif parent_ctx is not None:
+            child_mandate = parent_ctx.mandate.narrow(
+                allowed_tools=tuple(tools),
+                for_subagent=True,
+                causation_id=request.request_id,
+            )
+        else:
+            child_mandate = ExecutionMandate(
+                run_id=request.request_id,
+                attempt_id=f"sub-{request.attempt_number}",
+                requirement_revision=1,
+                allowed_tools=tuple(tools),
+                can_write_host=False,
+                can_mutate_experience=False,
+                depth=1,
+                causation_id=request.request_id,
+            )
+
+        local_cancel = getattr(self._cancel_local, "event", None) or threading.Event()
+        parent_cancel = (
+            self._request_parent_cancel.get(request.request_id)
+            or (parent_ctx.cancel_event if parent_ctx is not None else None)
+            or self.parent_cancel_event
+        )
+
+        class _LinkedCancelEvent:
+            """组合父级取消与子任务本地取消的零轮询代理 Event。"""
+
+            def __init__(self, child_ev: threading.Event, par_ev: threading.Event | None) -> None:
+                self._child = child_ev
+                self._parent = par_ev
+
+            def is_set(self) -> bool:
+                if self._parent is not None and self._parent.is_set():
+                    self._child.set()
+                    return True
+                return self._child.is_set()
+
+            def set(self) -> None:
+                self._child.set()
+
+            def wait(self, timeout: float | None = None) -> bool:
+                if self.is_set():
+                    return True
+                return self._child.wait(timeout=timeout)
+
+        effective_cancel: Any = _LinkedCancelEvent(local_cancel, parent_cancel)
+
+        if parent_ctx is not None:
+            # 共享父级 TokenLedger 与取消信号，独立子 RunSpec（继承 offline/experiment_group/limits）
+            child_spec = parent_ctx.spec.model_copy(
+                update={"run_id": f"{parent_ctx.spec.run_id}:sub:{request.request_id[:8]}", "session_id": child_session.session_id}
+            )
+            child_ctx = RunContext(
+                spec=child_spec,
+                attempt=parent_ctx.attempt,
+                mandate=child_mandate,
+                ledger=parent_ctx.ledger,
+                cancel_event=local_cancel,
+                started_monotonic=parent_ctx.started_monotonic,
+            )
+        else:
+            child_spec = RunSpec(session_id=child_session.session_id)
+            child_ctx = RunContext.create(child_spec, can_write_host=False, can_mutate_experience=False, cancel_event=local_cancel)
+            child_ctx.mandate = child_mandate
+
+        child_gateway = ToolGateway(run_context=child_ctx)
+        effective_tools = [t for t in tools if t in child_mandate.allowed_tools]
+
         loop = AgentLoop(
-            tools,
+            effective_tools,
             child_session,
             chat_fn=self.chat_fn,
             approval_request_callback=request_approval,
@@ -1118,8 +1237,9 @@ class LocalSubagentRuntime:
             subagent_runtime=None,
             depth=1,
             compaction_retain=list(profile.compaction_retain) or None,
+            tool_gateway=child_gateway,
+            mandate=child_mandate,
         )
-        cancel_event = getattr(self._cancel_local, "event", None)
         # B3 prompt 快照:child 会话首条记录 prompt 血缘(pi 重放式状态的轻量版),
         # 模型/工具/保留关注点变更可经此追溯任意 attempt 的确切配置。
         child_session.append_new(
@@ -1130,12 +1250,29 @@ class LocalSubagentRuntime:
                 "prompt_sha256": hashlib.sha256(loop.system_prompt.encode("utf-8")).hexdigest(),
                 "role_name": profile.name,
                 "model": profile.model,
-                "tools": list(tools),
+                "tools": list(effective_tools),
+                "mandate_id": child_mandate.mandate_id,
+                "can_write_host": child_mandate.can_write_host,
                 "compaction_retain": list(profile.compaction_retain),
             },
         )
-        summary = loop.run(task, cancel_event=cancel_event)
-        return ChildRunOutput(summary=summary, hint=summary[:200])
+        with run_context_scope(child_ctx):
+            summary = loop.run(task, cancel_event=effective_cancel)
+        usage_totals = dict(loop.token_usage_totals)
+        total_tok = int(usage_totals.get("prompt_tokens", 0)) + int(usage_totals.get("completion_tokens", 0))
+        real_usage: dict[str, int | float] = {
+            "prompt_tokens": int(usage_totals.get("prompt_tokens", 0)),
+            "completion_tokens": int(usage_totals.get("completion_tokens", 0)),
+            "cached_tokens": int(usage_totals.get("cached_tokens", 0)),
+            "total_tokens": total_tok,
+            "provider_calls": int(usage_totals.get("provider_calls", 0)),
+        }
+        if parent_ctx is not None and (total_tok > 0 or real_usage["provider_calls"] > 0):
+            # 若 chat_fn 未走 dialects.chat（例如测试桩或本地模型），显式回流至父级共享账本
+            before_sub = parent_ctx.ledger.snapshot()["subagent_provider_calls"]
+            if before_sub < int(real_usage["provider_calls"]):
+                parent_ctx.ledger.record(real_usage, is_subagent=True)
+        return ChildRunOutput(summary=summary, hint=summary[:200], usage=real_usage)
 
 
 def load_agent_profile(role: str, agents_dir: Path = AGENTS_DIR) -> AgentProfile:

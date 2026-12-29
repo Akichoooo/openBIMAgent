@@ -120,10 +120,10 @@ def build_m2_readonly_app(
     if settings is not None:
         app.state.mode = settings.mode
         app.state.workspace_roots = settings.workspace_roots
-        from openbimagent.harness.container import AppContainer
-        from openbimagent.harness.service import add_harness_routes
         from openbimagent.server.approvals import add_approvals
         from openbimagent.server.chat import add_chat, add_chat_stream
+        from openbimagent.server.municipal.container import AppContainer
+        from openbimagent.server.municipal.service import add_harness_routes
         from openbimagent.server.municipal_workflow import add_municipal_workflow
         from openbimagent.server.questions import add_questions
         from openbimagent.server.runs import _DEFAULT_RUN_REGISTRY, add_runs

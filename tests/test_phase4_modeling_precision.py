@@ -74,6 +74,10 @@ def test_q1_q3_global_milp_optimizer_unsat_core_and_clash_graph() -> None:
     # DN400 在 constraints.yaml MU-DRAIN-012 下的最小设计坡度为 0.0015
     assert opt.segment_slopes["S2"] >= 0.0015 - 1e-5
     assert len(opt.patches) >= 1
+    # 反例回归：反事实可行区间必须由真实 MILP 求解，J1 上界严格 ≤ ground - od - min_cover (-1.06m)，绝不是经验值 -0.70m
+    j1_lo, j1_hi = opt.feasible_intervals["J1"]
+    assert j1_lo <= opt.node_inverts_m["J1"] <= j1_hi
+    assert j1_hi <= -1.06 + 1e-4, f"J1 可行上界 {j1_hi} 违反覆土约束 (-1.06m)"
 
     # 人工锁造成不可满足（把 J1 锁在地面上方 -0.2m，违反车行道最小覆土 0.7m）→ 提取最小 Unsat Core
     impossible = _network_with_obstacle()
@@ -99,6 +103,17 @@ def test_q2_2d_cross_section_and_closed_form_visual_qa(tmp_path: Path) -> None:
     )
     assert len(questions) >= 2
 
+    # 反例回归：空答案列表与缺题覆盖必须 fail-closed（BLOCK/UNKNOWN），绝不假通过
+    ok_empty, rep_empty, rec_empty = evaluate_visual_qa_report({"executable": True, "issues": []}, [])
+    assert ok_empty is False and rep_empty["status"] == "unknown" and rec_empty.verdict is GateVerdict.BLOCK
+
+    ok_partial, rep_partial, _ = evaluate_visual_qa_report(
+        {"executable": True, "issues": []},
+        [{"question_id": questions[0].question_id, "verdict": "PASS", "evidence": "2D 剖面净距清晰达标", "confidence": 0.9}],
+        expected_questions=questions,
+    )
+    assert ok_partial is False and rep_partial["coverage"] < 1.0
+
     # 跨模态交叉门：确定性 PASS 但视觉问答 FAIL → REVIEW_REQUIRED
     ok, _rep, receipt = evaluate_visual_qa_report(
         {"executable": True, "issues": []},
@@ -117,13 +132,47 @@ def test_q4_full_ifc4x3_manholes_fittings_and_ifctester(tmp_path: Path) -> None:
     assert len(res["manholes"]) == 3
     assert len(res["pipes"]) == 2
     assert len(res["fittings"]) == 1  # J2 处 DN300 -> DN400 异径管件 TRANSITION
-    assert res["port_connections"] == 4
+    assert res["fitting_port_connections"] == 2  # 管件已通过 IfcDistributionPort/IfcRelConnectsPorts 接入拓扑
+    assert res["port_connections"] == 6
 
-    ids_path = tmp_path / "check.ids"
-    ids_path.write_text("<ids/>", encoding="utf-8")
-    ids_res = validate_ids_with_ifctester(ifc_path, ids_path)
+    # 反例回归：空壳 <ids/> 必须判定不通过（严禁假通过）
+    empty_ids = tmp_path / "empty.ids"
+    empty_ids.write_text("<ids/>", encoding="utf-8")
+    empty_res = validate_ids_with_ifctester(ifc_path, empty_ids)
+    assert empty_res["passed"] is False
+
+    # 真实 IDS 1.0 XML 规范校验：实体与属性集均匹配时通过，缺失要求属性时失败
+    valid_ids = tmp_path / "municipal_valid.ids"
+    valid_ids.write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<ids xmlns="http://standards.buildingsmart.org/IDS">
+  <specifications>
+    <specification name="Manhole Solid Geometry">
+      <applicability>
+        <entity><name><simpleValue>IFCDISTRIBUTIONCHAMBERELEMENT</simpleValue></name></entity>
+      </applicability>
+      <requirements>
+        <property>
+          <propertySet><simpleValue>Pset_OpenBIMAgentManhole</simpleValue></propertySet>
+          <baseName><simpleValue>GeometryRepresentation</simpleValue></baseName>
+          <value><simpleValue>solid_hollow_chamber</simpleValue></value>
+        </property>
+      </requirements>
+    </specification>
+  </specifications>
+</ids>""",
+        encoding="utf-8",
+    )
+    ids_res = validate_ids_with_ifctester(ifc_path, valid_ids)
     assert ids_res["validator_engine"] in {"ifctester_official", "builtin_ids_1_0_subset"}
     assert ids_res["passed"] is True
+
+    bad_ids = tmp_path / "municipal_fail.ids"
+    bad_ids.write_text(
+        valid_ids.read_text(encoding="utf-8").replace("solid_hollow_chamber", "nonexistent_value"),
+        encoding="utf-8",
+    )
+    assert validate_ids_with_ifctester(ifc_path, bad_ids)["passed"] is False
 
 
 def test_q5_swmm_hydraulic_and_terrain_topology(tmp_path: Path) -> None:
@@ -141,6 +190,13 @@ def test_q5_swmm_hydraulic_and_terrain_topology(tmp_path: Path) -> None:
     report = run_dynamic_hydraulic_verification(cand, default_flow_m3_s=0.02, work_dir=tmp_path)
     assert len(report.segments) == 2
     assert report.swmm_inp_path is not None
+
+    # 反例回归：颠倒 segments 输入列表顺序后，反拓扑回水深度与结果必须完全一致（零顺序依赖）
+    reversed_cand = {**cand, "segments": list(reversed(cand["segments"]))}
+    report_rev = run_dynamic_hydraulic_verification(reversed_cand, default_flow_m3_s=0.02, work_dir=tmp_path)
+    by_id_fwd = {s.segment_id: s.backwater_depth_m for s in report.segments}
+    by_id_rev = {s.segment_id: s.backwater_depth_m for s in report_rev.segments}
+    assert by_id_fwd == by_id_rev, f"回水深度依赖输入列表顺序: {by_id_fwd} != {by_id_rev}"
 
     # 超大流量触发超载告警
     overload = run_dynamic_hydraulic_verification(cand, default_flow_m3_s=0.8, work_dir=tmp_path)

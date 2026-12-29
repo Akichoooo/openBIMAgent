@@ -104,6 +104,11 @@ def _resolve_llm() -> tuple[str, str, str] | None:
     return None
 
 
+from openbimagent.server.paths import register_llm_resolver as _register_llm_resolver  # noqa: E402
+
+_register_llm_resolver(_resolve_llm)
+
+
 def _session_history(session_id: str) -> list[dict[str, str]]:
     """读同会话最近 N 条 message 事件 → OpenAI messages 形态（无会话返回空）。"""
     from openbimagent.session.schema import EventType
@@ -117,7 +122,7 @@ def _session_history(session_id: str) -> list[dict[str, str]]:
     try:
         store = SessionStore(path)
         messages: list[dict[str, str]] = []
-        for event in store.load():
+        for event in store.get_event_chain():
             if event.type != EventType.MESSAGE:
                 continue
             payload = event.payload

@@ -1,16 +1,16 @@
 """统一应用服务入口 MunicipalApplicationService 与 FastAPI Harness/Projection 路由。
 
-覆盖改造清单：
-- H-4 统一应用入口：API、Chat、Workbench、CLI 共用 MunicipalApplicationService，解除循环依赖
-- M-3 ~ M-8 市政主链 SubagentRuntime 协调器：按需派发隔离只读/探索子 Agent（收窄 ExecutionMandate、
-  共享父级预算、传递取消信号与因果 ID、父级串行持有宿主写权）
-- U-1 / U-2 统一 RunProjection 端点：实时 SSE 与历史回放严格同源
-- Phase 4 建模精度服务端点：全局 MILP 求解、Best-of-N 沙箱分叉、动态水力校核、2D 剖面+问答协议、
-  需求变更锁复核、以及统一 ExperienceService S1→S2 人工确认门禁
+位于顶层 `server/municipal` 包，彻底消除 `harness ↔ server` 包级循环依赖：
+- H-4 统一应用入口：API、Chat、Workbench、CLI 共用 MunicipalApplicationService；
+- M-3 ~ M-8 市政主链 SubagentRuntime 协调器：强制传递收窄 ExecutionMandate、共享父级预算与父级取消信号；
+- U-1 / U-2 统一 RunProjection：按当前有效分支读取，读取失败显式返回 UNKNOWN / read_errors，绝不静默伪装空态；
+- Phase 4 建模精度服务端点：通过多态 DomainEngineRegistry 调度全局 MILP、Best-of-N 沙箱分叉、动态水力、
+  2D 剖面问答、旧锁复核与 ExperienceService S1→S2 人工确认门禁。
 """
 
 from __future__ import annotations
 
+import importlib.util
 import json
 from copy import deepcopy
 from pathlib import Path
@@ -31,6 +31,100 @@ from openbimagent.harness.projection import project_run
 from openbimagent.harness.spec import ExecutionMandate, RunContext
 from openbimagent.ports.domain_engines import DomainEngineRegistry
 from openbimagent.server.paths import WorkflowError, _sessions_dir, get_or_create_workflow_store
+
+
+class HighsMilpOptimizerAdapter:
+    name = "scipy.highs.milp"
+
+    def is_available(self) -> bool:
+        return importlib.util.find_spec("scipy") is not None
+
+    def optimize(
+        self,
+        candidate: dict[str, Any],
+        *,
+        locked_paths: list[str] | tuple[str, ...] = (),
+        allow_tier2_encasement: bool = False,
+        max_burial_depth_m: float = 12.0,
+        max_drop_height_m: float = 2.0,
+    ) -> Any:
+        from openbimagent.utility.global_optimizer import optimize_municipal_network_globally
+
+        return optimize_municipal_network_globally(
+            candidate,
+            locked_paths=locked_paths,
+            allow_tier2_encasement=allow_tier2_encasement,
+            max_burial_depth_m=max_burial_depth_m,
+            max_drop_height_m=max_drop_height_m,
+        )
+
+
+class BuiltinGraduallyVariedHydraulicAdapter:
+    name = "builtin_gradually_varied_hydraulic"
+
+    def is_available(self) -> bool:
+        return True
+
+    def verify(
+        self,
+        candidate: dict[str, Any],
+        *,
+        segment_flows_m3_s: dict[str, float] | None = None,
+        default_flow_m3_s: float = 0.015,
+        manning_n: float = 0.013,
+        work_dir: Path | None = None,
+    ) -> Any:
+        from openbimagent.utility.swmm_hydraulic import run_dynamic_hydraulic_verification
+
+        return run_dynamic_hydraulic_verification(
+            candidate,
+            segment_flows_m3_s=segment_flows_m3_s,
+            default_flow_m3_s=default_flow_m3_s,
+            manning_n=manning_n,
+            work_dir=work_dir,
+        )
+
+
+class PySwmmHydraulicAdapter(BuiltinGraduallyVariedHydraulicAdapter):
+    name = "epa_swmm5_pyswmm_dynwave"
+
+    def is_available(self) -> bool:
+        return importlib.util.find_spec("pyswmm") is not None
+
+
+class IfcTesterIdsValidatorAdapter:
+    name = "ifctester_official"
+
+    def is_available(self) -> bool:
+        return importlib.util.find_spec("ifctester") is not None
+
+    def validate(self, ifc_path: Path, ids_path: Path) -> dict[str, Any]:
+        from openbimagent.deliver.ifc_fittings import validate_ids_with_ifctester
+
+        return validate_ids_with_ifctester(ifc_path, ids_path)
+
+
+class BuiltinIdsSubsetValidatorAdapter:
+    name = "builtin_ids_1_0_subset"
+
+    def is_available(self) -> bool:
+        return True
+
+    def validate(self, ifc_path: Path, ids_path: Path) -> dict[str, Any]:
+        from openbimagent.deliver.ifc_fittings import validate_ids_with_ifctester
+
+        return validate_ids_with_ifctester(ifc_path, ids_path)
+
+
+def build_default_domain_engines() -> DomainEngineRegistry:
+    """装配默认市政领域引擎注册表（高层装配，保持 ports 包纯洁无反向依赖）。"""
+    reg = DomainEngineRegistry.default()
+    reg.optimizers.register(HighsMilpOptimizerAdapter(), priority=20)
+    reg.hydraulics.register(PySwmmHydraulicAdapter(), priority=10)
+    reg.hydraulics.register(BuiltinGraduallyVariedHydraulicAdapter(), priority=50)
+    reg.ids_validators.register(IfcTesterIdsValidatorAdapter(), priority=10)
+    reg.ids_validators.register(BuiltinIdsSubsetValidatorAdapter(), priority=50)
+    return reg
 
 
 class MunicipalApplicationService:
@@ -55,7 +149,7 @@ class MunicipalApplicationService:
         self._intent_ledger = intent_ledger
         self.policy_engine = policy_engine or PolicyEngine()
         self.gate_chain = gate_chain or GateChain.default_municipal_chain()
-        self.domain_engines = domain_engines or DomainEngineRegistry.default()
+        self.domain_engines = domain_engines if domain_engines is not None else build_default_domain_engines()
         self._run_registry = run_registry
         self.controller = RunController(policy_engine=self.policy_engine)
         self._subagent_runtime = subagent_runtime
@@ -82,8 +176,8 @@ class MunicipalApplicationService:
             return self._intent_ledger
         return IntentReceiptLedger(self.sessions_dir / "municipal")
 
-    def get_subagent_runtime(self) -> Any:
-        """M-3：按需初始化并复用 LocalSubagentRuntime（不强行把单步确定性工具塞进子 Agent）。"""
+    def get_subagent_runtime(self, *, run_context: RunContext | None = None) -> Any:
+        """M-3：按需初始化并复用 LocalSubagentRuntime，显式绑定 RunContext 与父级取消信号。"""
         if self._subagent_runtime is None:
             from openbimagent.orchestrator.runtime import AGENTS_DIR, LocalSubagentRuntime
 
@@ -91,6 +185,8 @@ class MunicipalApplicationService:
                 sessions_dir=self.sessions_dir,
                 artifacts_dir=self.sessions_dir / "artifacts",
                 agents_dir=AGENTS_DIR,
+                run_context=run_context,
+                parent_cancel_event=run_context.cancel_event if run_context is not None else None,
             )
         return self._subagent_runtime
 
@@ -105,7 +201,7 @@ class MunicipalApplicationService:
         background: bool = False,
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
-        """M-3 ~ M-8：以收窄后的 ExecutionMandate 通过 SubagentRuntime 派发隔离任务。"""
+        """M-3 ~ M-8：以强制收窄的 ExecutionMandate 通过 SubagentRuntime + ToolGateway 派发隔离任务。"""
         from openbimagent.core.ports import build_subagent_request
         from openbimagent.session.store import SessionStore
 
@@ -114,7 +210,7 @@ class MunicipalApplicationService:
             for_subagent=True,
             causation_id=f"{parent_ctx.spec.run_id}:{parent_ctx.attempt.attempt_id}",
         )
-        runtime = self.get_subagent_runtime()
+        runtime = self.get_subagent_runtime(run_context=parent_ctx)
         parent_path = self.sessions_dir / f"{session_id}.jsonl"
         parent_path.parent.mkdir(parents=True, exist_ok=True)
         parent_session = SessionStore(parent_path)
@@ -122,6 +218,7 @@ class MunicipalApplicationService:
             role=role,
             task=objective,
             parent_session_id=session_id,
+            execution_mode="background" if background else "foreground",
             context_summary=json.dumps(
                 {
                     "mandate_id": child_mandate.mandate_id,
@@ -135,43 +232,55 @@ class MunicipalApplicationService:
             ),
         )
         if background:
-            handle = runtime.submit(req, parent_session=parent_session)
+            handle = runtime.submit(
+                req,
+                parent_session=parent_session,
+                mandate=child_mandate,
+                parent_ctx=parent_ctx,
+                parent_cancel_event=parent_ctx.cancel_event,
+            )
             return {
                 "mode": "background",
                 "request_id": handle.request_id,
-                "status": str(handle.status),
+                "status": str(handle.status.value if hasattr(handle.status, "value") else handle.status),
                 "mandate": child_mandate.model_dump(mode="json"),
             }
-        envelope = runtime.run(req, parent_session=parent_session)
-        usage = getattr(envelope, "usage", None)
-        if isinstance(usage, dict) and usage:
-            parent_ctx.ledger.record(usage, is_subagent=True)
+        envelope = runtime.run(
+            req,
+            parent_session=parent_session,
+            mandate=child_mandate,
+            parent_ctx=parent_ctx,
+            parent_cancel_event=parent_ctx.cancel_event,
+        )
         return {
             "mode": "foreground",
             "request_id": envelope.request_id,
-            "status": str(envelope.status),
+            "status": str(envelope.status.value if hasattr(envelope.status, "value") else envelope.status),
             "summary": envelope.summary,
+            "usage": dict(getattr(envelope, "usage", None) or {}),
             "artifacts": [a.model_dump(mode="json") for a in getattr(envelope, "artifacts", ())],
             "mandate": child_mandate.model_dump(mode="json"),
         }
 
     def get_projection(self, session_id: str) -> dict[str, Any]:
-        """U-1 / U-2：编译该会话的统一 RunProjection（与实时 SSE 同源）。"""
+        """U-1 / U-2：编译该会话的统一 RunProjection（按活跃分支读取；任何读取异常显式落入 read_errors）。"""
         from openbimagent.session.store import SessionStore
+        from openbimagent.vision.municipal import compute_clash_normal_nbv
 
+        read_errors: list[dict[str, str]] = []
         session_path = self.sessions_dir / f"{session_id}.jsonl"
         events: list[Any] = []
         if session_path.is_file():
             try:
-                events = [e.model_dump(mode="json") for e in SessionStore(session_path).load()]
-            except Exception:
-                events = []
+                events = [e.model_dump(mode="json") for e in SessionStore(session_path).get_event_chain()]
+            except Exception as exc:
+                read_errors.append({"source": "session_events", "error": str(exc)[:300]})
 
         municipal_state = None
         try:
             municipal_state = self.workflow_store.get(session_id)
-        except Exception:
-            municipal_state = None
+        except Exception as exc:
+            read_errors.append({"source": "municipal_state", "error": str(exc)[:300]})
 
         active_run = None
         try:
@@ -181,30 +290,24 @@ class MunicipalApplicationService:
                 from openbimagent.server.runs import _get_run_snapshot
 
                 active_run = _get_run_snapshot(session_id)
-        except Exception:
-            active_run = None
+        except Exception as exc:
+            read_errors.append({"source": "active_run", "error": str(exc)[:300]})
 
         approvals: list[dict[str, Any]] = []
         try:
             from openbimagent.server.approvals import list_pending_approvals
 
-            approvals = [
-                a for a in list_pending_approvals(self.sessions_dir)
-                if isinstance(a, dict) and a.get("session_id") == session_id
-            ]
-        except Exception:
-            approvals = []
+            approvals = list_pending_approvals(session_id)
+        except Exception as exc:
+            read_errors.append({"source": "approvals", "error": str(exc)[:300]})
 
         questions: list[dict[str, Any]] = []
         try:
             from openbimagent.server.questions import list_pending_questions
 
-            questions = [
-                q for q in list_pending_questions(self.sessions_dir)
-                if isinstance(q, dict) and q.get("session_id") == session_id
-            ]
-        except Exception:
-            questions = []
+            questions = list_pending_questions(session_id)
+        except Exception as exc:
+            read_errors.append({"source": "questions", "error": str(exc)[:300]})
 
         return project_run(
             events,
@@ -213,6 +316,8 @@ class MunicipalApplicationService:
             active_run=active_run,
             approvals=approvals,
             questions=questions,
+            nbv_resolver=compute_clash_normal_nbv,
+            read_errors=read_errors,
         )
 
     def get_policy_and_gates(self, session_id: str, *, offline: bool = False) -> dict[str, Any]:
@@ -247,6 +352,8 @@ class MunicipalApplicationService:
         return result.model_dump(mode="json") if hasattr(result, "model_dump") else dict(result)
 
     def run_sandbox_branching(self, session_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        from openbimagent.utility.candidate_cost import compute_engineering_cost
+
         state = self.workflow_store.get(session_id)
         if not state:
             raise WorkflowError("请先保存管网条件。", 404)
@@ -257,7 +364,6 @@ class MunicipalApplicationService:
                 if isinstance(item, dict):
                     branches.append((str(item.get("strategy") or f"branch-{idx + 1}"), list(item.get("patches") or [])))
         else:
-            # 自动构建两条候选探索分支：1. 常规确定性修复  2. 多态全局优化引擎（默认 HiGHS MILP）
             from openbimagent.server.municipal_actions import propose_repairs
 
             det_patches = propose_repairs(deepcopy(state))
@@ -270,7 +376,12 @@ class MunicipalApplicationService:
             glob_patches = getattr(glob, "patches", []) if not isinstance(glob, dict) else (glob.get("patches") or [])
             if glob_feasible and glob_patches:
                 branches.append(("global_milp_optimal", list(glob_patches)))
-        return fork_sandbox_candidates(state, validator=self.workflow_store.validator, branches=branches)
+        return fork_sandbox_candidates(
+            state,
+            validator=self.workflow_store.validator,
+            branches=branches,
+            cost_evaluator=compute_engineering_cost,
+        )
 
     def run_hydraulic_check(self, session_id: str, body: dict[str, Any]) -> dict[str, Any]:
         state = self.workflow_store.get(session_id)
@@ -317,6 +428,66 @@ class MunicipalApplicationService:
             "cross_section_2d": section_meta,
         }
 
+    def run_controlled_refinement(
+        self,
+        session_id: str,
+        body: dict[str, Any],
+    ) -> dict[str, Any]:
+        """生产主链受控自治入口：经 RunController → PolicyEngine → GateChain → ToolGateway 驱动市政修复。"""
+        from openbimagent.harness.policy import ToolGateway
+        from openbimagent.harness.spec import RunContext, RunSpec
+        from openbimagent.server.municipal_actions import check_visual, propose_repairs
+
+        state = self.workflow_store.get(session_id)
+        if not state:
+            raise WorkflowError("请先保存管网条件。", 404)
+        engine = "offline" if str(body.get("engine") or "").lower() == "offline" else "model"
+        spec = RunSpec(
+            session_id=session_id,
+            requirement_revision=int(state.get("requirement_revision", 1)),
+            engine=engine,  # type: ignore[arg-type]
+        )
+        ctx = RunContext.create(
+            spec,
+            candidate_sha256=state.get("candidate_sha256"),
+            can_write_host=False,
+        )
+        gw = ToolGateway(run_context=ctx)
+        self.controller.gateway = gw
+
+        def _propose(cur_state: dict[str, Any], policy: Any, step: int) -> dict[str, Any]:
+            if step == 1 and "deterministic_repair" in policy.allowed_actions and not (cur_state.get("validation") or {}).get("executable"):
+                return {"action": "deterministic_repair", "rationale": "确定性 CEGIS 修复阻断违规"}
+            if "visual_critic" in policy.allowed_actions and not cur_state.get("visual") and not body.get("skip_visual", False):
+                return {"action": "visual_critic", "rationale": "执行跨模态视觉核验"}
+            return {"action": "stop", "rationale": "申请由统一完成门裁决是否达到完成条件"}
+
+        def _execute(action: str, _args: dict[str, Any], cur_state: dict[str, Any]) -> dict[str, Any]:
+            if action == "deterministic_repair":
+                patches = propose_repairs(deepcopy(cur_state))
+                if patches:
+                    res = self.workflow_store.iterative_refine(
+                        session_id,
+                        {"skip_visual": True},
+                        repair_proposer=lambda _s: patches,
+                        visual_checker=None,
+                        max_rounds=1,
+                    )
+                    return deepcopy(res["state"])
+            elif action == "visual_critic":
+                out_dir = self.sessions_dir / "municipal" / session_id / f"ctrl-vis-r{cur_state.get('revision', 1)}"
+                report = check_visual(cur_state, out_dir)
+                cur_state["visual"] = report
+            return cur_state
+
+        return self.controller.run_controlled_loop(
+            ctx=ctx,
+            goal=str(body.get("goal") or state.get("requirement_brief") or "市政管网受控合规修复"),
+            initial_state=deepcopy(state),
+            propose_action=_propose,
+            execute_action=_execute,
+        )
+
 
 def add_harness_routes(app: FastAPI, *, container: Any | None = None) -> MunicipalApplicationService:
     """将统一应用服务与 Projection / Policy / 建模精度 / 经验门禁端点挂载到 FastAPI。"""
@@ -327,7 +498,6 @@ def add_harness_routes(app: FastAPI, *, container: Any | None = None) -> Municip
         else MunicipalApplicationService()
     )
     app.state.municipal_service = service
-    # H-12 启动期被动核对孤儿副作用 intent（无常驻守护线程）
     try:
         service.intent_ledger.reconcile_orphaned_intents()
     except Exception:
@@ -370,6 +540,10 @@ def add_harness_routes(app: FastAPI, *, container: Any | None = None) -> Municip
     def visual_qa_municipal(session_id: str, body: dict[str, Any]) -> dict[str, Any]:
         return _safe(service.prepare_visual_qa, session_id, body)
 
+    @app.post("/api/v1/municipal/{session_id}/controlled-refine", tags=["Harness"])
+    def controlled_refine_municipal(session_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        return _safe(service.run_controlled_refinement, session_id, body)
+
     @app.get("/api/v1/experience", tags=["Experience"])
     def list_experience(stage: str | None = None) -> dict[str, Any]:
         norm = stage.upper() if stage else None
@@ -384,7 +558,7 @@ def add_harness_routes(app: FastAPI, *, container: Any | None = None) -> Municip
             confirmed_by=str(body.get("confirmed_by") or ""),
             confirmation_note=str(body.get("confirmation_note") or ""),
             verified_task_id=body.get("verified_task_id"),
-            replay_verified=bool(body.get("replay_verified", False)),
+            verification_evidence=body.get("verification_evidence"),
         )
         if rec is None:
             raise HTTPException(409, detail=receipt.reason)
@@ -406,4 +580,13 @@ def add_harness_routes(app: FastAPI, *, container: Any | None = None) -> Municip
     return service
 
 
-__all__ = ["MunicipalApplicationService", "add_harness_routes"]
+__all__ = [
+    "BuiltinGraduallyVariedHydraulicAdapter",
+    "BuiltinIdsSubsetValidatorAdapter",
+    "HighsMilpOptimizerAdapter",
+    "IfcTesterIdsValidatorAdapter",
+    "MunicipalApplicationService",
+    "PySwmmHydraulicAdapter",
+    "add_harness_routes",
+    "build_default_domain_engines",
+]

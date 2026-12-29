@@ -270,28 +270,56 @@ def _visual_blocking_findings(visual_report: dict[str, Any] | None) -> list[dict
     return findings
 
 
+def _visual_is_explicit_pass(visual_report: dict[str, Any] | None) -> tuple[bool, str]:
+    """严格判定视觉报告是否提供了可信、非空且无阻断疑点的通过证据（fail-closed）。"""
+    if not isinstance(visual_report, dict) or not visual_report:
+        return False, "缺少视觉复核报告"
+    if visual_report.get("failure_code"):
+        return False, f"视觉检查失败（failure_code={visual_report.get('failure_code')}）"
+    status = str(visual_report.get("status") or "").strip().lower()
+    if status in {"unavailable", "unknown", "fail", "failed", "blocked", "error", "review_required", ""}:
+        return False, f"视觉报告状态不可接受（status={status or 'missing'}）"
+    if status not in {"pass", "ok", "passed", "observed"}:
+        return False, f"未知视觉状态（status={status}）按 fail-closed 拒绝"
+    if "verification_qa" in visual_report:
+        qa_list = visual_report.get("verification_qa")
+        if not isinstance(qa_list, list) or len(qa_list) == 0:
+            return False, "视觉核验问答列表为空，禁止空答案假通过"
+    if _visual_blocking_findings(visual_report):
+        return False, "视觉报告存在阻断性疑点或未通过问答项"
+    patches = [p for p in (visual_report.get("patches") or []) if isinstance(p, dict) and p.get("path")]
+    if patches:
+        return False, f"视觉报告仍包含 {len(patches)} 项待处理补丁"
+    return True, "ok"
+
+
 def evaluate_cross_modal_agreement_gate(
     validation: dict[str, Any] | None,
     visual_report: dict[str, Any] | None,
     *,
     candidate_sha256: str | None = None,
     requirement_revision: int | None = None,
+    require_visual: bool = True,
 ) -> tuple[bool, GateReceipt]:
-    """跨模态一致性交叉门（确定性几何/规范校核 × 视觉 VLM Critic）。
+    """跨模态一致性交叉门（确定性几何/规范校核 × 视觉 VLM Critic，默认严格 fail-closed）。
 
     - 确定性=FAIL/非executable 且 视觉=PASS/无补丁 → 判 VLM 漏检（False Negative），硬阻断；
-    - 确定性=PASS/executable 且 视觉报告发现阻断性异常或问答 FAIL/UNKNOWN → 降级 REVIEW_REQUIRED（不覆盖确定性 PASS，也不静默忽略）；
-    - 视觉报告不可用（unavailable）且确定性未通过 → BLOCK；确定性通过但视觉未完成 → ALLOW（显式标注 visual_unverified）。
+    - 确定性=PASS/executable 且 视觉报告发现阻断性异常或问答 FAIL/UNKNOWN → 降级 REVIEW_REQUIRED；
+    - 视觉报告缺失、状态为 unavailable/unknown/fail、含 failure_code 或空问答列表：
+      - 当 ``require_visual=True``（默认）→ 严格阻断（BLOCK / REVIEW_REQUIRED），绝不假通过；
+      - 当 ``require_visual=False``（仅显式无视觉预览）→ 仅允许 visual_report 为 None 时放行并标注 visual_unverified；
+        若传入了非空但不合格/unavailable 报告，仍按 fail-closed 拦截。
     """
     det_executable = bool((validation or {}).get("executable", False))
     det_blocking = blocking_issue_identities(validation)
     det_pass = det_executable and len(det_blocking) == 0
 
     vis_status = str((visual_report or {}).get("status") or "").strip().lower() if isinstance(visual_report, dict) else ""
-    vis_unavailable = (not visual_report) or vis_status == "unavailable" or bool((visual_report or {}).get("failure_code"))
+    vis_unavailable = (not visual_report) or vis_status in {"unavailable", "error"} or bool((visual_report or {}).get("failure_code"))
     vis_findings = _visual_blocking_findings(visual_report)
     vis_patches = [p for p in ((visual_report or {}).get("patches") or []) if isinstance(p, dict) and p.get("path")]
-    vis_claims_clean = (not vis_unavailable) and (len(vis_findings) == 0) and (len(vis_patches) == 0) and vis_status not in {"fail", "blocked", "review_required"}
+    vis_explicit_ok, vis_reason = _visual_is_explicit_pass(visual_report)
+    vis_claims_clean = (not vis_unavailable) and (len(vis_findings) == 0) and (len(vis_patches) == 0) and vis_status in {"ok", "pass", "passed", "observed"}
 
     rule_ids = tuple(sorted({str(i.get("rule_id")) for i in _extract_violated_rule_summaries(validation) if i.get("rule_id")}))
 
@@ -319,7 +347,7 @@ def evaluate_cross_modal_agreement_gate(
         )
         return False, _publish_receipt(receipt)
 
-    if (not vis_unavailable) and (vis_findings or vis_status in {"fail", "review_required", "unknown"}):
+    if vis_findings or vis_status in {"fail", "failed", "blocked", "review_required", "unknown"}:
         receipt = GateReceipt(
             gate_id="cross_modal_agreement",
             stage="vision",
@@ -327,7 +355,7 @@ def evaluate_cross_modal_agreement_gate(
             rule_ids=rule_ids,
             candidate_sha256=candidate_sha256,
             requirement_revision=requirement_revision,
-            reason=f"确定性校核已通过，但视觉 Critic 检出 {len(vis_findings)} 项待复核疑点，降级为 REVIEW_REQUIRED。",
+            reason=f"确定性校核已通过，但视觉 Critic 未通过或检出 {len(vis_findings)} 项待复核疑点（{vis_reason}），降级为 REVIEW_REQUIRED。",
             remediation_hint="建议生成冲突 2D 正交剖面复拍或由工程师在 3D 视口核验后确认。",
             metadata={
                 "det_executable": True,
@@ -337,6 +365,36 @@ def evaluate_cross_modal_agreement_gate(
         )
         return False, _publish_receipt(receipt)
 
+    if not vis_explicit_ok:
+        if require_visual or visual_report is not None:
+            receipt = GateReceipt(
+                gate_id="cross_modal_agreement",
+                stage="vision",
+                verdict=GateVerdict.BLOCK if (visual_report is None or "空" in vis_reason) else GateVerdict.REVIEW_REQUIRED,
+                rule_ids=rule_ids,
+                candidate_sha256=candidate_sha256,
+                requirement_revision=requirement_revision,
+                reason=f"跨模态视觉证据不足（{vis_reason}），按 fail-closed 禁止直接放行或宣称完成。",
+                remediation_hint="请运行多视角视觉复核并完成全部封闭式核验问答，或经人工显式审阅未检范围。",
+                metadata={
+                    "det_executable": True,
+                    "visual_verified": False,
+                    "visual_reason": vis_reason,
+                },
+            )
+            return False, _publish_receipt(receipt)
+        receipt = GateReceipt(
+            gate_id="cross_modal_agreement",
+            stage="vision",
+            verdict=GateVerdict.ALLOW,
+            rule_ids=rule_ids,
+            candidate_sha256=candidate_sha256,
+            requirement_revision=requirement_revision,
+            reason="确定性校核已通过（显式无视觉模式，交付前仍须人工确认视觉范围）。",
+            metadata={"det_executable": True, "visual_verified": False},
+        )
+        return True, _publish_receipt(receipt)
+
     receipt = GateReceipt(
         gate_id="cross_modal_agreement",
         stage="vision",
@@ -344,12 +402,8 @@ def evaluate_cross_modal_agreement_gate(
         rule_ids=rule_ids,
         candidate_sha256=candidate_sha256,
         requirement_revision=requirement_revision,
-        reason=(
-            "确定性校核与视觉 Critic 一致通过。"
-            if not vis_unavailable
-            else "确定性校核已通过（视觉检查未运行或不可用，交付前需人工确认视觉范围）。"
-        ),
-        metadata={"det_executable": True, "visual_verified": not vis_unavailable},
+        reason="确定性校核与视觉 Critic 一致通过。",
+        metadata={"det_executable": True, "visual_verified": True},
     )
     return True, _publish_receipt(receipt)
 
@@ -360,6 +414,7 @@ def evaluate_convergence_gate(
     *,
     candidate_sha256: str | None = None,
     requirement_revision: int | None = None,
+    require_visual: bool = True,
 ) -> tuple[bool, GateReceipt]:
     """P0-3 收敛判定门：收敛只能由确定性状态与跨模态门禁联合决定，模型/视觉不得单独判收敛。"""
     ok, cm_receipt = evaluate_cross_modal_agreement_gate(
@@ -367,6 +422,7 @@ def evaluate_convergence_gate(
         visual_report,
         candidate_sha256=candidate_sha256,
         requirement_revision=requirement_revision,
+        require_visual=require_visual,
     )
     if not ok:
         receipt = GateReceipt(
@@ -389,10 +445,176 @@ def evaluate_convergence_gate(
         verdict=GateVerdict.ALLOW,
         candidate_sha256=candidate_sha256,
         requirement_revision=requirement_revision,
-        reason="确定性校验 executable=True 且无未消解阻断项，允许进入收敛态。",
+        reason="确定性校验 executable=True 且跨模态视觉核验通过，允许进入收敛态。",
         metadata=cm_receipt.metadata,
     )
     return True, _publish_receipt(receipt)
+
+
+def evaluate_completion_gate(
+    municipal_state: dict[str, Any] | None,
+    *,
+    mandate: Any | None = None,
+    require_visual: bool = True,
+    require_human_confirmation: bool = False,
+    require_delivery: bool = False,
+) -> tuple[bool, GateReceipt]:
+    """唯一权威任务完成判定门禁（can_claim_success / can_finish）。
+
+    所有停止、完成、交付与导出路径必须经过本函数统一裁决，严禁 fail-open：
+    1. 存在有效 candidate 与 validation，且 executable=True、零 FAIL/UNKNOWN/REVIEW_REQUIRED；
+    2. ExecutionMandate（若传入）与当前 requirement_revision / candidate_sha256 / rule_context_sha256 严格一致；
+    3. pending_lock_resolutions 为空（无论是 conflict_requires_human 还是 pending_reconfirm 均阻断完成）；
+    4. 跨模态视觉一致性门禁通过（require_visual=True 时视觉缺失/unavailable/空问答一律阻断）；
+    5. 如要求人工确认或交付完成，须绑定当前 revision + candidate_sha256 与有效回执。
+    """
+    state = municipal_state if isinstance(municipal_state, dict) else {}
+    req_rev = int(state.get("requirement_revision", 1)) if state else 1
+    cand_sha = str(state.get("candidate_sha256") or "") or None
+    candidate = state.get("candidate")
+    validation = state.get("validation") if isinstance(state.get("validation"), dict) else {}
+
+    if not isinstance(candidate, dict) or not validation:
+        receipt = GateReceipt(
+            gate_id="completion_gate",
+            stage="runtime",
+            verdict=GateVerdict.BLOCK,
+            candidate_sha256=cand_sha,
+            requirement_revision=req_rev,
+            reason="缺少有效候选方案或确定性校核结果，禁止宣称完成。",
+        )
+        return False, _publish_receipt(receipt)
+
+    # 1. ExecutionMandate 一致性检查
+    if mandate is not None and hasattr(mandate, "is_valid_for"):
+        m_ok, m_reason = mandate.is_valid_for(
+            requirement_revision=req_rev,
+            candidate_sha256=cand_sha,
+            rule_context_sha256=validation.get("rule_context_sha256"),
+        )
+        if not m_ok:
+            receipt = GateReceipt(
+                gate_id="completion_gate",
+                stage="locks_approval",
+                verdict=GateVerdict.BLOCK,
+                candidate_sha256=cand_sha,
+                requirement_revision=req_rev,
+                reason=f"授权失配，禁止完成：{m_reason}",
+                metadata={"error_code": "MANDATE_MISMATCH"},
+            )
+            return False, _publish_receipt(receipt)
+
+    # 2. 待续认锁 / 冲突锁检查（pending_reconfirm 与 conflict_requires_human 全部阻断）
+    pending_locks = [
+        item for item in (state.get("pending_lock_resolutions") or []) if isinstance(item, dict)
+    ]
+    if pending_locks:
+        conflict_n = sum(1 for item in pending_locks if item.get("status") == "conflict_requires_human")
+        reconfirm_n = len(pending_locks) - conflict_n
+        receipt = GateReceipt(
+            gate_id="completion_gate",
+            stage="locks_approval",
+            verdict=GateVerdict.REQUIRE_HUMAN,
+            candidate_sha256=cand_sha,
+            requirement_revision=req_rev,
+            reason=(
+                f"存在 {len(pending_locks)} 项未完成复核的需求变更旧锁"
+                f"（冲突 {conflict_n} / 待续认 {reconfirm_n}），人工处理前禁止宣称完成。"
+            ),
+            metadata={
+                "error_code": "PENDING_LOCK_RECONFIRM",
+                "conflict_count": conflict_n,
+                "pending_reconfirm_count": reconfirm_n,
+            },
+        )
+        return False, _publish_receipt(receipt)
+
+    # 3. 确定性 + 跨模态视觉一致性门禁
+    conv_ok, conv_receipt = evaluate_convergence_gate(
+        validation,
+        state.get("visual"),
+        candidate_sha256=cand_sha,
+        requirement_revision=req_rev,
+        require_visual=require_visual,
+    )
+    if not conv_ok:
+        receipt = GateReceipt(
+            gate_id="completion_gate",
+            stage=conv_receipt.stage,
+            verdict=conv_receipt.verdict,
+            rule_ids=conv_receipt.rule_ids,
+            candidate_sha256=cand_sha,
+            requirement_revision=req_rev,
+            reason=conv_receipt.reason,
+            remediation_hint=conv_receipt.remediation_hint,
+            actionable_diagnostics=conv_receipt.actionable_diagnostics,
+            metadata={"delegated_gate": conv_receipt.gate_id, **conv_receipt.metadata},
+        )
+        return False, _publish_receipt(receipt)
+
+    # 4. 人工确认检查（交付/导出等场景必检）
+    confirmation = state.get("confirmation") if isinstance(state.get("confirmation"), dict) else None
+    confirmed_current = bool(
+        confirmation
+        and confirmation.get("revision") == state.get("revision")
+        and confirmation.get("candidate_sha256") == state.get("candidate_sha256")
+    )
+    if require_human_confirmation and not confirmed_current:
+        receipt = GateReceipt(
+            gate_id="completion_gate",
+            stage="locks_approval",
+            verdict=GateVerdict.REQUIRE_HUMAN,
+            candidate_sha256=cand_sha,
+            requirement_revision=req_rev,
+            reason="当前修订版尚未完成人工审阅确认并绑定 review_token，禁止交付完成。",
+            metadata={"error_code": "HUMAN_CONFIRMATION_REQUIRED"},
+        )
+        return False, _publish_receipt(receipt)
+
+    # 5. 宿主交付状态检查（端到端交付完成场景必检）
+    if require_delivery:
+        delivery = state.get("delivery") if isinstance(state.get("delivery"), dict) else {}
+        if delivery.get("status") != "completed" or not delivery.get("receipt"):
+            receipt = GateReceipt(
+                gate_id="completion_gate",
+                stage="delivery",
+                verdict=GateVerdict.BLOCK,
+                candidate_sha256=cand_sha,
+                requirement_revision=req_rev,
+                reason=f"交付未完成（status={delivery.get('status') or 'none'}）或缺少宿主回执，禁止宣称交付成功。",
+                metadata={"error_code": "DELIVERY_INCOMPLETE"},
+            )
+            return False, _publish_receipt(receipt)
+
+    receipt = GateReceipt(
+        gate_id="completion_gate",
+        stage="runtime",
+        verdict=GateVerdict.ALLOW,
+        candidate_sha256=cand_sha,
+        requirement_revision=req_rev,
+        reason="确定性校核、授权绑定、旧锁复核与跨模态视觉证据全部通过，允许完成。",
+        metadata={"confirmed": confirmed_current, "visual_verified": bool(conv_receipt.metadata.get("visual_verified"))},
+    )
+    return True, _publish_receipt(receipt)
+
+
+def can_claim_success(
+    municipal_state: dict[str, Any] | None,
+    *,
+    mandate: Any | None = None,
+    require_visual: bool = True,
+    require_human_confirmation: bool = False,
+    require_delivery: bool = False,
+) -> bool:
+    """统一布尔便捷入口：封装 evaluate_completion_gate。"""
+    ok, _ = evaluate_completion_gate(
+        municipal_state,
+        mandate=mandate,
+        require_visual=require_visual,
+        require_human_confirmation=require_human_confirmation,
+        require_delivery=require_delivery,
+    )
+    return ok
 
 
 def evaluate_stop_gate_policy(
@@ -780,17 +1002,22 @@ def build_gate_status_rail(
     if state.get("degradation_rollback"):
         solver_summary += " · 曾触发防退化回滚"
 
-    # 3. 视觉交叉门
+    # 3. 视觉交叉门（严禁假绿灯：仅明确 pass/ok 且无阻断发现、非空 QA 才亮绿灯）
     vis_findings = _visual_blocking_findings(visual)
+    vis_explicit_ok, vis_err_reason = _visual_is_explicit_pass(visual)
+    vis_raw_status = str(visual.get("status") or "").strip().lower() if isinstance(visual, dict) else ""
     if not visual:
         vision_status = "idle"
         vision_summary = "未运行视觉复核"
-    elif visual.get("status") == "unavailable" or visual.get("failure_code"):
+    elif vis_raw_status in {"unavailable", "unknown", "error"} or visual.get("failure_code"):
         vision_status = "unknown"
-        vision_summary = f"视觉不可用（{visual.get('failure_code') or 'unavailable'}）"
-    elif vis_findings:
+        vision_summary = f"视觉不可用/未知（{visual.get('failure_code') or vis_raw_status or 'unavailable'}）"
+    elif vis_raw_status in {"fail", "failed", "blocked"}:
+        vision_status = "fail"
+        vision_summary = f"视觉核验失败（{len(vis_findings)} 项异常）"
+    elif vis_findings or vis_raw_status == "review_required" or not vis_explicit_ok:
         vision_status = "review_required" if validation.get("executable") else "fail"
-        vision_summary = f"检出 {len(vis_findings)} 项视觉疑点"
+        vision_summary = vis_err_reason if not vis_findings else f"检出 {len(vis_findings)} 项视觉疑点"
     else:
         vision_status = "pass"
         vision_summary = "多视角复核通过"

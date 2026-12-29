@@ -36,7 +36,11 @@ def _event_field(ev: Any, key: str, default: Any = None) -> Any:
     return getattr(ev, key, default)
 
 
-def _extract_viewpoints(municipal_state: dict[str, Any] | None) -> list[dict[str, Any]]:
+def _extract_viewpoints(
+    municipal_state: dict[str, Any] | None,
+    *,
+    nbv_resolver: Any | None = None,
+) -> list[dict[str, Any]]:
     """从市政状态提取 BCF 式视点书签（冲突对象、NBV 冲突焦点与净距指标），供 3D 视口一键飞镜。"""
     if not isinstance(municipal_state, dict):
         return []
@@ -80,16 +84,15 @@ def _extract_viewpoints(municipal_state: dict[str, Any] | None) -> list[dict[str
                     ]
                     break
         nbv = None
-        try:
-            from openbimagent.vision.municipal import compute_clash_normal_nbv
-
-            seg_target = next((oid for oid in object_ids if oid in segs_by_id), None)
-            if seg_target:
-                nbv = compute_clash_normal_nbv(candidate, segment_id=seg_target)
-                if isinstance(nbv, dict) and isinstance(nbv.get("focus_center_m"), (list, tuple)):
-                    focus = [float(v) for v in nbv["focus_center_m"]]
-        except Exception:
-            nbv = None
+        if callable(nbv_resolver):
+            try:
+                seg_target = next((oid for oid in object_ids if oid in segs_by_id), None)
+                if seg_target:
+                    nbv = nbv_resolver(candidate, segment_id=seg_target)
+                    if isinstance(nbv, dict) and isinstance(nbv.get("focus_center_m"), (list, tuple)):
+                        focus = [float(v) for v in nbv["focus_center_m"]]
+            except Exception:
+                nbv = None
         viewpoints.append(
             {
                 "viewpoint_id": f"vp-{idx + 1}-{issue.get('rule_id') or 'issue'}",
@@ -145,6 +148,8 @@ def project_run(
     active_run: dict[str, Any] | None = None,
     approvals: list[dict[str, Any]] | None = None,
     questions: list[dict[str, Any]] | None = None,
+    nbv_resolver: Any | None = None,
+    read_errors: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """纯函数投影：把事件流 + 状态编译为统一前端视图模型（实时与回放完全一致）。"""
     gate_receipts: list[dict[str, Any]] = []
@@ -384,6 +389,17 @@ def project_run(
                 )
     pinned_actions.extend(pinned_rollbacks[-3:])
     pinned_actions.extend(pinned_errors[-3:])
+    normalized_read_errors = [dict(err) for err in (read_errors or []) if isinstance(err, dict)]
+    for idx_err, r_err in enumerate(normalized_read_errors):
+        pinned_actions.append(
+            {
+                "id": f"read-error-{idx_err}-{r_err.get('source', 'projection')}",
+                "kind": "error",
+                "title": f"状态读取失败 · {r_err.get('source', 'unknown')}（UNKNOWN）",
+                "detail": str(r_err.get("error") or "未知读取异常"),
+                "raw": r_err,
+            }
+        )
 
     validation = (municipal_state or {}).get("validation") if isinstance(municipal_state, dict) else {}
     blocking = blocking_issue_identities(validation) if isinstance(validation, dict) and validation else {}
@@ -392,7 +408,10 @@ def project_run(
 
     status = "idle"
     blocking_reason: str | None = None
-    if isinstance(active_run, dict):
+    if normalized_read_errors:
+        status = "unknown"
+        blocking_reason = f"存在 {len(normalized_read_errors)} 项状态源读取失败，请勿当作空闲或成功态"
+    elif isinstance(active_run, dict):
         status = str(active_run.get("status") or ("running" if active_run.get("active") else "idle"))
         if active_run.get("error"):
             blocking_reason = str(active_run["error"])
@@ -401,8 +420,8 @@ def project_run(
     if not blocking_reason and pinned_actions:
         blocking_reason = str(pinned_actions[0].get("title") or "")
 
-    stage = "idle"
-    if isinstance(municipal_state, dict):
+    stage = "unknown" if normalized_read_errors else "idle"
+    if not normalized_read_errors and isinstance(municipal_state, dict):
         delivery = municipal_state.get("delivery") or {}
         if delivery.get("status") in {"completed", "partial"}:
             stage = "delivered"
@@ -453,8 +472,10 @@ def project_run(
             "locks_count": len((municipal_state or {}).get("locks") or []) if isinstance(municipal_state, dict) else 0,
             "degradation_rollback": bool((municipal_state or {}).get("degradation_rollback", False)),
             "diffs": _candidate_diff_from_history(municipal_state),
-            "viewpoints": _extract_viewpoints(municipal_state),
+            "viewpoints": _extract_viewpoints(municipal_state, nbv_resolver=nbv_resolver),
         },
+        "degraded": bool(normalized_read_errors),
+        "read_errors": normalized_read_errors,
         "ir_updated_seq": ir_updated_seq,
         "last_event_id": last_event_id,
         "event_count": len(events or []),

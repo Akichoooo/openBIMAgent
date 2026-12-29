@@ -221,21 +221,24 @@ def run_dynamic_hydraulic_verification(
         except Exception:
             engine_name = "builtin_gradually_varied_hydraulic"
 
-    # 多管径逐步变流 + 下游顶托回水深度递推（沿反拓扑序传播水面线）
+    # 多管径逐步变流 + 下游顶托回水深度递推（严格按字典序拓扑与反拓扑序传播，与输入列表顺序完全无关）
     g = nx.DiGraph()
-    for s in segments:
+    for n in sorted(nodes, key=lambda x: str(x["node_id"])):
+        g.add_node(str(n["node_id"]))
+    for s in sorted(segments, key=lambda x: str(x["segment_id"])):
         g.add_edge(str(s["start_node_id"]), str(s["end_node_id"]), segment_id=str(s["segment_id"]))
     try:
-        topo_nodes = list(nx.topological_sort(g))
+        topo_nodes = list(nx.lexicographical_topological_sort(g))
     except nx.NetworkXUnfeasible:
-        topo_nodes = [str(n["node_id"]) for n in nodes]
+        topo_nodes = sorted(str(n["node_id"]) for n in nodes)
+    topo_rank = {nid: idx for idx, nid in enumerate(topo_nodes)}
 
-    # 累计汇流流量
+    # 累计汇流流量（严格按正向拓扑序，不依赖输入 segments 顺序）
     node_flow: dict[str, float] = {}
     for nid in topo_nodes:
-        in_edges = list(g.in_edges(nid, data=True))
+        in_edges = sorted(g.in_edges(nid, data=True), key=lambda e: str(e[2].get("segment_id") or ""))
         if not in_edges:
-            out_edges = list(g.out_edges(nid, data=True))
+            out_edges = sorted(g.out_edges(nid, data=True), key=lambda e: str(e[2].get("segment_id") or ""))
             seed_q = default_flow_m3_s
             if segment_flows_m3_s and out_edges:
                 first_sid = out_edges[0][2]["segment_id"]
@@ -248,12 +251,30 @@ def run_dynamic_hydraulic_verification(
                 for u, _, d in in_edges
             )
 
-    # 反拓扑序回水水面线标高（HGL）
+    # 严格按真实反拓扑序（下游节点 -> 上游入边管段）递推回水水面线标高（HGL）
+    incoming_segs_by_node: dict[str, list[dict[str, Any]]] = {}
+    for s in sorted(segments, key=lambda x: str(x["segment_id"])):
+        incoming_segs_by_node.setdefault(str(s["end_node_id"]), []).append(s)
+
     node_hgl: dict[str, float] = {}
     checks: list[SegmentHydraulicCheck] = []
     flooded_nodes: list[str] = []
+    processed_sids: set[str] = set()
 
-    for s in reversed(segments):
+    ordered_reverse_segs: list[dict[str, Any]] = []
+    for v_id in reversed(topo_nodes):
+        for s in incoming_segs_by_node.get(v_id, ()):
+            sid = str(s["segment_id"])
+            if sid not in processed_sids:
+                processed_sids.add(sid)
+                ordered_reverse_segs.append(s)
+    for s in sorted(segments, key=lambda x: str(x["segment_id"])):
+        sid = str(s["segment_id"])
+        if sid not in processed_sids:
+            processed_sids.add(sid)
+            ordered_reverse_segs.append(s)
+
+    for s in ordered_reverse_segs:
         sid = str(s["segment_id"])
         u_id, v_id = str(s["start_node_id"]), str(s["end_node_id"])
         u, v = nodes_by_id[u_id], nodes_by_id[v_id]
@@ -306,7 +327,14 @@ def run_dynamic_hydraulic_verification(
             )
         )
 
-    checks.reverse()
+    seg_lookup = {str(s["segment_id"]): s for s in segments}
+    checks.sort(
+        key=lambda c: (
+            topo_rank.get(str(seg_lookup[c.segment_id]["start_node_id"]), 10**9),
+            topo_rank.get(str(seg_lookup[c.segment_id]["end_node_id"]), 10**9),
+            c.segment_id,
+        )
+    )
     all_ok = (len(flooded_nodes) == 0) and (swmm_flooding <= 1e-6) and all(c.status == "pass" for c in checks)
     return DynamicHydraulicReport(
         engine=engine_name,

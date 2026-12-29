@@ -1,12 +1,4 @@
-"""应用组合根（AppContainer Composition Root）——消除进程级隐式可变全局单例。
-
-遵循依赖注入（DI）与六边形架构原则：
-- 所有核心组件（存储仓储、运行注册表、工作台存储、经验服务、副作用账本、
-  8+5 多态门禁链、策略引擎、方言注册表、领域引擎注册表、工具注册表、应用服务）
-  均由 `AppContainer.create(...)` 显式构造并按依赖顺序装配；
-- 支持一键切换持久化后端（`storage_backend="file"` 或 `"sqlite"`），并保证不同容器实例
-  之间 100% 物理与内存隔离（适用于多租户、多会话并发与并行单测）。
-"""
+"""应用组合根（AppContainer Composition Root）——位于顶层 server/municipal 包，保持全仓库严格零环 DAG。"""
 
 from __future__ import annotations
 
@@ -17,7 +9,6 @@ from typing import Any, Literal
 from openbimagent.harness.experience import ExperienceService
 from openbimagent.harness.gate_chain import GateChain
 from openbimagent.harness.policy import IntentReceiptLedger, PolicyEngine
-from openbimagent.harness.service import MunicipalApplicationService
 from openbimagent.harness.storage import (
     EventLogRepository,
     FileJsonKeyValueRepository,
@@ -27,7 +18,17 @@ from openbimagent.harness.storage import (
 )
 from openbimagent.harness.tool_handlers import ToolHandlerRegistry
 from openbimagent.ports.domain_engines import DomainEngineRegistry
+from openbimagent.providers import dialects as _dialects_bootstrap  # noqa: F401
 from openbimagent.providers.dialect_adapters import DialectRegistry
+from openbimagent.server.municipal.service import (
+    BuiltinGraduallyVariedHydraulicAdapter,
+    BuiltinIdsSubsetValidatorAdapter,
+    HighsMilpOptimizerAdapter,
+    IfcTesterIdsValidatorAdapter,
+    MunicipalApplicationService,
+    PySwmmHydraulicAdapter,
+    build_default_domain_engines,
+)
 from openbimagent.server.paths import _sessions_dir
 from openbimagent.server.runs_pkg.run_registry import RunStateRegistry
 
@@ -70,12 +71,6 @@ class AppContainer:
         experience_service: ExperienceService | None = None,
         intent_ledger: IntentReceiptLedger | None = None,
     ) -> "AppContainer":
-        """构造完整隔离的 AppContainer。
-
-        - ``use_dynamic_sessions_dir=True`` 用于正式 FastAPI 挂载，保留对测试期间动态修改
-          ``OPENBIMAGENT_SESSIONS_DIR`` 环境变量的兼容解析；
-        - ``sessions_dir=<Path>`` 用于显式隔离容器（支持 ``file`` 或 ``sqlite`` 存储后端）。
-        """
         from openbimagent.server.municipal_workflow import MunicipalWorkflowStore
 
         resolved_sessions = Path(sessions_dir) if sessions_dir is not None else _sessions_dir()
@@ -94,7 +89,7 @@ class AppContainer:
         eff_gate_chain = gate_chain or GateChain.default_municipal_chain()
         eff_policy_engine = policy_engine or PolicyEngine()
         eff_dialect_registry = dialect_registry or DialectRegistry.default()
-        eff_domain_engines = domain_engines or DomainEngineRegistry.default()
+        eff_domain_engines = domain_engines or build_default_domain_engines()
         eff_tool_registry = tool_registry or ToolHandlerRegistry()
 
         if workflow_store is None:
@@ -141,4 +136,12 @@ class AppContainer:
         )
 
 
-__all__ = ["AppContainer"]
+__all__ = [
+    "AppContainer",
+    "BuiltinGraduallyVariedHydraulicAdapter",
+    "BuiltinIdsSubsetValidatorAdapter",
+    "HighsMilpOptimizerAdapter",
+    "IfcTesterIdsValidatorAdapter",
+    "PySwmmHydraulicAdapter",
+    "build_default_domain_engines",
+]

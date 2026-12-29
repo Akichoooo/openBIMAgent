@@ -234,25 +234,32 @@ def reject_pending_for_session(session_id: str, *, actor: str = "system:stop") -
     return woken
 
 
+def list_pending_approvals(session_id: str | None = None) -> list[dict[str, Any]]:
+    """返回当前待决审批票据列表（可选按 session_id 过滤，供 API 与 RunProjection 复用）。"""
+    safe = "".join(c for c in session_id if c.isalnum() or c in "-_") if session_id else None
+    with _lock:
+        return [
+            {
+                "id": t["id"],
+                "session_id": t["session_id"],
+                "operation": t["operation"],
+                "params": t["params"],
+                "requested_at": t["requested_at"],
+                "waiting_s": round(time.monotonic() - t["_mono"], 1),
+                "expired": bool(t.get("expired")),
+            }
+            for t in _pending.values()
+            if not safe or t.get("session_id") == safe
+        ]
+
+
 def add_approvals(app: FastAPI) -> None:
     """注册审批中心端点（由 build_m2_readonly_app 调用）。"""
     _load_pending()
 
     @app.get("/api/v1/approvals", summary="待决审批票据列表（前端轮询；expired=重启遗留，可显式作废）", tags=["Workbench"])
     async def list_approvals() -> dict:
-        with _lock:
-            items = [
-                {
-                    "id": t["id"],
-                    "session_id": t["session_id"],
-                    "operation": t["operation"],
-                    "params": t["params"],
-                    "requested_at": t["requested_at"],
-                    "waiting_s": round(time.monotonic() - t["_mono"], 1),
-                    "expired": bool(t.get("expired")),
-                }
-                for t in _pending.values()
-            ]
+        items = list_pending_approvals()
         return {"status": "success", "items": items, "count": len(items)}
 
     @app.post("/api/v1/approvals/{ticket_id}/decide", summary="审批决策（approved/rejected；写决策回执；expired 票据 410）", tags=["Workbench"])

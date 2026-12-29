@@ -502,9 +502,32 @@ class RunContext:
         reason: str = "resume",
         requirement_revision: int | None = None,
         candidate_sha256: str | None = None,
+        reauthorization_token: str | None = None,
+        authorized_by: str | None = None,
     ) -> RunAttempt:
-        """H-3：重试/恢复产生新 Attempt，保留历史，不覆写旧 Attempt。"""
+        """H-3 + P0-7：重试/恢复产生新 Attempt，保留历史，不覆写旧 Attempt。
+
+        重要安全边界：新 Attempt 不等于新授权！若尝试改绑 ``requirement_revision`` 或
+        已锁定的 ``candidate_sha256``，必须提供非空的人工重新授权凭证
+        （``reauthorization_token`` + ``authorized_by``），否则 fail-closed 拒绝。
+        """
         with self._lock:
+            req_changed = (
+                requirement_revision is not None
+                and int(requirement_revision) != int(self.mandate.requirement_revision)
+            )
+            cand_changed = (
+                candidate_sha256 is not None
+                and self.mandate.candidate_sha256 is not None
+                and str(candidate_sha256) != str(self.mandate.candidate_sha256)
+            )
+            if (req_changed or cand_changed) and (
+                not str(reauthorization_token or "").strip() or not str(authorized_by or "").strip()
+            ):
+                raise PermissionError(
+                    "新 Attempt 不得在缺少人工重新授权凭证（reauthorization_token + authorized_by）"
+                    "的情况下改绑 requirement_revision 或 candidate_sha256（P0-7/H-8）。"
+                )
             prev = self.attempt
             next_index = len(self.attempts_history) + 1
             new_attempt = RunAttempt(
@@ -519,7 +542,7 @@ class RunContext:
                 update={
                     "mandate_id": f"mnd-{uuid4().hex[:12]}",
                     "attempt_id": new_attempt.attempt_id,
-                    "requirement_revision": requirement_revision
+                    "requirement_revision": int(requirement_revision)
                     if requirement_revision is not None
                     else self.mandate.requirement_revision,
                     "candidate_sha256": candidate_sha256

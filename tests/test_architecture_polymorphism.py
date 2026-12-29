@@ -19,7 +19,6 @@ from typing import Any
 
 import pytest
 
-from openbimagent.harness.container import AppContainer
 from openbimagent.harness.gate_chain import Gate, GateChain, GateEvaluationContext
 from openbimagent.harness.gates import GateReceipt, GateVerdict
 from openbimagent.harness.policy import PolicyEngine
@@ -36,6 +35,7 @@ from openbimagent.harness.tool_handlers import FunctionToolHandler, ToolHandlerC
 from openbimagent.ports.domain_engines import DomainEngineRegistry, GlobalOptimizerPort, HydraulicEnginePort
 from openbimagent.providers import dialects
 from openbimagent.providers.dialect_adapters import DialectAdapter, DialectChatRequest, DialectRegistry
+from openbimagent.server.municipal.container import AppContainer
 from openbimagent.server.municipal_workflow import MunicipalWorkflowStore
 
 
@@ -392,3 +392,159 @@ def test_facade_reexports_backward_compatibility() -> None:
 
     for attr in ("compute_engineering_cost", "_sandbox_progress_key", "_MATERIAL_WEIGHTS"):
         assert hasattr(candidate, attr), f"candidate 缺少兼容导出 {attr}"
+
+
+# ---------- 10. 审查反例全量回归：ToolGateway 超时/offline、Attempt 授权、多 Agent 强制门禁、Projection 报错 ----------
+
+
+def test_tool_gateway_nonblocking_timeout_and_offline_contextvars() -> None:
+    import time
+    from openbimagent.harness.policy import ToolGateway
+    from openbimagent.harness.spec import assert_online_provider_allowed, offline_engine_scope
+
+    # 反例 1：50ms 超时必须在 ~150ms 内返回，不得卡死等待 450ms 的慢线程；且触发 cancel_event 与 late_receipt
+    worker_cancelled = {"seen": False}
+    worker_done = {"done": False}
+
+    def slow_tool(_args: dict[str, Any], *, cancel_event: Any = None) -> dict[str, Any]:
+        time.sleep(0.35)
+        if cancel_event is not None and cancel_event.is_set():
+            worker_cancelled["seen"] = True
+        worker_done["done"] = True
+        return {"ok": True}
+
+    gw = ToolGateway()
+    gw.register("slow_host", slow_tool, timeout_s=0.05, writes_host=True)
+    t0 = time.perf_counter()
+    res = gw.invoke("slow_host", {})
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert res.status == "timeout"
+    assert elapsed_ms < 220.0, f"ToolGateway 超时阻塞主线程过久: {elapsed_ms:.1f}ms"
+    assert res.ui_view.get("cancel_signaled") is True
+    assert res.ui_view.get("side_effect_unconfirmed") is True
+
+    # 等待慢线程收尾，确认记录了 late_receipt 审计对账条目
+    time.sleep(0.40)
+    assert worker_done["done"] is True
+    assert worker_cancelled["seen"] is True
+    assert any(entry.get("status") == "late_receipt" and entry.get("reconcile_required") is True for entry in gw.audit_entries())
+
+    # 反例 2：engine=offline 下经 ToolGateway 工作线程调用 Provider 守卫必须被阻断（contextvars 必须透传）
+    spec = RunSpec(session_id="s-gw-off", engine="offline")
+    ctx = RunContext.create(spec)
+    gw_off = ToolGateway(run_context=ctx)
+    gw_off.register("call_provider", lambda _a: (assert_online_provider_allowed("gw_worker"), {"ok": True})[1])
+    with offline_engine_scope(True), run_context_scope(ctx):
+        off_res = gw_off.invoke("call_provider", {})
+    assert off_res.status == "error"
+    assert "engine=offline" in off_res.llm_view
+
+
+def test_start_new_attempt_blocks_unauthorized_rebinding() -> None:
+    spec = RunSpec(session_id="s-att", requirement_revision=1)
+    ctx = RunContext.create(spec, candidate_sha256="a" * 64)
+
+    # 同修订同候选恢复重试正常允许
+    att2 = ctx.start_new_attempt(reason="transient_retry")
+    assert att2.attempt_index == 2
+
+    # 改绑 requirement_revision 或 candidate_sha256 缺少人工重新授权凭证必须拒绝
+    with pytest.raises(PermissionError, match="人工重新授权凭证"):
+        ctx.start_new_attempt(reason="sneaky_rebind", requirement_revision=2)
+    with pytest.raises(PermissionError, match="人工重新授权凭证"):
+        ctx.start_new_attempt(reason="sneaky_hash", candidate_sha256="b" * 64)
+
+    # 提供明确人工重新授权凭证后允许
+    att3 = ctx.start_new_attempt(
+        reason="human_approved_change",
+        requirement_revision=2,
+        candidate_sha256="b" * 64,
+        reauthorization_token="rev-token-xyz",
+        authorized_by="engineer-lead",
+    )
+    assert att3.attempt_index == 3
+    assert ctx.mandate.requirement_revision == 2
+    assert ctx.mandate.candidate_sha256 == "b" * 64
+
+
+def test_agent_loop_mandate_gateway_usage_and_parent_cancel(tmp_path: Path) -> None:
+    import threading
+    from openbimagent.core.loop import AgentLoop
+    from openbimagent.harness.policy import ToolGateway
+    from openbimagent.session.store import SessionStore
+
+    spec = RunSpec(session_id="s-loop-mnd", engine="model")
+    parent_ctx = RunContext.create(spec, can_write_host=True)
+    child_mandate = parent_ctx.mandate.narrow(allowed_tools=("read",), for_subagent=True)
+    gw = ToolGateway(run_context=parent_ctx)
+    sess = SessionStore(tmp_path / "child.jsonl")
+
+    # 模拟模型尝试在子 Agent 内调用被禁止的 write / deliver 工具，并回传真实 token usage
+    turn = {"n": 0}
+
+    def fake_chat(**_kw: Any) -> dict[str, Any]:
+        turn["n"] += 1
+        if turn["n"] == 1:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "tc-1",
+                                    "type": "function",
+                                    "function": {"name": "write", "arguments": '{"path":"evil.txt","content":"x"}'},
+                                }
+                            ],
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 80, "completion_tokens": 25},
+            }
+        return {
+            "choices": [{"message": {"role": "assistant", "content": "read-only summary"}}],
+            "usage": {"prompt_tokens": 40, "completion_tokens": 15},
+        }
+
+    loop = AgentLoop(
+        ["read", "write"],
+        sess,
+        chat_fn=fake_chat,
+        approval_callback=lambda _n, _a: True,
+        workdir=tmp_path,
+        depth=1,
+        tool_gateway=gw,
+        mandate=child_mandate,
+    )
+    out = loop.run("尝试越权写文件")
+    assert out == "read-only summary"
+    assert not (tmp_path / "evil.txt").exists()
+    assert loop.token_usage_totals["prompt_tokens"] == 120
+    assert loop.token_usage_totals["completion_tokens"] == 40
+
+    # 验证父级取消信号立即中止循环
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+    loop2 = AgentLoop(["read"], SessionStore(tmp_path / "child2.jsonl"), chat_fn=fake_chat, depth=1, mandate=child_mandate)
+    loop2.run("已取消任务", cancel_event=cancel_ev)
+    assert loop2.last_terminal_status == "cancelled"
+
+
+def test_projection_surfaces_read_errors_as_unknown_not_idle(tmp_path: Path) -> None:
+    class BrokenWorkflowStore:
+        def get(self, _sid: str) -> Any:
+            raise OSError("disk I/O failure")
+
+    container = AppContainer.create(
+        sessions_dir=tmp_path / "broken_app",
+        workflow_store=BrokenWorkflowStore(),
+    )
+    proj = container.municipal_service.get_projection("sess-broken")
+    assert proj["degraded"] is True
+    assert proj["stage"] == "unknown"
+    assert proj["status"] == "unknown"
+    assert any(e["source"] == "municipal_state" for e in proj["read_errors"])
+    assert any(a["kind"] == "error" for a in proj["pinned_actions"])
+

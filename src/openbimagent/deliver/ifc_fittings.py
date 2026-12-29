@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import importlib.util
 import math
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
@@ -199,7 +200,8 @@ def build_full_municipal_ifc4x3(
             port_connections += 1
         created_pipes.append(sid)
 
-    # 3. 自动识别并构造管件实体（IfcPipeFitting：BEND 弯头 / JUNCTION 三通 / TRANSITION 异径管）
+    # 3. 自动识别并构造管件实体（IfcPipeFitting：BEND 弯头 / JUNCTION 三通 / TRANSITION 异径管），并接入端口拓扑
+    fitting_port_connections = 0
     for nid, n in nodes_by_id.items():
         inc = in_segs.get(nid) or []
         outc = out_segs.get(nid) or []
@@ -233,6 +235,36 @@ def build_full_municipal_ifc4x3(
             fitting.Representation = _extrude_solid_cylinder(model, body_ctx, radius_m=max_od_m * 0.65, depth_m=max_od_m * 1.2)
             ifcopenshell.api.spatial.assign_container(model, products=[fitting], relating_structure=site)
             ifcopenshell.api.system.assign_system(model, products=[fitting], system=system)
+            # 管件端口拓扑接入：为每条入/出管段在管件上挂接 IfcDistributionPort 并通过 IfcRelConnectsPorts 连接检查井端口
+            fit_ports: list[Any] = []
+            node_fit_ports: list[Any] = []
+            for p_idx, (direction, seg_ref) in enumerate(
+                [*(("SINK", s) for s in inc), *(("SOURCE", s) for s in outc)], start=1
+            ):
+                p_fit = model.create_entity(
+                    "IfcDistributionPort",
+                    GlobalId=ifcopenshell.guid.new(),
+                    Name=f"{fid}_P{p_idx}_{seg_ref['segment_id']}",
+                    FlowDirection=direction,
+                )
+                p_chamber = model.create_entity(
+                    "IfcDistributionPort",
+                    GlobalId=ifcopenshell.guid.new(),
+                    Name=f"{nid}_FIT_{fid}_P{p_idx}",
+                    FlowDirection="SOURCE" if direction == "SINK" else "SINK",
+                )
+                fit_ports.append(p_fit)
+                node_fit_ports.append(p_chamber)
+                model.create_entity(
+                    "IfcRelConnectsPorts",
+                    GlobalId=ifcopenshell.guid.new(),
+                    RelatingPort=p_fit,
+                    RelatedPort=p_chamber,
+                )
+                port_connections += 1
+                fitting_port_connections += 1
+            model.create_entity("IfcRelNests", GlobalId=ifcopenshell.guid.new(), RelatingObject=fitting, RelatedObjects=fit_ports)
+            model.create_entity("IfcRelNests", GlobalId=ifcopenshell.guid.new(), RelatingObject=node_entities[nid], RelatedObjects=node_fit_ports)
             created_fittings.append(fid)
 
     output_path = Path(output_path)
@@ -261,6 +293,7 @@ def build_full_municipal_ifc4x3(
         "pipes": created_pipes,
         "fittings": created_fittings,
         "port_connections": port_connections,
+        "fitting_port_connections": fitting_port_connections,
         "schema_valid": len(schema_issues) == 0,
         "schema_issue_count": len(schema_issues),
         "geometry_readback_meshed": meshed_counts,
@@ -272,8 +305,121 @@ def build_full_municipal_ifc4x3(
     }
 
 
+def _xml_local(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+
+def _find_children(elem: ET.Element, local_name: str) -> list[ET.Element]:
+    return [c for c in list(elem) if _xml_local(c.tag) == local_name]
+
+
+def _simple_value(elem: ET.Element | None) -> str | None:
+    if elem is None:
+        return None
+    for child in list(elem):
+        if _xml_local(child.tag) == "simpleValue" and child.text and child.text.strip():
+            return child.text.strip()
+    return (elem.text or "").strip() or None
+
+
+def _entity_matches_ifc(ifc_file: ifcopenshell.file, entity_elem: ET.Element) -> list[Any]:
+    name_el = next(iter(_find_children(entity_elem, "name")), None)
+    predef_el = next(iter(_find_children(entity_elem, "predefinedType")), None)
+    cls_name = _simple_value(name_el)
+    if not cls_name:
+        return []
+    # IFC class names in IDS are uppercase (e.g. IFCPIPESEGMENT); normalize case-insensitively
+    matched: list[Any] = []
+    target_upper = cls_name.upper()
+    for ent in ifc_file.by_type("IfcObject"):
+        if ent.is_a().upper() != target_upper:
+            continue
+        req_predef = _simple_value(predef_el)
+        if req_predef:
+            actual_predef = str(getattr(ent, "PredefinedType", "") or "").upper()
+            if actual_predef != req_predef.upper():
+                continue
+        matched.append(ent)
+    return matched
+
+
+def _evaluate_builtin_ids_xml(ifc_file: ifcopenshell.file, ids_path: Path) -> tuple[bool, list[dict[str, Any]], str | None]:
+    """真实解析 IDS 1.0 XML 规范并逐条验证 entity/predefinedType/property，空壳 <ids/> 一律判 False。"""
+    if not ids_path.is_file():
+        return False, [], f"IDS 文件不存在：{ids_path}"
+    try:
+        root = ET.parse(str(ids_path)).getroot()
+    except ET.ParseError as exc:
+        return False, [], f"IDS XML 格式错误：{exc}"
+    if _xml_local(root.tag) != "ids":
+        return False, [], f"IDS 根节点必须为 <ids>，实际为 <{_xml_local(root.tag)}>"
+
+    specs_container = next(iter(_find_children(root, "specifications")), None)
+    spec_elems = _find_children(specs_container, "specification") if specs_container is not None else []
+    if not spec_elems:
+        return False, [], "IDS 文件缺少有效的 <specification> 规则定义（空壳 <ids/> 禁止通过）。"
+
+    import ifcopenshell.util.element as ifc_elem_util
+
+    results: list[dict[str, Any]] = []
+    for idx, spec_el in enumerate(spec_elems, start=1):
+        spec_name = spec_el.attrib.get("name") or f"specification-{idx}"
+        app_el = next(iter(_find_children(spec_el, "applicability")), None)
+        req_el = next(iter(_find_children(spec_el, "requirements")), None)
+        if app_el is None or len(list(app_el)) == 0:
+            results.append({"name": spec_name, "status": False, "reason": "specification 缺少 applicability 约束"})
+            continue
+        if req_el is None or len(list(req_el)) == 0:
+            results.append({"name": spec_name, "status": False, "reason": "specification 缺少 requirements 约束"})
+            continue
+
+        app_entities = _find_children(app_el, "entity")
+        applicable: list[Any] = []
+        for ent_el in app_entities:
+            applicable.extend(_entity_matches_ifc(ifc_file, ent_el))
+        if app_entities and not applicable:
+            results.append({"name": spec_name, "status": False, "reason": "IFC 中未找到任何满足 applicability 的实体"})
+            continue
+
+        spec_ok = True
+        fail_reason = ""
+        # 校验 requirements 中的 entity / property 要求
+        for req_ent in _find_children(req_el, "entity"):
+            req_predef = _simple_value(next(iter(_find_children(req_ent, "predefinedType")), None))
+            req_cls = _simple_value(next(iter(_find_children(req_ent, "name")), None))
+            for ent in applicable:
+                if req_cls and ent.is_a().upper() != req_cls.upper():
+                    spec_ok = False
+                    fail_reason = f"实体 {ent.Name} 类型 {ent.is_a()} 不等于 {req_cls}"
+                    break
+                if req_predef and str(getattr(ent, "PredefinedType", "") or "").upper() != req_predef.upper():
+                    spec_ok = False
+                    fail_reason = f"实体 {ent.Name} PredefinedType 不等于 {req_predef}"
+                    break
+        if spec_ok:
+            for req_prop in _find_children(req_el, "property"):
+                pset_name = _simple_value(next(iter(_find_children(req_prop, "propertySet")), None))
+                base_name = _simple_value(next(iter(_find_children(req_prop, "baseName")), None))
+                req_val = _simple_value(next(iter(_find_children(req_prop, "value")), None))
+                for ent in applicable:
+                    psets = ifc_elem_util.get_psets(ent)
+                    pset_dict = psets.get(pset_name or "") if pset_name else None
+                    if not isinstance(pset_dict, dict) or (base_name and base_name not in pset_dict):
+                        spec_ok = False
+                        fail_reason = f"实体 {ent.Name} 缺少属性 {pset_name}.{base_name}"
+                        break
+                    if req_val is not None and base_name and str(pset_dict.get(base_name)) != req_val:
+                        spec_ok = False
+                        fail_reason = f"实体 {ent.Name} 属性 {pset_name}.{base_name}={pset_dict.get(base_name)} != {req_val}"
+                        break
+        results.append({"name": spec_name, "status": spec_ok, **({"reason": fail_reason} if fail_reason else {})})
+
+    all_passed = bool(results) and all(item["status"] for item in results)
+    return all_passed, results, None if all_passed else "存在未通过或非法的 IDS specification"
+
+
 def validate_ids_with_ifctester(ifc_path: Path, ids_path: Path) -> dict[str, Any]:
-    """官方 IfcTester IDS 1.0 独立校验适配器（未安装时诚实降级并显式标注来源）。"""
+    """官方 IfcTester IDS 1.0 独立校验适配器（未安装时诚实执行真实 XML 子集校验，绝不对空壳 <ids/> 假通过）。"""
     if importlib.util.find_spec("ifctester") is not None:
         from ifctester import ids as ifctester_ids  # type: ignore[import-not-found]
 
@@ -287,27 +433,31 @@ def validate_ids_with_ifctester(ifc_path: Path, ids_path: Path) -> dict[str, Any
             }
             for s in getattr(spec, "specifications", [])
         ]
-        passed = all(item["status"] for item in specs_summary)
+        passed = bool(specs_summary) and all(item["status"] for item in specs_summary)
         return {
             "validator_engine": "ifctester_official",
+            "ifctester_installed": True,
+            "external_ids_verified": True,
             "passed": passed,
             "specifications": specs_summary,
         }
 
-    # 诚实声明未安装官方 ifctester，执行基础 XML/Entity 存在性复核而不冒充完整 IfcTester
     ifc_file = ifcopenshell.open(str(ifc_path))
-    has_pipes = len(ifc_file.by_type("IfcPipeSegment")) > 0
+    passed, specs_summary, error_msg = _evaluate_builtin_ids_xml(ifc_file, Path(ids_path))
     return {
         "validator_engine": "builtin_ids_1_0_subset",
         "ifctester_installed": False,
-        "passed": has_pipes and Path(ids_path).is_file(),
+        "external_ids_verified": False,
+        "passed": passed,
+        "specifications": specs_summary,
+        "error": error_msg,
         "entity_counts": {
             "IfcPipeSegment": len(ifc_file.by_type("IfcPipeSegment")),
             "IfcDistributionChamberElement": len(ifc_file.by_type("IfcDistributionChamberElement")),
             "IfcPipeFitting": len(ifc_file.by_type("IfcPipeFitting")),
             "IfcRelConnectsPorts": len(ifc_file.by_type("IfcRelConnectsPorts")),
         },
-        "caveat": "当前环境未安装 buildingSMART ifctester 包；结果仅代表内置子集核验，不冒充外部完整 IDS 引擎。",
+        "caveat": "当前环境未安装 buildingSMART ifctester 包；结果仅代表内置 XML 子集核验，不冒充外部完整 IDS 引擎。",
     }
 
 
