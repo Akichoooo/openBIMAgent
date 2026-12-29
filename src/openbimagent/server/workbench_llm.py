@@ -45,8 +45,10 @@ class WorkbenchChatRegistry:
         cancel_reason: str | None = None,
         diagnostics: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        from openbimagent.harness.spec import assert_online_provider_allowed
         from openbimagent.server.chat import _resolve_llm
 
+        assert_online_provider_allowed(f"WorkbenchChatRegistry.chat:{role}")
         resolved = _resolve_llm()
         if resolved is None:
             raise RuntimeError("工作台未配置可用模型(基线缺 key 且无已启用供应商);planner 降级模板")

@@ -2,7 +2,8 @@ import React, { useRef, useEffect, useState, useMemo, useCallback } from "react"
 import { Button } from "@/components/ui/button"
 import { Scene3D, type CameraBridge } from "./Scene3D"
 import { parseSceneGeometry, pipeLabel, pipeReferenceLabel, type Point3, type SceneFrame } from "./sceneGeometry"
-import { Grid, ArrowUpDown, RotateCw, Maximize2, Minimize2, Target } from "lucide-react"
+import { Grid, ArrowUpDown, RotateCw, Maximize2, Minimize2, Target, Shield, Scissors } from "lucide-react"
+import { EngineeringProfileStrip } from "./EngineeringProfileStrip"
 import * as THREE from "three"
 
 export interface CanvasViewportProps {
@@ -44,6 +45,8 @@ export interface CanvasViewportProps {
   hideEmptyState?: boolean
   /** 空画布引导操作区 */
   emptyActions?: React.ReactNode
+  /** 当前 BCF 冲突视点（飞镜 NBV 并渲染 3D 净距标注） */
+  activeViewpoint?: { focus_center_m?: [number, number, number] | null; detail?: string; rule_id?: string; measured_value?: any; required_value?: any } | null
 }
 
 type Point2 = [number, number]
@@ -113,6 +116,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   hideNotices = false,
   hideEmptyState = false,
   emptyActions,
+  activeViewpoint = null,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const containerRef = useRef<HTMLDivElement | null>(null)
@@ -124,6 +128,8 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   const [internalSpin, setInternalSpin] = useState(false)
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [internalResetKey, setInternalResetKey] = useState(0)
+  const [showClearanceGhost, setShowClearanceGhost] = useState(false)
+  const [sectionRatio, setSectionRatio] = useState<number | null>(null)
   const gridEnabled = controlledGrid ?? internalGrid
   const exagEnabled = controlledExag ?? internalExag
   const spinEnabled = controlledSpin ?? internalSpin
@@ -422,14 +428,30 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         interactive={interactive}
         cameraBridge={cameraBridge}
         cameraRole={cameraRole}
+        showClearanceGhost={showClearanceGhost}
+        sectionRatio={sectionRatio}
+        activeViewpoint={activeViewpoint}
       />
     ) : (
-      <canvas
-        ref={canvasRef}
-        onClick={interactive ? handleCanvasClick : undefined}
-        className={`w-full h-full block ${interactive ? "cursor-crosshair" : "pointer-events-none"}`}
-        aria-label={viewMode === "plan" ? "管网平面投影" : "管网高程正投影"}
-      />
+      <div className="w-full h-full flex flex-col min-h-0">
+        <div className="flex-1 min-h-0 relative">
+          <canvas
+            ref={canvasRef}
+            onClick={interactive ? handleCanvasClick : undefined}
+            className={`w-full h-full block ${interactive ? "cursor-crosshair" : "pointer-events-none"}`}
+            aria-label={viewMode === "plan" ? "管网平面投影" : "管网高程正投影"}
+          />
+        </div>
+        {viewMode === "prof" && hasData && !hideNotices && (
+          <EngineeringProfileStrip
+            scene={scene}
+            selectedId={selectedId}
+            lockedIds={lockedIds}
+            issueIds={issueIds}
+            onSelectObject={(id) => onSelectObject?.(id)}
+          />
+        )}
+      </div>
     )}
     {hasData && <>
       {!hideTopChrome && (
@@ -446,8 +468,49 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           <Button variant="outline" size="sm" className={toolClass} onClick={toggleGrid} title="切换参考网格" aria-label="切换参考网格" aria-pressed={gridEnabled}><Grid className="h-4 w-4" /></Button>
           {viewMode !== "plan" && <Button variant="outline" size="sm" className={toolClass} onClick={toggleExag} title="切换垂直比例：×1 / ×3" aria-label="切换垂直比例：×1 / ×3" aria-pressed={exagEnabled}><ArrowUpDown className="h-4 w-4" /></Button>}
           {viewMode === "3d" && <Button variant="outline" size="sm" className={toolClass} onClick={toggleSpin} title="自动环绕旋转" aria-label="自动环绕旋转" aria-pressed={spinEnabled}><RotateCw className="h-4 w-4" /></Button>}
+          {viewMode === "3d" && (
+            <Button
+              variant="outline"
+              size="sm"
+              className={`${toolClass} ${showClearanceGhost ? "border-rose-500 text-rose-600 dark:text-rose-400" : ""}`}
+              onClick={() => setShowClearanceGhost((v) => !v)}
+              title="切换规范净距安全包络（Clearance Ghost）"
+              aria-label="切换规范净距包络"
+              aria-pressed={showClearanceGhost}
+            >
+              <Shield className="h-4 w-4" />
+            </Button>
+          )}
+          {viewMode === "3d" && (
+            <Button
+              variant="outline"
+              size="sm"
+              className={`${toolClass} ${sectionRatio != null ? "border-sky-500 text-sky-600 dark:text-sky-400" : ""}`}
+              onClick={() => setSectionRatio((v) => (v == null ? 0.5 : null))}
+              title="开关 3D 桩号交互剖切面"
+              aria-label="开关 3D 剖切面"
+              aria-pressed={sectionRatio != null}
+            >
+              <Scissors className="h-4 w-4" />
+            </Button>
+          )}
           <Button variant="outline" size="sm" className={toolClass} onClick={() => { resetCam(); render() }} title="适配全部几何" aria-label="适配全部几何"><Target className="h-4 w-4" /></Button>
           <Button variant="outline" size="sm" className={toolClass} onClick={toggleFullscreen} title={isFullscreen ? "退出全屏" : "全屏视口"} aria-label={isFullscreen ? "退出全屏" : "全屏视口"}>{isFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}</Button>
+        </div>
+      )}
+      {viewMode === "3d" && sectionRatio != null && !hideRightControls && (
+        <div className="absolute top-3 right-16 z-10 rounded-xl border border-sky-500/40 bg-background/95 backdrop-blur-md px-3 py-1.5 flex items-center gap-2 text-[11px] shadow-sm">
+          <span className="font-medium text-sky-600 dark:text-sky-400 whitespace-nowrap">剖切桩号</span>
+          <input
+            type="range"
+            min={0.05}
+            max={0.95}
+            step={0.05}
+            value={sectionRatio}
+            onChange={(e) => setSectionRatio(Number(e.target.value))}
+            className="w-24 accent-sky-500 cursor-pointer"
+          />
+          <span className="font-mono text-[10px] text-muted-foreground w-8">{Math.round(sectionRatio * 100)}%</span>
         </div>
       )}
       {/* 图例固定左上安全区（不受 hideTopChrome 影响）：避开右上工具栏、底部 X/Y 坐标刻度、左下「输出」胶囊与右侧对话卡 */}

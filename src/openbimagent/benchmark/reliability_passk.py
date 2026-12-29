@@ -34,16 +34,37 @@ class ScenarioPassK:
 
 @dataclass(frozen=True)
 class PassKReport:
-    """pass^k 可靠性报告 + 数据来源声明。"""
+    """pass@k（能力上限）与 pass^k（一致性可靠性）双指标报告 + 数据来源声明。"""
 
     k: int
     scenario_ids: tuple[str, ...]
     pass_at_1: float  # 单次运行成功率（%）= 总成功次数 / (k × 场景数)
-    pass_at_k: float  # k 次全部成功的场景比例（%）
+    pass_at_k: float  # pass^k：k 次全部成功的场景比例（%，历史字段名保留兼容）
     per_scenario: tuple[ScenarioPassK, ...]
     determinism_confirmed: bool  # pass^k == pass^1（确定性内核特征）
+    pass_any_at_k: float = 0.0  # pass@k：k 次内至少成功 1 次的场景比例（%）
+    pass_power_k: float = 0.0  # pass^k 显式别名（与 pass_at_k 相等）
+    consistency_gap: float = 0.0  # pass@k - pass^k（越小越稳定）
     measured: bool = True
     provenance: str = ""
+
+
+def compute_pass_metrics(per_scenario: Sequence[ScenarioPassK]) -> dict[str, float]:
+    """从逐场景成功计数同时计算 pass@1、pass@k（至少一次成功）与 pass^k（全部成功）。"""
+    items = tuple(per_scenario)
+    if not items:
+        return {"pass_at_1": 0.0, "pass_any_at_k": 0.0, "pass_power_k": 0.0, "consistency_gap": 0.0}
+    total_trials = sum(max(1, i.k) for i in items)
+    total_success = sum(max(0, min(i.successes, i.k)) for i in items)
+    pass_at_1 = round(total_success / max(1, total_trials) * 100.0, 1)
+    pass_any_at_k = round(sum(1 for i in items if i.successes >= 1) / len(items) * 100.0, 1)
+    pass_power_k = round(sum(1 for i in items if i.successes >= i.k) / len(items) * 100.0, 1)
+    return {
+        "pass_at_1": pass_at_1,
+        "pass_any_at_k": pass_any_at_k,
+        "pass_power_k": pass_power_k,
+        "consistency_gap": round(pass_any_at_k - pass_power_k, 1),
+    }
 
 
 def run_passk(
@@ -80,11 +101,10 @@ def run_passk(
     per = tuple(
         ScenarioPassK(scenario_id=sid, successes=success_counts[sid], k=k) for sid in ids
     )
+    metrics = compute_pass_metrics(per)
     total_success = sum(success_counts.values())
-    pass_at_1 = round(total_success / max(1, k * len(ids)) * 100.0, 1)
-    pass_at_k = round(
-        sum(1 for item in per if item.successes == k) / max(1, len(ids)) * 100.0, 1
-    )
+    pass_at_1 = metrics["pass_at_1"]
+    pass_at_k = metrics["pass_power_k"]
     return PassKReport(
         k=k,
         scenario_ids=ids,
@@ -92,12 +112,16 @@ def run_passk(
         pass_at_k=pass_at_k,
         per_scenario=per,
         determinism_confirmed=abs(pass_at_k - pass_at_1) < 1e-6,
+        pass_any_at_k=metrics["pass_any_at_k"],
+        pass_power_k=metrics["pass_power_k"],
+        consistency_gap=metrics["consistency_gap"],
         measured=True,
         provenance=(
-            f"pass^{k} 真实重跑：场景 {', '.join(ids)} 各独立运行 {k} 次完整 M1.5 T7 基准"
+            f"pass@{k} & pass^{k} 真实重跑：场景 {', '.join(ids)} 各独立运行 {k} 次完整 M1.5 T7 基准"
             f"（每次 repetitions={repetitions}、独立 output_dir），成功判据=trajectory_ok（白盒可审计）。"
-            f"pass^1={pass_at_1}%（总成功 {total_success}/{k * len(ids)}），"
-            f"pass^{k}={pass_at_k}%（{sum(1 for i in per if i.successes == k)}/{len(ids)} 场景 k 次全过）。"
+            f"pass@1={pass_at_1}%（总成功 {total_success}/{k * len(ids)}），"
+            f"pass@{k}={metrics['pass_any_at_k']}%，pass^{k}={pass_at_k}%，"
+            f"一致性落差={metrics['consistency_gap']}%。"
             + (
                 "pass^k==pass^1 → 确定性内核重复运行零方差（可靠性主张实测支撑）。"
                 if abs(pass_at_k - pass_at_1) < 1e-6
@@ -107,4 +131,4 @@ def run_passk(
     )
 
 
-__all__ = ["PassKReport", "ScenarioPassK", "run_passk"]
+__all__ = ["PassKReport", "ScenarioPassK", "compute_pass_metrics", "run_passk"]

@@ -206,15 +206,26 @@ def _ir_features(ir_path: Path) -> set[str]:
     return features
 
 
-def _retrieve_exemplars(brief: str, pack: Path, *, top_k: int = 3) -> list[dict[str, Any]]:
+def _retrieve_exemplars(
+    brief: str,
+    pack: Path,
+    *,
+    top_k: int = 3,
+    exclude_session_id: str | None = None,
+    run_spec: Any | None = None,
+) -> list[dict[str, Any]]:
     """缺陷一修复（归档反哺）：从本包素材归档检索 Top-K 相似交付作为 in-context 范例。
 
-    E5 结构化对齐升级(论文 01 方法论:需求条目-构件对齐检索):
-    评分 = 0.6×brief 词法重合(bigram Jaccard) + 0.4×结构化特征重合(领域标签/DN 管径/
-    rule_id,从归档 IR 提取) + 时效小幅加权;词法零重合仍不入选(防"无相似也硬凑");
-    无任何向量库/权重更新——机制边界=In-Context Retrieval(论文严禁表述为自进化/RL)。
-    命中条目附 match 元数据(lexical/structured/matched features)供上下文注入展示。
+    P0-8 / E-10 严格隔离：
+    - 若 RunSpec 禁止检索经验或处于对照组（baseline/no_experience），直接返回空列表；
+    - 严禁检索当前 session_id 或晚于当前 RunSpec.created_at 产生的条目（防止实验自污染）。
     """
+    if run_spec is not None:
+        from openbimagent.harness.gates import evaluate_experiment_isolation_gate
+
+        allowed, _ = evaluate_experiment_isolation_gate(run_spec, operation="experience_read")
+        if not allowed:
+            return []
     archive_root = _archive_root(pack)
     index_path = archive_root / "index.json"
     if not index_path.is_file():
@@ -231,6 +242,20 @@ def _retrieve_exemplars(brief: str, pack: Path, *, top_k: int = 3) -> list[dict[
     for i, entry in enumerate(entries):
         if not isinstance(entry, dict):
             continue
+        entry_sid = str(entry.get("session_id") or "")
+        if exclude_session_id and entry_sid == exclude_session_id:
+            continue
+        if run_spec is not None:
+            from openbimagent.harness.gates import evaluate_experiment_isolation_gate
+
+            entry_ok, _ = evaluate_experiment_isolation_gate(
+                run_spec,
+                operation="experience_read",
+                target_session_id=entry_sid or None,
+                target_created_at=str(entry.get("archived_at") or "") or None,
+            )
+            if not entry_ok:
+                continue
         record = entry.get("experience_record")
         if isinstance(record, dict):
             stats = record.get("utility_stats") or {}
@@ -271,18 +296,74 @@ def _execute_run(
     cancel_event: threading.Event | None = None,
     permission_mode: str = "default",
     is_resume: bool = False,
+    engine: str = "model",
+    run_spec: Any | None = None,
 ) -> None:
-    """后台线程：真跑 assembly pipeline（离线走确定性模板 + MockCritic）。"""
+    """后台线程：真跑 assembly pipeline（engine=offline 全链路严禁任何真实模型调用）。"""
     from openbimagent.assembly.pipeline import run_pipeline
     from openbimagent.core.permissions import LocalPermissionMode, normalize_permission_mode
+    from openbimagent.harness.spec import RunContext, RunSpec, run_context_scope
 
+    normalized_engine = str(engine or "model").strip().lower()
+    if normalized_engine not in {"model", "offline"}:
+        normalized_engine = "model"
+    effective_spec = (
+        run_spec
+        if isinstance(run_spec, RunSpec)
+        else RunSpec(
+            session_id=session_id,
+            engine=normalized_engine,  # type: ignore[arg-type]
+            permission_mode=permission_mode,
+        )
+    )
     with _run_lock:
         effective_cancel = cancel_event or _run_cancel_events.get(session_id)
     if effective_cancel is None:
         effective_cancel = threading.Event()
+    run_ctx = RunContext.create(effective_spec, cancel_event=effective_cancel)
     sessions_dir = _sessions_dir()
     sessions_dir.mkdir(parents=True, exist_ok=True)
     out_dir = _REPO_ROOT / "out" / "runs" / session_id  # 缺陷四修复：每运行独占产物目录，互不覆盖
+    with run_context_scope(run_ctx):
+        _execute_run_scoped(
+            brief=brief,
+            playbook=playbook,
+            session_id=session_id,
+            enriched_context=enriched_context,
+            workspace_id=workspace_id,
+            mode=mode,
+            effective_cancel=effective_cancel,
+            permission_mode=permission_mode,
+            is_resume=is_resume,
+            effective_spec=effective_spec,
+            run_ctx=run_ctx,
+            sessions_dir=sessions_dir,
+            out_dir=out_dir,
+            run_pipeline=run_pipeline,
+            LocalPermissionMode=LocalPermissionMode,
+            normalize_permission_mode=normalize_permission_mode,
+        )
+
+
+def _execute_run_scoped(
+    *,
+    brief: str,
+    playbook: Path,
+    session_id: str,
+    enriched_context: str | None,
+    workspace_id: str | None,
+    mode: str,
+    effective_cancel: threading.Event,
+    permission_mode: str,
+    is_resume: bool,
+    effective_spec: Any,
+    run_ctx: Any,
+    sessions_dir: Path,
+    out_dir: Path,
+    run_pipeline: Any,
+    LocalPermissionMode: Any,
+    normalize_permission_mode: Any,
+) -> None:
     try:
         # 预建会话并写入标题（index.json 侧边栏数据源），pipeline 复用同一 session 文件
         from openbimagent.session.store import SessionStore
@@ -312,16 +393,22 @@ def _execute_run(
         if default_input.is_file():
             solver_input = default_input
 
-        # G-web：接工作台 LLM（设置页配置）——有 key 走真 planner 链，缺 key 降级模板并如实发事件
+        # P0-5：engine=offline 严禁调用任何真实模型（即使本机已配置 API Key）
         from openbimagent.server.workbench_llm import workbench_registry
 
-        registry = workbench_registry() if _run_llm_enabled() else None
+        registry = None if effective_spec.is_offline() else (workbench_registry() if _run_llm_enabled() else None)
         try:
             from openbimagent.session.schema import EventType
 
             store.append_new(
                 EventType.CUSTOM,
-                {"customType": "llm_planner", "mode": "llm" if registry is not None else "template"},
+                {
+                    "customType": "llm_planner",
+                    "mode": "offline" if effective_spec.is_offline() else ("llm" if registry is not None else "template"),
+                    "engine": effective_spec.engine,
+                    "run_id": effective_spec.run_id,
+                    "experiment_group": effective_spec.experiment_group,
+                },
             )
         except Exception:  # noqa: BLE001 — 事件落盘失败不影响运行
             pass
@@ -1202,8 +1289,33 @@ def add_runs(app: FastAPI) -> None:
                     content={"status": "error", "error": f"并发上限 {_max_concurrent()} 已满", "active": active_ids},
                 )
 
-        # 缺陷一修复：检索与磁盘扫描移出全局 _run_lock，避免长时间持有锁阻塞其他会话读写
-        exemplars = _retrieve_exemplars(brief, playbook.parent)
+        from openbimagent.harness.spec import RunSpec
+        from openbimagent.session.schema import uuid7
+
+        experiment_group = str(request.get("experiment_group") or "").strip() or None
+        seed_raw = request.get("seed")
+        seed = int(seed_raw) if isinstance(seed_raw, int) and not isinstance(seed_raw, bool) else None
+        allow_exp_read = bool(request.get("allow_experience_read", True))
+        allow_exp_write = bool(request.get("allow_experience_write", True))
+        provisional_sid = str(uuid7())
+        run_spec = RunSpec(
+            session_id=provisional_sid,
+            engine=engine,  # type: ignore[arg-type]
+            permission_mode=perm_mode.value,
+            complex_task=bool(request.get("complex_task", False)),
+            experiment_group=experiment_group,
+            seed=seed,
+            allow_experience_read=allow_exp_read,
+            allow_experience_write=allow_exp_write,
+        )
+
+        # 缺陷一修复：检索与磁盘扫描移出全局 _run_lock，避免长时间持有锁阻塞其他会话读写；同时过 P0-8 实验隔离门禁
+        exemplars = _retrieve_exemplars(
+            brief,
+            playbook.parent,
+            exclude_session_id=provisional_sid,
+            run_spec=run_spec,
+        )
         enriched_context = brief
         if exemplars:
             lines = "\n".join(
@@ -1260,14 +1372,18 @@ def add_runs(app: FastAPI) -> None:
                     content={"status": "error", "error": f"并发上限 {_max_concurrent()} 已满", "active": active_ids},
                 )
             _evict_terminated_runs_locked()
-            session_id = str(uuid7())
+            session_id = provisional_sid
             cancel_event = threading.Event()
             _run_cancel_events[session_id] = cancel_event
             _runs[session_id] = {
                 "active": True,
                 "status": "active",
                 "idempotency_key": idem,
+                "run_id": run_spec.run_id,
                 "session_id": session_id,
+                "engine": run_spec.engine,
+                "experiment_group": run_spec.experiment_group,
+                "spec_sha256": run_spec.spec_sha256(),
                 "brief": brief,
                 "playbook": playbook_key,
                 "mode": effective_mode,
@@ -1275,6 +1391,7 @@ def add_runs(app: FastAPI) -> None:
                 "permission_mode": perm_mode.value,
                 "interrupt_requested": False,
                 "resume_count": 0,
+                "attempt_index": 1,
                 "exemplars": [e.get("brief", "") for e in exemplars],
                 "exemplar_session_ids": [e.get("session_id") for e in exemplars if e.get("session_id")],
                 "started_at": datetime.now(timezone.utc).isoformat(),
@@ -1287,11 +1404,18 @@ def add_runs(app: FastAPI) -> None:
                 "workspace_id": effective_ws,
                 "mode": effective_mode,
                 "permission_mode": perm_mode.value,
+                "engine": run_spec.engine,
+                "experiment_group": run_spec.experiment_group,
             }
             thread = threading.Thread(
                 target=_execute_run,
                 args=(brief, playbook, session_id, enriched_context, effective_ws, effective_mode),
-                kwargs={"cancel_event": cancel_event, "permission_mode": perm_mode.value},
+                kwargs={
+                    "cancel_event": cancel_event,
+                    "permission_mode": perm_mode.value,
+                    "engine": run_spec.engine,
+                    "run_spec": run_spec,
+                },
                 daemon=True,
             )
             _run_threads[session_id] = thread

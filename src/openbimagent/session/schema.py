@@ -76,6 +76,10 @@ class CustomType(StrEnum):
     RUN_RESUMED = "run_resumed"
     CONSTRAINT_OVERRIDE_AUDIT = "constraint_override_audit"
     MUNICIPAL_CHECKPOINT = "municipal_checkpoint"
+    GATE_RECEIPT = "gate_receipt"
+    DECISION_SUMMARY = "decision_summary"
+    INTENT_RECEIPT = "intent_receipt"
+    PROJECTION_DELTA = "projection_delta"
 
 
 class MessagePayload(BaseModel):

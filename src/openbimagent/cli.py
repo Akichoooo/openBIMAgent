@@ -437,6 +437,20 @@ def _cmd_agent(args: argparse.Namespace) -> int:
         previous_profile = os.environ.get("OPENBIMAGENT_PROFILE")
         os.environ["OPENBIMAGENT_PROFILE"] = args.profile
     approval_callback = (lambda name, a: True) if args.yes else None
+    subagent_runtime = None
+    if "subagent" in list(args.tools):
+        try:
+            from openbimagent.orchestrator.runtime import AGENTS_DIR, LocalSubagentRuntime
+
+            subagent_runtime = LocalSubagentRuntime(
+                sessions_dir=sessions_dir,
+                artifacts_dir=sessions_dir / "artifacts",
+                agents_dir=AGENTS_DIR,
+                approval_callback=approval_callback,
+                workdir=Path(args.workdir) if args.workdir else Path.cwd(),
+            )
+        except Exception:
+            subagent_runtime = None
     try:
         loop = AgentLoop(
             list(args.tools),
@@ -446,6 +460,7 @@ def _cmd_agent(args: argparse.Namespace) -> int:
             workdir=args.workdir,
             system_prompt=args.system_prompt,
             role="orchestrator",
+            subagent_runtime=subagent_runtime,
         )
         content = loop.run(args.task)
     except Exception as exc:

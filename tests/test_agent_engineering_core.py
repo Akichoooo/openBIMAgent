@@ -359,13 +359,16 @@ def test_stop_gate_blocks_then_releases(tmp_path: Path) -> None:
 
 
 def test_stop_gate_caps_at_eight_blocks(tmp_path: Path) -> None:
+    """P0-4：删除 fail-open 放行；连续 2 次无有效整改后进入 BLOCKED/ESCALATE，绝不返回模型草率答案。"""
     provider = _Provider([_resp(f"answer {i}") for i in range(12)])
     loop = _make_loop(tmp_path, provider, stop_gate=lambda content: "永远不放行")
-    result = loop.run("任务", )
-    # 连续拦截 8 次后放行(防死锁),第 9 次 assistant 消息成为最终答案
-    assert result.startswith("answer ")
+    result = loop.run("任务")
+    assert result.startswith("[BLOCKED/ESCALATE]")
+    assert loop.last_terminal_status == "blocked"
+    assert loop.last_stop_gate_receipt is not None
+    assert loop.last_stop_gate_receipt["verdict"] == "require_human"
     gate_messages = [m for m in loop.messages if str(m.get("content", "")).startswith("[stop-gate]")]
-    assert len(gate_messages) == 8
+    assert len(gate_messages) == 1  # 第 1 次拦截回灌，第 2 次直接 fail-closed 阻断升级
 
 
 # ---------- A4: lookup_api 懒发现 ----------

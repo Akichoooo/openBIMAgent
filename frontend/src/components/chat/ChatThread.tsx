@@ -8,12 +8,17 @@ import {
   LocalPermissionMode,
   ModelsSettingsData,
   ProviderItem,
+  GatePillItem,
+  PinnedActionItem,
+  RunProjectionSnapshot,
   buildSessionEventsStreamUrl,
   deriveRunActivity,
   deriveThreadView,
   deriveRunWrapUp,
   isApprovalSignal,
 } from "@/services/api"
+import { GateStatusRail } from "./GateStatusRail"
+import { PinnedActionSlot } from "./PinnedActionSlot"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import {
@@ -185,6 +190,15 @@ interface ChatThreadProps {
   onQuickExportVectorworks?: (opts?: { retryOf?: string }) => Promise<void>
   onAutoRefine?: () => Promise<void>
   autoRefining?: boolean
+  /** 后端统一 RunProjection（驱动特色门禁带、固钉待办槽与三档密度视图） */
+  projection?: RunProjectionSnapshot | null
+  /** 无限画布当前选中的构件 ID（用于 Figma 式双向上下文芯片） */
+  selectedObjectId?: string | null
+  onClearSelection?: () => void
+  onFocusGate?: (gate: GatePillItem) => void
+  onResolveLock?: (path: string, decision: "keep" | "unlock") => void
+  /** 来自底部 FloatingPromptPill 的待发送指令 */
+  queuedPrompt?: { text: string; seq: number } | null
 }
 
 export const ChatThread: React.FC<ChatThreadProps> = ({
@@ -210,7 +224,21 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   onQuickExportVectorworks,
   onAutoRefine,
   autoRefining = false,
+  projection = null,
+  selectedObjectId = null,
+  onClearSelection,
+  onFocusGate,
+  onResolveLock,
+  queuedPrompt = null,
 }) => {
+  const [viewDensity, setViewDensity] = useState<"engineering" | "audit" | "dev">("engineering")
+  const lastQueuedSeqRef = useRef<number>(0)
+  useEffect(() => {
+    if (!queuedPrompt || queuedPrompt.seq === lastQueuedSeqRef.current) return
+    lastQueuedSeqRef.current = queuedPrompt.seq
+    setInputText(queuedPrompt.text)
+    window.requestAnimationFrame(() => composerRef.current?.focus())
+  }, [queuedPrompt])
   const [exportingGate, setExportingGate] = useState(false)
   const [confirmHostExport, setConfirmHostExport] = useState(false)
   const [pendingCandidateImport, setPendingCandidateImport] = useState<{
@@ -1559,8 +1587,8 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       style={!isExpanded && !floatingMode ? { width: width ? `${width}px` : undefined, ...style } : style}
       className={containerClasses}
     >
-      {/* 线程顶部信息条 */}
-      <div className="h-12 border-b border-border/70 px-3 flex items-center justify-between gap-1.5 shrink-0 bg-background/50 overflow-hidden">
+      {/* 线程顶部信息条（Stitch / Figma UI3 玻璃态极简顶栏 + 三档视图密度切换） */}
+      <div className="h-11 border-b border-border/70 px-3 flex items-center justify-between gap-1.5 shrink-0 bg-background/60 backdrop-blur-md overflow-hidden">
         <div className="flex items-center space-x-1.5 min-w-0 flex-1">
           <Bot className="h-4 w-4 text-primary shrink-0" />
           <span className="text-xs font-semibold truncate text-foreground">
@@ -1571,6 +1599,36 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               {playbook}
             </Badge>
           )}
+        </div>
+
+        {/* 三档过程回显密度：工程决策 / 工程审计 / 开发者 */}
+        <div
+          className="hidden sm:inline-flex items-center rounded-lg border border-border/70 bg-muted/40 p-0.5 text-[10px] shrink-0"
+          role="tablist"
+          aria-label="视图信息密度"
+        >
+          {(
+            [
+              { id: "engineering", label: "工程" },
+              { id: "audit", label: "审计" },
+              { id: "dev", label: "开发" },
+            ] as const
+          ).map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={viewDensity === tab.id}
+              onClick={() => setViewDensity(tab.id)}
+              className={`px-1.5 py-0.5 rounded-md transition-colors cursor-pointer ${
+                viewDensity === tab.id
+                  ? "bg-background text-foreground font-semibold shadow-2xs"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
         </div>
 
         <div className="flex items-center space-x-1.5 shrink-0">
@@ -1745,6 +1803,90 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
           )}
         </div>
       </div>
+
+      {/* 特色 8+5 全链路门禁状态带（常驻悬浮顶栏下方，点击展开凭证与飞镜 3D） */}
+      {(() => {
+        const gates: GatePillItem[] =
+          projection?.gate_rail && projection.gate_rail.length > 0
+            ? projection.gate_rail
+            : municipalState
+              ? [
+                  { id: "rules", label: "规则", status: municipalState.rule_context ? "pass" : "idle", summary: municipalState.rule_context ? "规则包已冻结" : "待加载" },
+                  {
+                    id: "solver",
+                    label: "求解",
+                    status: municipalState.validation?.executable ? "pass" : "fail",
+                    summary: municipalState.validation?.executable ? "零硬违规 · 可执行" : "存在待解约束",
+                  },
+                  {
+                    id: "vision",
+                    label: "视觉",
+                    status: municipalState.visual ? (municipalState.visual.failure_code ? "unknown" : "pass") : "idle",
+                    summary: municipalState.visual ? "已完成多视角核验" : "未运行视觉复核",
+                  },
+                  {
+                    id: "locks_approval",
+                    label: "锁/审批",
+                    status: municipalState.confirmation ? "pass" : municipalState.validation?.executable ? "review_required" : "idle",
+                    summary: municipalState.confirmation ? `r${municipalState.revision} 已确认` : "待人工确认",
+                  },
+                  {
+                    id: "delivery",
+                    label: "交付",
+                    status:
+                      municipalState.delivery?.status === "completed"
+                        ? "pass"
+                        : municipalState.delivery?.status === "partial"
+                          ? "review_required"
+                          : municipalState.delivery?.status
+                            ? "fail"
+                            : "idle",
+                    summary: municipalState.delivery?.status ? `状态：${municipalState.delivery.status}` : "未导出",
+                  },
+                ]
+              : []
+        return <GateStatusRail gates={gates} onFocusGate={onFocusGate} onJumpToView={onJumpToView} />
+      })()}
+
+      {/* 顶部固钉待办槽（待审批 Dry-Run / 旧锁冲突 / 回滚与错误永不被事件流刷走） */}
+      {(() => {
+        const pinned: PinnedActionItem[] = projection?.pinned_actions || []
+        return (
+          <PinnedActionSlot
+            items={pinned}
+            onResolveLock={onResolveLock}
+            onJumpToReview={onJumpToView ? () => onJumpToView("review") : undefined}
+            busy={autoRefining}
+          />
+        )
+      })()}
+
+      {/* 审计 / 开发者模式聚合指标条（Gate Interception 归因 + 真实 Token 预算 + 子 Agent 树） */}
+      {viewDensity !== "engineering" && projection && (
+        <div className="border-b border-border/60 bg-muted/25 px-3 py-2 text-[10px] font-mono space-y-1 shrink-0">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
+            <span>阶段: <strong className="text-foreground">{projection.stage}</strong></span>
+            <span>引擎: <strong className="text-foreground">{projection.engine || "model"}</strong></span>
+            <span>Token: <strong className="text-foreground">{projection.budget.total_tokens}</strong></span>
+            {projection.gate_interceptions?.totals && (
+              <span>
+                门禁拦截: <strong className="text-rose-600 dark:text-rose-400">{(projection.gate_interceptions.totals.block || 0) + (projection.gate_interceptions.totals.rollback || 0)}</strong>
+              </span>
+            )}
+            <span>子代理: <strong className="text-foreground">{projection.subagent_tree.length}</strong></span>
+          </div>
+          {viewDensity === "dev" && projection.subagent_tree.length > 0 && (
+            <div className="pt-1 border-t border-border/50 space-y-0.5">
+              {projection.subagent_tree.map((sub: any) => (
+                <div key={sub.request_id} className="flex items-center justify-between gap-2 text-[10px]">
+                  <span className="text-primary">↳ [{sub.role}] {sub.task || sub.request_id}</span>
+                  <span className="text-muted-foreground">{sub.status}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* 消息与工具事件滚动区 */}
       <div ref={scrollRef} onScroll={handleScroll} className="flex-1 overflow-y-auto p-3.5 space-y-3 min-h-0">
@@ -1948,19 +2090,41 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                 return (
                   <div
                     key={msgKey}
-                    className={`group relative flex flex-col ${isUser ? "items-end" : "items-start"} gap-1`}
+                    className={`group relative flex flex-col ${
+                      floatingMode ? "items-stretch" : isUser ? "items-end" : "items-start"
+                    } gap-1`}
                   >
                     <div
-                      className={`max-w-[88%] rounded-2xl px-3.5 py-2 text-xs leading-relaxed ${
-                        isUser
-                          ? p.failed
-                            ? "bg-primary/85 text-primary-foreground font-normal rounded-tr-none shadow-sm ring-1 ring-rose-500/50"
-                            : "bg-primary text-primary-foreground font-normal rounded-tr-none shadow-sm"
-                          : isErrorMsg
-                          ? "bg-rose-500/10 text-rose-900 dark:text-rose-200 border border-rose-500/40 rounded-tl-none shadow-xs"
-                          : "bg-muted/60 text-foreground border border-border/60 rounded-tl-none shadow-xs"
-                      }`}
+                      className={
+                        floatingMode
+                          ? `w-full rounded-xl px-3 py-2.5 text-xs leading-relaxed border transition-colors ${
+                              isUser
+                                ? p.failed
+                                  ? "bg-primary/[0.08] text-foreground border-rose-500/45"
+                                  : "bg-primary/[0.07] text-foreground border-primary/20"
+                                : isErrorMsg
+                                  ? "bg-rose-500/10 text-rose-900 dark:text-rose-200 border-rose-500/40"
+                                  : "bg-card/85 text-foreground border-border/65 shadow-2xs"
+                            }`
+                          : `max-w-[88%] rounded-2xl px-3.5 py-2 text-xs leading-relaxed ${
+                              isUser
+                                ? p.failed
+                                  ? "bg-primary/85 text-primary-foreground font-normal rounded-tr-none shadow-sm ring-1 ring-rose-500/50"
+                                  : "bg-primary text-primary-foreground font-normal rounded-tr-none shadow-sm"
+                                : isErrorMsg
+                                  ? "bg-rose-500/10 text-rose-900 dark:text-rose-200 border border-rose-500/40 rounded-tl-none shadow-xs"
+                                  : "bg-muted/60 text-foreground border border-border/60 rounded-tl-none shadow-xs"
+                            }`
+                      }
                     >
+                      {floatingMode && (
+                        <div className="flex items-center justify-between gap-2 mb-1 text-[10px] font-medium text-muted-foreground">
+                          <span className={isUser ? "text-primary font-semibold" : "text-foreground/80"}>
+                            {isUser ? "工程师指令" : "openBIMAgent"}
+                          </span>
+                          {msgTime && <span className="font-mono opacity-75">{msgTime}</span>}
+                        </div>
+                      )}
                       {isErrorMsg && (
                         <div className="flex flex-wrap items-center gap-1.5 mb-1.5 text-[11px] font-semibold text-rose-600 dark:text-rose-300">
                           <XCircle className="h-3.5 w-3.5 shrink-0" />
@@ -2890,6 +3054,33 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         )}
         <div className="onyx-composer relative">
           <div className="onyx-composer-card relative p-2.5 space-y-2">
+          {/* Figma Selection-Aware Context Chip：画布选中构件自动带入输入框 */}
+          {selectedObjectId && (
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-primary/25 bg-primary/[0.06] px-2 py-1 text-[10px]">
+              <button
+                type="button"
+                onClick={() => {
+                  const tag = `@${selectedObjectId} `
+                  if (!inputText.includes(tag)) setInputText((prev) => `${tag}${prev}`)
+                  composerRef.current?.focus()
+                }}
+                className="font-mono text-primary hover:underline truncate cursor-pointer text-left"
+                title="点击把选中构件写入当前指令"
+              >
+                画布选中上下文：@{selectedObjectId}（点击注入指令）
+              </button>
+              {onClearSelection && (
+                <button
+                  type="button"
+                  onClick={onClearSelection}
+                  className="text-muted-foreground hover:text-foreground cursor-pointer"
+                  aria-label="清除构件上下文"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+          )}
           <textarea
             ref={composerRef}
             value={inputText}

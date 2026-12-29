@@ -169,24 +169,55 @@ class MunicipalWorkflowStore:
             if len(json.dumps(candidate, ensure_ascii=False, allow_nan=False)) > 250_000:
                 raise WorkflowError("当前工作台仅支持小型管网，请减少构件数量。", 422)
             old = self.get(sid)
-            if old:
-                old = self._current(sid, body.get("base_revision"), body.get("candidate_sha256"))
-                self._check_locks(old, candidate)
-            elif body.get("base_revision", 0) != 0:
-                raise WorkflowError("任务不存在，请重新加载。")
             source = body.get("source", "correction")
             if source not in {"correction", "preference", "requirement_change"}:
                 raise WorkflowError("请选择修改原因：纠错、偏好或需求变更。", 422)
+            if old:
+                old = self._current(sid, body.get("base_revision"), body.get("candidate_sha256"))
+                if source != "requirement_change":
+                    self._check_locks(old, candidate)
+            elif body.get("base_revision", 0) != 0:
+                raise WorkflowError("任务不存在，请重新加载。")
             validation = self.validator(candidate, old.get("rule_context") if old else None)
             brief_value = body["requirement_brief"] if "requirement_brief" in body else (old or {}).get("requirement_brief")
             requirement_brief = str(brief_value).strip()[:8000] or None if brief_value is not None else None
+            next_req_rev = (old or {}).get("requirement_revision", 1) + int(bool(old) and source == "requirement_change")
+            next_candidate_sha = _hash(candidate)
+            gate_receipts = deepcopy((old or {}).get("gate_receipts", []))
+            pending_lock_resolutions: list[dict[str, Any]] = deepcopy((old or {}).get("pending_lock_resolutions", []))
+            if old and source == "requirement_change":
+                from openbimagent.harness.gates import evaluate_lock_compatibility_gate
+
+                lock_report, lock_receipt = evaluate_lock_compatibility_gate(
+                    old.get("locks", []),
+                    candidate,
+                    validation,
+                    source=source,
+                    requirement_revision=next_req_rev,
+                    candidate_sha256=next_candidate_sha,
+                )
+                gate_receipts.append(lock_receipt.model_dump(mode="json"))
+                # P0-7：需求变更后不盲目沿用旧锁；兼容锁入待续认列表、冲突锁要求人工明确处理、孤儿锁失效留痕
+                next_locks: list[dict[str, Any]] = []
+                pending_lock_resolutions = [
+                    *deepcopy(list(lock_report.compatible_pending_reconfirm)),
+                    *deepcopy(list(lock_report.conflicting_locks)),
+                ]
+                invalidated_orphans = deepcopy(list(lock_report.orphaned_locks))
+            else:
+                next_locks = deepcopy((old or {}).get("locks", []))
+                invalidated_orphans = []
             state = {
                 "session_id": sid, "revision": (old or {}).get("revision", 0) + 1,
-                "requirement_revision": (old or {}).get("requirement_revision", 1) + int(bool(old) and source == "requirement_change"),
-                "candidate": deepcopy(candidate), "candidate_sha256": _hash(candidate),
+                "requirement_revision": next_req_rev,
+                "candidate": deepcopy(candidate), "candidate_sha256": next_candidate_sha,
                 "rule_context": validation.get("rule_context"), "validation": validation,
-                "locks": deepcopy((old or {}).get("locks", [])), "confirmation": None,
+                "locks": next_locks,
+                "pending_lock_resolutions": pending_lock_resolutions,
+                "invalidated_locks": invalidated_orphans,
+                "confirmation": None,
                 "visual": None, "proposal": None, "delivery": {},
+                "gate_receipts": gate_receipts[-100:],
                 "requirement_brief": requirement_brief,
                 "auto_retry_rounds": 0 if source == "requirement_change" else int((old or {}).get("auto_retry_rounds", 0)),
                 "degradation_rollback": False if source == "requirement_change" else bool((old or {}).get("degradation_rollback", False)),
@@ -195,7 +226,55 @@ class MunicipalWorkflowStore:
             state["history"].append({"action": "save", "source": source, "revision": state["revision"],
                                      "requirement_revision": state["requirement_revision"],
                                      "at": state["updated_at"], "before_sha256": (old or {}).get("candidate_sha256"),
-                                     "after_sha256": state["candidate_sha256"], "candidate": deepcopy(candidate)})
+                                     "after_sha256": state["candidate_sha256"], "candidate": deepcopy(candidate),
+                                     "pending_lock_resolutions": deepcopy(pending_lock_resolutions),
+                                     "invalidated_locks": invalidated_orphans})
+            return self._write(sid, state)
+
+    def reconfirm_locks(self, sid: str, body: dict) -> dict:
+        """P0-7 需求变更后的旧人工锁逐项复核（支持 keep / unlock 决策）。"""
+        with self._guard:
+            state = self._current(sid, body.get("base_revision"), body.get("candidate_sha256"))
+            decisions = body.get("decisions")
+            if not isinstance(decisions, dict):
+                raise WorkflowError("请提供旧锁决策映射 decisions（path -> keep/unlock）。", 422)
+            pending = [dict(item) for item in (state.get("pending_lock_resolutions") or []) if isinstance(item, dict)]
+            active_locks = [dict(item) for item in (state.get("locks") or []) if isinstance(item, dict)]
+            remaining_pending: list[dict[str, Any]] = []
+            resolved_log: list[dict[str, Any]] = []
+            for item in pending:
+                path = str(item.get("path") or "")
+                choice = str(decisions.get(path) or "").strip().lower()
+                if not choice:
+                    remaining_pending.append(item)
+                    continue
+                if choice not in {"keep", "unlock"}:
+                    raise WorkflowError(f"旧锁 {path} 决策非法：{choice}，仅支持 keep / unlock。", 422)
+                if choice == "keep":
+                    current_val = _at(state["candidate"], path)
+                    lock_entry = {
+                        "path": path,
+                        "value": deepcopy(current_val),
+                        **({k: item[k] for k in ("object_path", "object_id") if k in item}),
+                    }
+                    active_locks = [existing for existing in active_locks if existing.get("path") != path]
+                    active_locks.append(lock_entry)
+                resolved_log.append({"path": path, "decision": choice, "previous_status": item.get("status")})
+            state.update(
+                locks=active_locks,
+                pending_lock_resolutions=remaining_pending,
+                revision=state["revision"] + 1,
+                confirmation=None,
+                proposal=None,
+                updated_at=_now(),
+            )
+            state["history"].append({
+                "action": "reconfirm_locks",
+                "revision": state["revision"],
+                "requirement_revision": state.get("requirement_revision", 1),
+                "at": state["updated_at"],
+                "resolved": resolved_log,
+            })
             return self._write(sid, state)
 
     def lock(self, sid: str, body: dict) -> dict:
@@ -394,6 +473,8 @@ class MunicipalWorkflowStore:
                 proposals = repair_proposer(deepcopy(state)) if repair_proposer else []
                 proposals = [item for item in proposals if isinstance(item, dict) and item.get("path")]
                 if proposals:
+                    from openbimagent.harness.gates import evaluate_monotonic_rollback_gate
+
                     candidate = deepcopy(state["candidate"])
                     for patch in proposals:
                         if _at(candidate, patch["path"]) != patch.get("old_value"):
@@ -401,23 +482,61 @@ class MunicipalWorkflowStore:
                         _replace(candidate, patch["path"], patch.get("value"))
                     self._check_locks(state, candidate)
                     result = self.validator(candidate, state.get("rule_context"))
-                    state.update(candidate=candidate, candidate_sha256=_hash(candidate), validation=result,
-                                 revision=state["revision"] + 1, confirmation=None, visual=None,
-                                 proposal=None, delivery={}, updated_at=_now())
-                    if isinstance(audit.get("engineering_cost"), dict):
-                        audit["engineering_cost"]["after"] = _safe_engineering_cost(candidate)
-                    state["history"].append({
-                        "action": "repair", "source": "automatic", "round": round_idx,
-                        "revision": state["revision"], "requirement_revision": requirement_revision,
-                        "at": state["updated_at"], "patches": deepcopy(proposals),
-                        "after_sha256": state["candidate_sha256"], "candidate": deepcopy(candidate),
-                        "pareto_proposals_ledger": _compact_sandbox_ledger(ledger) if ledger else None,
-                        "engineering_cost": audit.get("engineering_cost"),
-                    })
-                    self._write(sid, state)
-                    applied.extend({**deepcopy(item), "round": round_idx, "source": "automatic"} for item in proposals)
-                    audit["applied_patches"] = deepcopy(proposals)
-                snapshot = deepcopy(state)
+                    # P0-2：确定性修复同样过单调防退化回滚门（含 FAIL/UNKNOWN/REVIEW_REQUIRED 与 executable 校验）
+                    det_allowed, det_receipt = evaluate_monotonic_rollback_gate(
+                        state.get("validation"),
+                        result,
+                        source="automatic",
+                        candidate_sha256=_hash(candidate),
+                        requirement_revision=requirement_revision,
+                        locked_paths=tuple(
+                            str(item.get("path")) for item in (state.get("locks") or []) if isinstance(item, dict) and item.get("path")
+                        ),
+                    )
+                    state.setdefault("gate_receipts", []).append(det_receipt.model_dump(mode="json"))
+                    audit.setdefault("gate_receipts", []).append(det_receipt.model_dump(mode="json"))
+                    if not det_allowed:
+                        rolled_back = True
+                        rollback_reason = det_receipt.reason
+                        audit["rolled_back"] = True
+                        audit["rollback_reason"] = rollback_reason
+                        state["degradation_rollback"] = True
+                        state["auto_retry_rounds"] = max(int(state.get("auto_retry_rounds", 0)), round_idx)
+                        state["history"].append({
+                            "action": "auto_loop_rollback", "source": "automatic", "round": round_idx,
+                            "revision": state["revision"], "requirement_revision": requirement_revision,
+                            "at": _now(), "reason": rollback_reason,
+                            "patches": deepcopy(proposals),
+                            "gate_receipt": det_receipt.model_dump(mode="json"),
+                        })
+                        self._write(sid, state)
+                        proposals = []
+                        snapshot = deepcopy(state)
+                    else:
+                        state.update(candidate=candidate, candidate_sha256=_hash(candidate), validation=result,
+                                     revision=state["revision"] + 1, confirmation=None, visual=None,
+                                     proposal=None, delivery={}, updated_at=_now())
+                        if isinstance(audit.get("engineering_cost"), dict):
+                            audit["engineering_cost"]["after"] = _safe_engineering_cost(candidate)
+                        state["history"].append({
+                            "action": "repair", "source": "automatic", "round": round_idx,
+                            "revision": state["revision"], "requirement_revision": requirement_revision,
+                            "at": state["updated_at"], "patches": deepcopy(proposals),
+                            "after_sha256": state["candidate_sha256"], "candidate": deepcopy(candidate),
+                            "pareto_proposals_ledger": _compact_sandbox_ledger(ledger) if ledger else None,
+                            "engineering_cost": audit.get("engineering_cost"),
+                            "gate_receipt": det_receipt.model_dump(mode="json"),
+                        })
+                        self._write(sid, state)
+                        applied.extend({**deepcopy(item), "round": round_idx, "source": "automatic"} for item in proposals)
+                        audit["applied_patches"] = deepcopy(proposals)
+                        snapshot = deepcopy(state)
+                else:
+                    snapshot = deepcopy(state)
+
+            if rolled_back:
+                rounds_completed = round_idx
+                break
 
             skip_visual = bool(body.get("skip_visual", False))
             if skip_visual:
@@ -461,21 +580,35 @@ class MunicipalWorkflowStore:
             patches = [item for item in (last_report.get("patches") or [])
                        if isinstance(item, dict) and item.get("path")]
             if not patches:
-                converged = True
+                from openbimagent.harness.gates import evaluate_convergence_gate
+
                 rounds_completed = round_idx
                 with self._guard:
                     state = self._require_current(sid, snapshot)
+                    # P0-3 + 跨模态一致性交叉门：收敛只能由确定性状态决定，视觉报告无补丁不得在 executable=False 时宣称收敛
+                    conv_ok, conv_receipt = evaluate_convergence_gate(
+                        state.get("validation"),
+                        last_report,
+                        candidate_sha256=state.get("candidate_sha256"),
+                        requirement_revision=requirement_revision,
+                    )
+                    converged = bool(conv_ok)
+                    state.setdefault("gate_receipts", []).append(conv_receipt.model_dump(mode="json"))
+                    audit.setdefault("gate_receipts", []).append(conv_receipt.model_dump(mode="json"))
                     state.update(visual=deepcopy(last_report), confirmation=None, proposal=None, updated_at=_now())
                     state["auto_retry_rounds"] = max(int(state.get("auto_retry_rounds", 0)), round_idx)
                     state["history"].append({
                         "action": "visual", "round": round_idx, "revision": state["revision"],
                         "requirement_revision": requirement_revision, "at": state["updated_at"],
-                        "report": deepcopy(last_report), "converged": True,
+                        "report": deepcopy(last_report), "converged": converged,
+                        "gate_receipt": conv_receipt.model_dump(mode="json"),
                     })
                     self._write(sid, state)
                 break
 
             with self._guard:
+                from openbimagent.harness.gates import evaluate_monotonic_rollback_gate
+
                 state = self._require_current(sid, snapshot)
                 candidate = deepcopy(state["candidate"])
                 for patch in patches:
@@ -486,32 +619,35 @@ class MunicipalWorkflowStore:
                 result = self.validator(candidate, state.get("rule_context"))
                 before = _hard_failure_keys(state.get("validation") or {})
                 after = _hard_failure_keys(result)
-                # 严格回滚门禁：修旧引新（出现修改前不存在的新违规码）、硬违规总数
-                # 增加、或引入 obstacle_clearance 碰撞，任一成立立即回滚本轮补丁。
-                new_codes = after - before
-                obstacle_introduced = any("clash" in code or "obstacle" in code for code in new_codes)
-                if new_codes or len(after) > len(before) or obstacle_introduced:
+                # P0-1 严格单调防退化回滚门：覆盖 FAIL、UNKNOWN、REVIEW_REQUIRED、新违规码、碰撞引入与 executable 退化
+                vis_allowed, vis_receipt = evaluate_monotonic_rollback_gate(
+                    state.get("validation") or {},
+                    result,
+                    source="visual",
+                    candidate_sha256=_hash(candidate),
+                    requirement_revision=requirement_revision,
+                    locked_paths=tuple(
+                        str(item.get("path")) for item in (state.get("locks") or []) if isinstance(item, dict) and item.get("path")
+                    ),
+                )
+                state.setdefault("gate_receipts", []).append(vis_receipt.model_dump(mode="json"))
+                audit.setdefault("gate_receipts", []).append(vis_receipt.model_dump(mode="json"))
+                if not vis_allowed:
                     rolled_back = True
-                    reasons: list[str] = []
-                    if len(after) > len(before):
-                        reasons.append(f"视觉补丁使硬约束失败项从 {len(before)} 项增至 {len(after)} 项")
-                    if new_codes:
-                        reasons.append(f"引入修改前不存在的新违规码 {sorted(new_codes)}")
-                    if obstacle_introduced:
-                        reasons.append("引入 obstacle_clearance 碰撞")
-                    rollback_reason = "；".join(reasons) + "，已回滚本轮补丁。"
+                    rollback_reason = vis_receipt.reason
                     audit["rolled_back"] = True
                     audit["rollback_reason"] = rollback_reason
                     state.update(visual=deepcopy(last_report), confirmation=None, proposal=None, updated_at=_now())
                     state["auto_retry_rounds"] = max(int(state.get("auto_retry_rounds", 0)), round_idx)
                     state["degradation_rollback"] = True
                     state["history"].append({
-                        "action": "auto_loop_rollback", "round": round_idx,
+                        "action": "auto_loop_rollback", "source": "visual", "round": round_idx,
                         "revision": state["revision"], "requirement_revision": requirement_revision,
                         "at": state["updated_at"], "reason": rollback_reason,
                         "patches": deepcopy(patches),
                         "before_failures": sorted(before), "after_failures": sorted(after),
                         "before_count": len(before), "after_count": len(after),
+                        "gate_receipt": vis_receipt.model_dump(mode="json"),
                     })
                     self._write(sid, state)
                     break
@@ -606,6 +742,12 @@ class MunicipalWorkflowStore:
     def confirm(self, sid: str, body: dict) -> dict:
         with self._guard:
             state = self._current(sid, body.get("base_revision"), body.get("candidate_sha256"))
+            unresolved_conflicts = [
+                item for item in (state.get("pending_lock_resolutions") or [])
+                if isinstance(item, dict) and item.get("status") == "conflict_requires_human"
+            ]
+            if unresolved_conflicts:
+                raise WorkflowError("需求变更后存在未处理的冲突人工锁，请先在旧锁复核门禁中选择保留或解锁。")
             if not state["validation"].get("executable"):
                 raise WorkflowError("还有未解决的硬约束或必要资料缺失。请处理问题列表后确认。")
             if body.get("reviewed") is not True:
@@ -736,9 +878,58 @@ class MunicipalWorkflowStore:
                 except (json.JSONDecodeError, OSError):
                     audit = {}
             compiled = compile_and_archive_wiki_case(sid, initial_state, state, audit, base_dir=self.ontology_base_dir)
+            # E-2/E-3 统一收口：交付后只向 ExperienceService 写入 S1 候选经验，永不自动激活 S2
+            s1_record_id = None
+            try:
+                from openbimagent.harness.experience import ApplicabilityScope, ExperienceService
+
+                exp_root = (
+                    self.ontology_base_dir.parent / "experience_store"
+                    if self.ontology_base_dir is not None
+                    else self.root / "_experience_store"
+                )
+                exp_svc = ExperienceService(exp_root)
+                pos_strats = [
+                    {"entity_type": "segment", "field": "operator", "operator": op, "direction": "apply", "reason": "winning_operator"}
+                    for op in (compiled.get("winning_operators") or [])
+                ]
+                neg_strats = [
+                    {
+                        "entity_type": "segment",
+                        "field": str(p.get("path") or "parameter"),
+                        "operator": "avoid",
+                        "direction": "rollback",
+                        "reason": str(h.get("reason") or "rolled_back")[:200],
+                    }
+                    for h in history
+                    if h.get("action") == "auto_loop_rollback"
+                    for p in (h.get("patches") or [])
+                    if isinstance(p, dict)
+                ]
+                s1_rec, _ = exp_svc.record_s1_candidate(
+                    source_task_id=str(state.get("task_id") or sid),
+                    source_session_id=sid,
+                    candidate_sha256=str(state.get("candidate_sha256") or ""),
+                    requirement_revision=int(state.get("requirement_revision", 1)),
+                    failure_modes=[str(m) for m in ((s0_entry or {}).get("initial_failure_modes") or [])],
+                    positive_strategies=pos_strats,
+                    negative_antipatterns=neg_strats,
+                    scope=ApplicabilityScope(
+                        rule_context_sha256=str((state.get("validation") or {}).get("rule_context_sha256") or "") or None
+                    ),
+                    validation_summary={"executable": bool((state.get("validation") or {}).get("executable"))},
+                    human_decision=dict(confirmation) if isinstance(confirmation, dict) else None,
+                    host_receipt_id=str(delivery.get("execution_id") or "") or None,
+                )
+                if s1_rec is not None:
+                    s1_record_id = s1_rec.record_id
+            except Exception:
+                s1_record_id = None
             state["history"].append({
                 "action": "wiki_case_compiled", "revision": state["revision"],
                 "at": _now(), "case_id": compiled.get("case_id"),
+                "experience_s1_record_id": s1_record_id,
+                "experience_stage": "S1",
                 "markdown_path": compiled.get("markdown_path"),
                 "winning_operators": compiled.get("winning_operators"),
                 "total_cost_score": compiled.get("total_cost_score"),
@@ -912,8 +1103,12 @@ def _safe_engineering_cost(candidate: dict) -> dict | None:
 
 
 def _hard_failure_keys(validation: dict) -> set[str]:
+    """P0-1：硬失败与阻断统计同时覆盖 FAIL / UNKNOWN / REVIEW_REQUIRED（排除 info 与 Tier-2 特批）。"""
     return {f"{i.get('rule_id')}|{i.get('check_name')}|{i.get('object_ids')}|{i.get('field_path')}"
-            for i in validation.get("issues", []) if i.get("status") == "fail" and not _is_tier2_exempt(i)}
+            for i in validation.get("issues", [])
+            if str(i.get("status") or "").lower() in {"fail", "unknown", "review_required"}
+            and str(i.get("severity") or "error").lower() != "info"
+            and not _is_tier2_exempt(i)}
 
 
 def _failure_rule_ids(validation: dict) -> set[str]:

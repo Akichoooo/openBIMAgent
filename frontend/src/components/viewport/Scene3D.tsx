@@ -29,6 +29,12 @@ export interface Scene3DProps {
   /** 相机同步桥：master 发布、follower 跟随（对比模式下上层 Canvas 不接收指针事件，无反馈环） */
   cameraBridge?: CameraBridge | null
   cameraRole?: "master" | "follower"
+  /** 是否在 3D 视口渲染规范净距安全包络壳（Clearance Ghost） */
+  showClearanceGhost?: boolean
+  /** 3D 交互剖切面位置（0..1 沿主轴比例；null 表示关闭剖切） */
+  sectionRatio?: number | null
+  /** 当前 BCF 冲突视点（渲染 3D 红色冲突高亮球与标尺提示） */
+  activeViewpoint?: { focus_center_m?: [number, number, number] | null; detail?: string; rule_id?: string; measured_value?: any; required_value?: any } | null
 }
 
 export interface CameraBridge {
@@ -321,6 +327,9 @@ export const Scene3D: React.FC<Scene3DProps> = ({
   interactive = true,
   cameraBridge = null,
   cameraRole = "master",
+  showClearanceGhost = false,
+  sectionRatio = null,
+  activeViewpoint = null,
 }) => {
   const scene = useMemo(() => parseSceneGeometry(irData), [irData])
   const previewScene = useMemo(() => (previewIrData ? parseSceneGeometry(previewIrData) : null), [previewIrData])
@@ -509,9 +518,59 @@ export const Scene3D: React.FC<Scene3DProps> = ({
                   {o.id} · {o.kind === "aabb" ? "障碍物包围盒" : `既有管 OD ${o.outer}mm`}
                 </button>
               </Html>
+              {/* 规范最小净距安全包络壳（Clearance Ghost，GB 50289 竖向 0.15m / 水平 0.5m 参考包络） */}
+              {showClearanceGhost && o.kind === "aabb" && (
+                <mesh position={toThree(position, origin)}>
+                  <boxGeometry args={[(o.max[0] - o.min[0]) + 1.0, (o.max[2] - o.min[2]) + 0.3, (o.max[1] - o.min[1]) + 1.0]} />
+                  <meshStandardMaterial color="#ef4444" wireframe transparent opacity={0.45} depthWrite={false} />
+                </mesh>
+              )}
+              {showClearanceGhost && o.kind === "existing_pipe" && (
+                <CylinderEdge
+                  a={toThree(o.start, origin)}
+                  b={toThree(o.end, origin)}
+                  radius={(o.outer / 2000) + 0.15}
+                  color="#ef4444"
+                  opacity={0.18}
+                  capsule
+                />
+              )}
             </group>
           )
         })}
+
+        {/* 交互式 3D 桩号剖切面指示板（钉住于选定桩号，不随旋转误生成） */}
+        {sectionRatio != null && (
+          <mesh
+            position={[
+              (scene.bounds.min[0] - origin[0]) + (scene.bounds.max[0] - scene.bounds.min[0]) * sectionRatio,
+              0,
+              0,
+            ]}
+            rotation={[0, Math.PI / 2, 0]}
+          >
+            <planeGeometry args={[Math.max(8, scene.bounds.span * 0.7), Math.max(6, scene.bounds.span * 0.45)]} />
+            <meshStandardMaterial color="#0ea5e9" transparent opacity={0.14} side={THREE.DoubleSide} depthWrite={false} />
+          </mesh>
+        )}
+
+        {/* BCF 冲突视点 3D 标尺标注 */}
+        {activeViewpoint?.focus_center_m && (
+          <group position={toThree(activeViewpoint.focus_center_m, origin)}>
+            <mesh>
+              <sphereGeometry args={[0.22, 16, 16]} />
+              <meshStandardMaterial color="#ef4444" emissive="#ef4444" emissiveIntensity={0.6} />
+            </mesh>
+            <Html center zIndexRange={[10, 0]} style={{ pointerEvents: "none" }}>
+              <div className="mb-8 rounded-lg border border-rose-500/70 bg-rose-950/90 px-2 py-1 text-[10px] font-mono text-rose-100 shadow-lg whitespace-nowrap">
+                {activeViewpoint.rule_id || "BCF 冲突视点"}
+                {activeViewpoint.measured_value != null && activeViewpoint.required_value != null
+                  ? ` · 实测 ${activeViewpoint.measured_value} / 要求 ${activeViewpoint.required_value}`
+                  : ""}
+              </div>
+            </Html>
+          </group>
+        )}
       </group>
       {interactive && (
         <OrbitControls

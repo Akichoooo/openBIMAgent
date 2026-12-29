@@ -81,7 +81,11 @@
             "steer_requested",
             "steer_receipt",
             "host_event",
-            "municipal_checkpoint"
+            "municipal_checkpoint",
+            "gate_receipt",
+            "decision_summary",
+            "intent_receipt",
+            "projection_delta"
           ]
         }
       },

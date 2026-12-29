@@ -120,6 +120,7 @@ def build_m2_readonly_app(
     if settings is not None:
         app.state.mode = settings.mode
         app.state.workspace_roots = settings.workspace_roots
+        from openbimagent.harness.service import add_harness_routes
         from openbimagent.server.approvals import add_approvals
         from openbimagent.server.chat import add_chat, add_chat_stream
         from openbimagent.server.municipal_workflow import add_municipal_workflow
@@ -136,6 +137,7 @@ def build_m2_readonly_app(
         register_workspace_routes(app)
         add_workbench_io(app)
         add_municipal_workflow(app)
+        add_harness_routes(app)
     elif sessions_dir is not None:
         # 显式 M2 只读装配（无 settings）：注册语义投影 SSE；正式工作台的规范
         # 跟随端点 /events/stream 已由 add_runs 在上方注册，此处不重复、不覆盖。

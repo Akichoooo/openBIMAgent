@@ -65,8 +65,8 @@ DOOM_LOOP_SAME_CALLS = 3
 DOOM_LOOP_EXEMPT_MCP_TOOLS = frozenset({"ping", "describe_capabilities", "lookup_api"})
 """轮询/只读探测类 MCP 工具豁免 doom-loop 检测(健康检查与懒发现是合法重复)。"""
 
-MAX_STOP_GATE_BLOCKS = 8
-"""收口门禁(stop_gate)连续拦截上限;达到上限放行(Claude Code Stop hook 语义,防死锁)。"""
+MAX_STOP_GATE_BLOCKS = 2
+"""P0-4 收口门禁(stop_gate)连续无有效整改拦截上限；达到上限按 fail-closed 阻断并升级人工，绝不放行。"""
 
 MAX_INLINE_RESULT_CHARS = 6_000
 """OBSK:超过 MAX_BASH_OUTPUT_CHARS 的结果溢写落盘后,回灌模型的头部保留字符数。"""
@@ -389,8 +389,17 @@ class AgentLoop:
         # A8 doom-loop:同一工具同参数连续调用计数
         self._last_tool_key: str | None = None
         self._same_tool_count = 0
-        # D10 stop-gate 连续拦截计数(放行即清零)
+        # D10 stop-gate 连续拦截计数(放行或实质工具推进即清零)
         self._stop_blocks = 0
+        self.last_terminal_status: str = "idle"
+        self.last_stop_gate_receipt: dict[str, Any] | None = None
+        self.token_usage_totals: dict[str, int] = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "provider_calls": 0,
+        }
+        self._calibrated_bytes_per_token: float = 2.6
         # B4 压缩附带的本轮文件操作清单(去重、只记路径)
         self._files_read: set[str] = set()
         self._files_modified: set[str] = set()
@@ -449,7 +458,12 @@ class AgentLoop:
         return len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
     def _maybe_compact(self) -> None:
-        budget = int(self._context_window() * CONTEXT_BUDGET_RATIO)
+        from openbimagent.harness.spec import RunLimits
+
+        # C-1 / C-2：预留输出空间并使用真实 usage 校准的压缩压力线
+        context_win = self._context_window()
+        token_budget = RunLimits().compaction_threshold_tokens(context_win)
+        budget = min(int(context_win * CONTEXT_BUDGET_RATIO), int(token_budget * max(1.0, self._calibrated_bytes_per_token)))
         if self._estimate_tokens() <= budget:
             return
         if self._cancel_event is not None and self._cancel_event.is_set():
@@ -606,9 +620,12 @@ class AgentLoop:
         self.session.append_new(EventType.MESSAGE, {"role": "user", "content": user_input})
         self.messages.append({"role": "user", "content": user_input})
         self._cancel_event = cancel_event
+        self.last_terminal_status = "running"
+        self.last_stop_gate_receipt = None
         content = ""
         for step in range(self.max_steps):
             if cancel_event is not None and cancel_event.is_set():
+                self.last_terminal_status = "cancelled"
                 self._checkpoint(step, "cancelled")
                 return content
             if self.steer_callback is not None:
@@ -621,18 +638,42 @@ class AgentLoop:
                     self.messages.append({"role": "user", "content": steer_message})
             self._maybe_compact()
             if cancel_event is not None and cancel_event.is_set():
+                self.last_terminal_status = "cancelled"
                 self._checkpoint(step, "cancelled")
                 return content
+            req_bytes = self._estimate_tokens()
             resp = self.chat_fn(
                 role=self.role,
                 messages=self.messages,
                 tools=self._tool_schemas(),
                 cancel_event=cancel_event,
             )
+            usage = resp.get("usage") if isinstance(resp, dict) and isinstance(resp.get("usage"), dict) else None
+            if usage:
+                p_tok = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+                c_tok = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+                cached_tok = int(
+                    usage.get("cached_tokens")
+                    or (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+                    or usage.get("cache_read_input_tokens")
+                    or 0
+                )
+                self.token_usage_totals["prompt_tokens"] += max(0, p_tok)
+                self.token_usage_totals["completion_tokens"] += max(0, c_tok)
+                self.token_usage_totals["cached_tokens"] += max(0, cached_tok)
+                self.token_usage_totals["provider_calls"] += 1
+                if p_tok >= 64 and req_bytes > 0:
+                    obs = max(1.0, min(6.0, req_bytes / float(p_tok)))
+                    self._calibrated_bytes_per_token = 0.7 * self._calibrated_bytes_per_token + 0.3 * obs
             content, tool_calls, aborted = _normalize_response(resp)
             payload: dict[str, Any] = {"role": "assistant", "content": content}
             if resp.get("model_resolved"):
                 payload["gen_ai.request.model"] = resp["model_resolved"]
+            if usage:
+                if usage.get("prompt_tokens") is not None:
+                    payload["gen_ai.usage.prompt_tokens"] = int(usage["prompt_tokens"])
+                if usage.get("completion_tokens") is not None:
+                    payload["gen_ai.usage.completion_tokens"] = int(usage["completion_tokens"])
             if tool_calls:
                 payload["tool_calls"] = [
                     {
@@ -656,11 +697,14 @@ class AgentLoop:
                 ]
             self.messages.append(assistant_msg)
             if aborted:
+                self.last_terminal_status = "cancelled"
                 self._checkpoint(step, "aborted")
                 return content
             if not tool_calls:
-                # D10 收口门禁:stop_gate 判不过则强制继续(反馈回灌);连续拦截达上限放行防死锁。
-                if self.stop_gate is not None and self._stop_blocks < MAX_STOP_GATE_BLOCKS:
+                # P0-4 收口门禁（彻底取消 fail-open）：连续无有效整改达上限进入 BLOCKED/ESCALATE，绝不放行。
+                if self.stop_gate is not None:
+                    from openbimagent.harness.gates import evaluate_stop_gate_policy
+
                     feedback: str | None
                     try:
                         feedback = self.stop_gate(content)
@@ -668,6 +712,27 @@ class AgentLoop:
                         feedback = f"stop-gate 异常(fail-closed): {exc}"
                     if feedback:
                         self._stop_blocks += 1
+                        decision, receipt = evaluate_stop_gate_policy(
+                            self._stop_blocks,
+                            max_no_progress=MAX_STOP_GATE_BLOCKS,
+                            feedback=feedback,
+                        )
+                        self.last_stop_gate_receipt = receipt.model_dump(mode="json")
+                        self.session.append_new(EventType.CUSTOM, receipt.to_event_payload())
+                        if decision == "escalate":
+                            self.last_terminal_status = "blocked"
+                            escalate_msg = f"[BLOCKED/ESCALATE] {receipt.reason}"
+                            self.session.append_new(
+                                EventType.MESSAGE,
+                                {
+                                    "role": "assistant",
+                                    "content": escalate_msg,
+                                    "stop_gate_escalated": True,
+                                    "terminal_status": "blocked",
+                                },
+                            )
+                            self._checkpoint(step, "stop_gate_blocked")
+                            return escalate_msg
                         gate_content = (
                             f"[stop-gate] 收口门禁未通过(第 {self._stop_blocks}/{MAX_STOP_GATE_BLOCKS} 次): {feedback}"
                         )
@@ -676,19 +741,24 @@ class AgentLoop:
                             {"role": "user", "content": gate_content, "stop_gate": True},
                         )
                         self.messages.append(
-                            {"role": "user", "content": f"{gate_content}\n必须继续处理上述问题,不得直接结束。"}
+                            {"role": "user", "content": f"{gate_content}\n必须调用工具做有效整改，不得直接结束。"}
                         )
                         continue
                 self._stop_blocks = 0
+                self.last_terminal_status = "completed"
                 return content
+            # 发生实际工具执行时清零无整改计数
+            self._stop_blocks = 0
             for tc in tool_calls:
                 if cancel_event is not None and cancel_event.is_set():
+                    self.last_terminal_status = "cancelled"
                     self._checkpoint(step, "cancelled")
                     return content
                 result = self._execute_tool(tc)
                 self.messages.append(
                     {"role": "tool", "tool_call_id": tc["id"], "content": result["llm_view"]}
                 )
+        self.last_terminal_status = "blocked"
         self._checkpoint(self.max_steps, "max_steps")
         return content
 

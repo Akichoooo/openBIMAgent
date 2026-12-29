@@ -238,6 +238,9 @@ class ModelRegistry(BaseModel):
         diagnostics:可选调用事件汇;记录请求/尝试/计时/HTTP 状态/长度/usage 是否存在,
         不记录密钥、完整 base64 或完整 reasoning 正文。收到部分内容不等于业务成功。
         """
+        from openbimagent.harness.spec import assert_online_provider_allowed
+
+        assert_online_provider_allowed(f"ModelRegistry.chat:{role}")
         level = reasoning_level or self.reasoning_default_for(role)
         chain = self.fallback_chain(self.model_name_for_role(role))
         required = set(required_capabilities) if required_capabilities is not None else self._infer_capabilities(messages, tools)

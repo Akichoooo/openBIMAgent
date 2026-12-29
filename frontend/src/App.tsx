@@ -1,5 +1,6 @@
 import React, { Suspense, useState, useEffect, useMemo, useRef, useCallback } from "react"
-import { api, SessionItem, MunicipalState, eventSuggestsIrUpdate } from "@/services/api"
+import { api, SessionItem, MunicipalState, eventSuggestsIrUpdate, type GatePillItem, type RunProjectionSnapshot, type RunProjectionViewpoint } from "@/services/api"
+import { FloatingPromptPill } from "@/components/chat/FloatingPromptPill"
 import { getSessionTitle } from "@/components/layout/Sidebar"
 import { FloatingTopChrome, type WorkspaceViewMode } from "@/components/layout/FloatingTopChrome"
 import { ViewportToolsOverlay } from "@/components/layout/ViewportToolsOverlay"
@@ -160,6 +161,9 @@ export default function App() {
   const [selectedObjectId, setSelectedObjectId] = useState<string | null>(null)
   const [focusTarget, setFocusTarget] = useState<Point3 | null>(null)
   const [focusSeq, setFocusSeq] = useState(0)
+  const [projection, setProjection] = useState<RunProjectionSnapshot | null>(null)
+  const [activeViewpoint, setActiveViewpoint] = useState<RunProjectionViewpoint | null>(null)
+  const [queuedPrompt, setQueuedPrompt] = useState<{ text: string; seq: number } | null>(null)
   const [previewPatches, setPreviewPatches] = useState<{ path: string; value: any }[] | null>(null)
   const [gridEnabled, setGridEnabled] = useState(true)
   const [exagEnabled, setExagEnabled] = useState(true)
@@ -193,6 +197,110 @@ export default function App() {
     currentSessionIdRef.current = currentSessionId
     municipalStateRef.current = municipalState
   })
+
+  // 同步后端统一 RunProjection（保证实时 SSE、门禁状态带、固钉待办槽与历史回放同源）
+  useEffect(() => {
+    if (!currentSessionId) return
+    let cancelled = false
+    api
+      .getSessionProjection(currentSessionId)
+      .then((snap) => {
+        if (!cancelled) setProjection(snap)
+      })
+      .catch(() => {
+        // 离线或旧接口未就绪时由前端 municipalState 兜底渲染门禁带
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [currentSessionId, sessionEvents.length, municipalState?.revision, refreshTrigger])
+  const activeProjection = currentSessionId && projection?.session_id === currentSessionId ? projection : null
+
+  const handleFocusGate = useCallback(
+    (gate: GatePillItem) => {
+      const vps = activeProjection?.candidate_summary?.viewpoints || []
+      const match =
+        vps.find((v) => (gate.id === "vision" ? true : v.status === "fail" || v.status === "unknown")) || vps[0] || null
+      if (match?.focus_center_m) {
+        setActiveViewpoint(match)
+        setFocusTarget(match.focus_center_m)
+        setFocusSeq((s) => s + 1)
+        setViewMode("3d")
+        setChatFocusMode(false)
+        if (match.object_ids[0]) setSelectedObjectId(match.object_ids[0])
+        toast.info(`已飞镜到冲突视点：${match.rule_id || gate.label}`)
+      } else if (gate.id === "delivery" || gate.id === "locks_approval") {
+        setViewMode("review")
+        setChatFocusMode(false)
+      }
+    },
+    [activeProjection],
+  )
+
+  const handleResolveLock = useCallback(
+    async (path: string, decision: "keep" | "unlock") => {
+      if (!currentSessionId || !municipalState) return
+      setMunicipalBusy("reconfirm_locks")
+      try {
+        const res = await api.reconfirmMunicipalLocks(currentSessionId, {
+          base_revision: municipalState.revision,
+          candidate_sha256: municipalState.candidate_sha256,
+          decisions: { [path]: decision },
+        })
+        setMunicipalState(res.state)
+        setRefreshTrigger((c) => c + 1)
+        toast.success(decision === "keep" ? `已续认旧锁 ${path}` : `已解除冲突锁 ${path}`)
+      } catch (err: any) {
+        toast.error(err?.message || "旧锁复核失败")
+      } finally {
+        setMunicipalBusy("")
+      }
+    },
+    [currentSessionId, municipalState],
+  )
+
+  const handleQuickGlobalOptimize = useCallback(async () => {
+    if (!currentSessionId) {
+      toast.info("请先新建或选择一个市政工程会话")
+      return
+    }
+    setMunicipalBusy("optimize_global")
+    try {
+      const res = await api.optimizeMunicipalGlobal(currentSessionId)
+      if (res.feasible && Array.isArray(res.patches) && res.patches.length > 0) {
+        setPreviewPatches(res.patches)
+        toast.success(`HiGHS MILP 全局最优解已预览（${res.patches.length} 项参数优化，造价=${res.objective_cost}）`)
+      } else if (!res.feasible) {
+        toast.error(res.notes || "全局约束不可满足，请查看 Unsat Core")
+      } else {
+        toast.info("当前方案已处于全局最优区间")
+      }
+    } catch (err: any) {
+      toast.error(err?.message || "全局优化请求失败")
+    } finally {
+      setMunicipalBusy("")
+    }
+  }, [currentSessionId])
+
+  const handleQuickHydraulicCheck = useCallback(async () => {
+    if (!currentSessionId) {
+      toast.info("请先新建或选择一个市政工程会话")
+      return
+    }
+    setMunicipalBusy("hydraulic_check")
+    try {
+      const res = await api.checkMunicipalHydraulics(currentSessionId)
+      if (res.ok) {
+        toast.success(res.summary || "多管径动态波水力校核通过")
+      } else {
+        toast.warning(res.summary || "水力校核存在充满度/流速/回水超限项")
+      }
+    } catch (err: any) {
+      toast.error(err?.message || "水力校核请求失败")
+    } finally {
+      setMunicipalBusy("")
+    }
+  }, [currentSessionId])
 
   useEffect(() => {
     const onFsChange = () => setIsFullscreen(document.fullscreenElement === viewportContainerRef.current)
@@ -1234,6 +1342,7 @@ export default function App() {
                     onSelectObject={setSelectedObjectId}
                     focusTarget={focusTarget}
                     focusSeq={focusSeq}
+                    activeViewpoint={activeViewpoint}
                     issueIds={problemSummary.issueObjectIds}
                     warningIds={problemSummary.warningObjectIds}
                     lockedIds={problemSummary.lockedObjectIds}
@@ -1385,6 +1494,31 @@ export default function App() {
           />
         )}
 
+        {/* 无限画布底栏 Stitch/Figma 悬浮命令胶囊（右侧对话抽屉收起时展示，不挡 3D 视口） */}
+        {!showRightChat && !chatFocusMode && viewMode !== "review" && (
+          <FloatingPromptPill
+            selectedObjectId={selectedObjectId}
+            onClearSelection={() => setSelectedObjectId(null)}
+            pendingCount={
+              (activeProjection?.pinned_actions?.length || 0) +
+              agentStatus.pendingApprovals +
+              agentStatus.pendingQuestions
+            }
+            running={agentStatus.running}
+            modelLabel={agentStatus.currentModel}
+            onSubmitPrompt={(text) => {
+              setQueuedPrompt({ text, seq: Date.now() })
+            }}
+            onOpenDrawer={() => {
+              setShowRightChat(true)
+              writeStored("openbim_panel_right", "true")
+            }}
+            onQuickOptimize={activeMunicipalState ? handleQuickGlobalOptimize : undefined}
+            onQuickHydraulic={activeMunicipalState ? handleQuickHydraulicCheck : undefined}
+            busyAction={!!municipalBusy || autoRefining}
+          />
+        )}
+
         {/* 单实例保活智能体对话容器：在全宽聚焦 / 右侧浮卡 / 隐藏收起之间切换时不卸载，确保 SSE、命令监听与草稿不中断 */}
         <div
           style={!chatFocusMode && showRightChat ? { width: chatWidth } : undefined}
@@ -1435,6 +1569,12 @@ export default function App() {
               onQuickExportVectorworks={handleQuickExportVectorworks}
               onAutoRefine={handleAutoRefine}
               autoRefining={autoRefining}
+              projection={activeProjection}
+              selectedObjectId={selectedObjectId}
+              onClearSelection={() => setSelectedObjectId(null)}
+              onFocusGate={handleFocusGate}
+              onResolveLock={handleResolveLock}
+              queuedPrompt={queuedPrompt}
             />
           </div>
         </div>

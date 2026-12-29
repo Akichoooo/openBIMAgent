@@ -355,9 +355,20 @@ def check_visual(
     iteration_round: int = 1,
     prior_iteration_patches: list[dict] | None = None,
 ) -> dict:
+    from openbimagent.harness.spec import OfflineModeViolationError, assert_online_provider_allowed
     from openbimagent.vision.municipal import MunicipalVLMCritic, render_municipal_preview
 
     started = time.perf_counter()
+    try:
+        assert_online_provider_allowed("municipal_actions.check_visual")
+    except OfflineModeViolationError as exc:
+        return _failure(
+            state,
+            code="offline_mode_blocked",
+            stage="prerequisites",
+            message=str(exc),
+            duration_ms=int((time.perf_counter() - started) * 1000),
+        )
     if not state["validation"].get("compiled_ir"):
         return _failure(
             state,

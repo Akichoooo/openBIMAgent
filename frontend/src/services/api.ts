@@ -15,6 +15,101 @@ export interface SessionItem {
   workspace?: string
 }
 
+export interface GateReceiptItem {
+  receipt_id?: string
+  gate_id: string
+  stage: string
+  verdict: "allow" | "block" | "rollback" | "require_human" | "review_required"
+  rule_ids?: string[]
+  candidate_sha256?: string | null
+  requirement_revision?: number | null
+  reason: string
+  remediation_hint?: string
+  actionable_diagnostics?: {
+    error_code?: string
+    violated_rules?: Array<Record<string, any>>
+    blocking_locks?: string[]
+    actionable_parameters?: string[]
+    unsat_core?: string[]
+    suggested_actions?: string[]
+  } | null
+  metadata?: Record<string, any>
+  at?: string
+}
+
+export interface GatePillItem {
+  id: "rules" | "solver" | "vision" | "locks_approval" | "delivery" | string
+  label: string
+  status: "pass" | "fail" | "unknown" | "review_required" | "running" | "idle"
+  summary: string
+  receipt?: GateReceiptItem | null
+}
+
+export interface PinnedActionItem {
+  id: string
+  kind: "approval" | "question" | "lock_reconfirm" | "rollback" | "error" | "gate_blocked" | string
+  title: string
+  detail?: string
+  remediation?: string
+  dry_run_manifest?: {
+    target?: string | null
+    candidate_sha256?: string | null
+    revision?: number | null
+    params?: Record<string, any>
+  }
+  raw?: Record<string, any>
+}
+
+export interface RunProjectionViewpoint {
+  viewpoint_id: string
+  rule_id?: string
+  check_name?: string
+  status: string
+  detail: string
+  object_ids: string[]
+  field_path?: string | null
+  measured_value?: any
+  required_value?: any
+  unit?: string | null
+  focus_center_m?: [number, number, number] | null
+  nbv?: Record<string, any> | null
+}
+
+export interface RunProjectionSnapshot {
+  projection_version: string
+  session_id: string
+  run_id?: string | null
+  engine?: string
+  status: string
+  goal: string
+  stage: string
+  active_action: string
+  elapsed_ms: number
+  blocking_reason?: string | null
+  budget: { prompt_tokens: number; completion_tokens: number; total_tokens: number }
+  gate_rail: GatePillItem[]
+  gate_receipts: GateReceiptItem[]
+  gate_interceptions?: { totals: Record<string, number>; by_gate: Record<string, Record<string, number>> }
+  pinned_actions: PinnedActionItem[]
+  turns: Array<Record<string, any>>
+  subagent_tree: Array<Record<string, any>>
+  candidate_summary: {
+    revision?: number | null
+    requirement_revision?: number | null
+    candidate_sha256?: string | null
+    executable: boolean
+    blocking_count: number
+    locks_count: number
+    degradation_rollback: boolean
+    diffs: Array<Record<string, any>>
+    viewpoints: RunProjectionViewpoint[]
+  }
+  ir_updated_seq: number
+  last_event_id?: string | null
+  event_count: number
+  projected_at: string
+}
+
 export interface MunicipalVisualIssue {
   observation_kind?: "locatable_suspicion" | "insufficient_evidence" | "parameter_check"
   evidence_source?: "visual_observation" | "deterministic_reference" | "uncertain"
@@ -142,6 +237,9 @@ export interface MunicipalState {
   candidate_sha256: string
   review_token: string
   candidate: Record<string, any>
+  rule_context?: Record<string, any> | null
+  pending_lock_resolutions?: Array<Record<string, any>>
+  gate_receipts?: GateReceiptItem[]
   validation: { executable: boolean; compiled_ir: any; issues: any[]; [key: string]: any }
   locks: { path: string; value: any }[]
   proposal: { proposal_id: string; patches: { path: string; old_value: any; value: any; reason?: string }[] } | null
@@ -439,16 +537,23 @@ export function buildSessionEventsStreamUrl(sessionId: string): string {
   return token ? `${base}&token=${encodeURIComponent(token)}` : base
 }
 
-/** 事件是否暗示 compiled_utility_ir 产物已新建/更新（驱动 3D 视口免手动刷新） */
+/** 事件是否明确声明 IR / 候选状态更新（U-8：优先读取结构化事件类型，淘汰自然语言猜测） */
 export function eventSuggestsIrUpdate(ev: SessionEvent): boolean {
   const p = ev.payload || {}
-  if (p.ir || p.result_ir) return true
+  if (p.ir || p.result_ir || p.ir_updated === true) return true
+  if (p.customType === "municipal_checkpoint" || p.customType === "projection_delta") return true
   if (p.customType === "artifact_committed" && p.artifact) {
     const a = p.artifact
-    const hay = `${a.kind || ""} ${a.path || ""} ${a.relative_path || ""}`.toLowerCase()
+    const kind = String(a.kind || "").toLowerCase()
+    if (kind === "compiled_utility_ir" || kind === "ir") return true
+    const hay = `${kind} ${a.path || ""} ${a.relative_path || ""}`.toLowerCase()
     if (hay.includes("compiled_utility_ir")) return true
   }
   if (ev.type === "tool_call") {
+    const ui = p.result_ui_view
+    if (ui && typeof ui === "object" && (ui.ir_updated || ui.compiled_ir || ui.candidate_sha256)) {
+      return true
+    }
     const views = [p.args_summary, p.result_llm_view, p.result_ui_view]
     for (const v of views) {
       const s = typeof v === "string" ? v : v ? JSON.stringify(v) : ""
@@ -1503,6 +1608,83 @@ export const api = {
   async resetConstraints(): Promise<ProjectConstraintsResponse> {
     return request<ProjectConstraintsResponse>("/api/v1/settings/constraints", {
       method: "DELETE",
+    })
+  },
+
+  // ---- Unified RunProjection / Policy / 8+5 Gates / Phase 4 Precision Endpoints ----
+  async getSessionProjection(sessionId: string): Promise<RunProjectionSnapshot> {
+    return request<RunProjectionSnapshot>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/projection`)
+  },
+
+  async getMunicipalPolicy(sessionId: string, offline = false): Promise<{
+    session_id: string
+    policy: { allowed_actions: string[]; forbidden_actions: Array<{ action: string; reason: string; gate_id: string }>; required_human_actions: string[]; can_claim_success: boolean }
+    gate_rail: GatePillItem[]
+    gate_receipts: GateReceiptItem[]
+    gate_interceptions?: { totals: Record<string, number>; by_gate: Record<string, Record<string, number>> }
+  }> {
+    return request(`/api/v1/municipal/${encodeURIComponent(sessionId)}/policy?offline=${offline ? "true" : "false"}`)
+  },
+
+  async reconfirmMunicipalLocks(
+    sessionId: string,
+    body: { base_revision: number; candidate_sha256: string; decisions: Record<string, "keep" | "unlock"> },
+  ): Promise<{ state: MunicipalState }> {
+    return request(`/api/v1/municipal/${encodeURIComponent(sessionId)}/locks/reconfirm`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    })
+  },
+
+  async optimizeMunicipalGlobal(
+    sessionId: string,
+    body: { allow_tier2_encasement?: boolean; max_burial_depth_m?: number; max_drop_height_m?: number } = {},
+  ): Promise<Record<string, any>> {
+    return request(`/api/v1/municipal/${encodeURIComponent(sessionId)}/optimize-global`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    })
+  },
+
+  async sandboxBranchMunicipal(sessionId: string, body: Record<string, any> = {}): Promise<Record<string, any>> {
+    return request(`/api/v1/municipal/${encodeURIComponent(sessionId)}/sandbox-branch`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    })
+  },
+
+  async checkMunicipalHydraulics(sessionId: string, body: Record<string, any> = {}): Promise<Record<string, any>> {
+    return request(`/api/v1/municipal/${encodeURIComponent(sessionId)}/hydraulic-check`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    })
+  },
+
+  async prepareVisualQa(sessionId: string, body: Record<string, any> = {}): Promise<Record<string, any>> {
+    return request(`/api/v1/municipal/${encodeURIComponent(sessionId)}/visual-qa`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    })
+  },
+
+  async listExperience(stage?: "S0" | "S1" | "S2" | "RETIRED"): Promise<{ records: Array<Record<string, any>> }> {
+    const q = stage ? `?stage=${encodeURIComponent(stage)}` : ""
+    return request(`/api/v1/experience${q}`)
+  },
+
+  async promoteExperience(
+    recordId: string,
+    body: { confirmed_by: string; confirmation_note?: string; verified_task_id?: string; replay_verified?: boolean },
+  ): Promise<Record<string, any>> {
+    return request(`/api/v1/experience/${encodeURIComponent(recordId)}/promote`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
     })
   },
 }
