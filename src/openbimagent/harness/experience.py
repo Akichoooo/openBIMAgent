@@ -20,6 +20,7 @@ import hashlib
 import json
 import re
 import threading
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -152,11 +153,55 @@ class ExperienceRecord(BaseModel):
 
 
 class ExperienceService:
-    """统一经验服务：append-only JSONL 真值 + 可重建索引 + 只读 Markdown 视图。"""
+    """统一经验服务：append-only JSONL 真值 + 可重建索引 + 服务端实证验真 + 只读 Markdown 视图。"""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        task_verifier: Callable[[str], dict[str, Any] | None] | None = None,
+        managed_artifacts_dir: Path | None = None,
+    ) -> None:
         self.root = Path(root)
+        self._task_verifier = task_verifier
+        self._managed_artifacts_dir = (
+            Path(managed_artifacts_dir) if managed_artifacts_dir is not None else (self.root / "replay_artifacts")
+        )
         self._lock = threading.RLock()
+
+    @property
+    def managed_artifacts_dir(self) -> Path:
+        return self._managed_artifacts_dir.resolve()
+
+    def write_managed_replay_artifact(
+        self,
+        *,
+        record_id: str,
+        verified_task_id: str,
+        verified_candidate_sha256: str,
+        validation_passed: bool,
+        host_receipt_id: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> tuple[Path, str]:
+        """在受管回放目录内写入结构化 JSON 验真工件，返回 (path, sha256)。"""
+        out_dir = self.managed_artifacts_dir
+        out_dir.mkdir(parents=True, exist_ok=True)
+        safe_rec = re.sub(r"[^A-Za-z0-9_-]", "_", str(record_id))[:48]
+        safe_task = re.sub(r"[^A-Za-z0-9_-]", "_", str(verified_task_id))[:48]
+        artifact_path = out_dir / f"replay-{safe_rec}-{safe_task}-{uuid4().hex[:8]}.json"
+        payload = {
+            "schema": "openbimagent.replay_artifact.v1",
+            "record_id": str(record_id),
+            "verified_task_id": str(verified_task_id),
+            "verified_candidate_sha256": str(verified_candidate_sha256),
+            "validation_passed": bool(validation_passed),
+            "host_receipt_id": str(host_receipt_id) if host_receipt_id else None,
+            "details": dict(details or {}),
+            "written_at": _utc_now(),
+        }
+        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False).encode("utf-8")
+        artifact_path.write_bytes(raw)
+        return artifact_path, hashlib.sha256(raw).hexdigest()
 
     @property
     def _events_path(self) -> Path:
@@ -362,11 +407,19 @@ class ExperienceService:
         )
         return saved, receipt
 
-    @staticmethod
     def _validate_evidence_payload(
+        self,
         rec: ExperienceRecord,
         raw: ReplayVerificationEvidence | dict[str, Any],
     ) -> tuple[ReplayVerificationEvidence | None, str]:
+        """服务端单点真值验真（防伪造晋升）：
+        1. 拒绝同任务自证与 validation_passed=False；
+        2. 若提供 replay_artifact_path：必须位于受管目录 managed_artifacts_dir 内、带匹配 SHA-256、
+           且为合法结构化 JSON，内容里的 record_id / verified_task_id / verified_candidate_sha256 /
+           validation_passed 全部与声称一致（普通文本文件或目录外路径一律拦截）；
+        3. 若提供 host_receipt_id（或依赖跨任务实证）：必须通过服务端 task_verifier 查询真实任务记录，
+           核验 verified_task_id 存在、candidate_sha256 匹配、validation.executable=True 且 delivery 回执一致。
+        """
         try:
             ev = raw if isinstance(raw, ReplayVerificationEvidence) else ReplayVerificationEvidence.model_validate(
                 {**raw, "record_id": raw.get("record_id") or rec.record_id}
@@ -379,19 +432,79 @@ class ExperienceService:
             return None, f"禁止同任务自证（verified_task_id == source_task_id == {rec.source_task_id}）"
         if not ev.validation_passed:
             return None, "验真凭据显示 validation_passed=False，不可用于 S2 晋升"
-        has_host_receipt = bool(str(ev.host_receipt_id or "").strip())
-        has_valid_artifact = False
+
+        artifact_verified = False
         if ev.replay_artifact_path:
-            p = Path(ev.replay_artifact_path)
+            try:
+                p = Path(ev.replay_artifact_path).resolve()
+            except OSError as exc:
+                return None, f"回放验真工件路径非法：{exc}"
+            managed_root = self.managed_artifacts_dir
+            if not p.is_relative_to(managed_root):
+                return None, f"回放验真工件必须位于受管目录 {managed_root} 内，拒绝任意外部文件：{p}"
             if not p.is_file():
                 return None, f"回放验真工件文件不存在：{p}"
-            if ev.replay_artifact_sha256:
-                actual = hashlib.sha256(p.read_bytes()).hexdigest()
-                if actual != ev.replay_artifact_sha256:
-                    return None, "回放验真工件 SHA-256 校验不匹配（文件被篡改或版本漂移）"
-            has_valid_artifact = True
-        if not has_host_receipt and not has_valid_artifact:
-            return None, "缺少可核验的宿主回执 ID（host_receipt_id）或真实落盘回放工件（replay_artifact_path）"
+            raw_bytes = p.read_bytes()
+            actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+            if not ev.replay_artifact_sha256 or actual_sha != ev.replay_artifact_sha256:
+                return None, "回放验真工件缺少有效或匹配的 SHA-256 校验值（防篡改/防伪造）"
+            try:
+                art_doc = json.loads(raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                return None, f"回放验真工件不是合法 JSON 结构（拒绝普通文本或损坏文件）：{exc}"
+            if not isinstance(art_doc, dict) or art_doc.get("schema") != "openbimagent.replay_artifact.v1":
+                return None, "回放验真工件缺少受管 schema 标识（openbimagent.replay_artifact.v1）"
+            if str(art_doc.get("record_id") or "") != rec.record_id:
+                return None, "回放验真工件内容中的 record_id 与目标经验不匹配"
+            if str(art_doc.get("verified_task_id") or "") != ev.verified_task_id:
+                return None, "回放验真工件内容中的 verified_task_id 与提交凭据不匹配"
+            if str(art_doc.get("verified_task_id") or "") == rec.source_task_id:
+                return None, "回放验真工件禁止绑定源任务自身"
+            if str(art_doc.get("verified_candidate_sha256") or "") != ev.verified_candidate_sha256:
+                return None, "回放验真工件内容中的 verified_candidate_sha256 与提交凭据不匹配"
+            if art_doc.get("validation_passed") is not True:
+                return None, "回放验真工件记录 validation_passed != True"
+            artifact_verified = True
+
+        server_task_verified = False
+        has_host_receipt = bool(str(ev.host_receipt_id or "").strip())
+        if has_host_receipt:
+            if self._task_verifier is None:
+                return (
+                    None,
+                    "未配置服务端任务核验器（task_verifier），禁止仅凭自报 host_receipt_id 晋升 S2；"
+                    "请接入服务端运行记录核验或提供受管目录内的真实回放工件（不附加未核验的 host_receipt_id）。",
+                )
+            task_state = self._task_verifier(ev.verified_task_id)
+            if not isinstance(task_state, dict):
+                return None, f"服务端运行记录中不存在独立任务 verified_task_id={ev.verified_task_id!r}"
+            task_cand_sha = str(task_state.get("candidate_sha256") or "")
+            if not task_cand_sha or task_cand_sha != ev.verified_candidate_sha256:
+                return (
+                    None,
+                    f"服务端任务 {ev.verified_task_id} 的 candidate_sha256 与提交凭据不匹配（防伪造候选哈希）",
+                )
+            task_val = task_state.get("validation") if isinstance(task_state.get("validation"), dict) else {}
+            if not bool(task_val.get("executable")):
+                return None, f"服务端任务 {ev.verified_task_id} 的确定性校核未通过（executable != True）"
+            delivery = task_state.get("delivery") if isinstance(task_state.get("delivery"), dict) else {}
+            receipt = delivery.get("receipt") if isinstance(delivery.get("receipt"), dict) else {}
+            if delivery.get("status") not in {"completed", "partial"} or not receipt:
+                return None, f"服务端任务 {ev.verified_task_id} 尚未完成有效宿主交付，禁止凭自报回执晋升"
+            valid_receipt_ids = {
+                str(delivery.get("execution_id") or "").strip(),
+                str(receipt.get("execution_id") or "").strip(),
+                str(receipt.get("receipt_id") or "").strip(),
+            } - {""}
+            if str(ev.host_receipt_id).strip() not in valid_receipt_ids:
+                return (
+                    None,
+                    f"提交的 host_receipt_id={ev.host_receipt_id!r} 与服务端任务 {ev.verified_task_id} 的真实宿主回执不匹配",
+                )
+            server_task_verified = True
+
+        if not artifact_verified and not server_task_verified:
+            return None, "缺少服务端实证核验的跨任务宿主回执或受管目录内的真实结构化回放工件"
         return ev, "ok"
 
     def record_verification_evidence(

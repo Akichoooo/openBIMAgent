@@ -15,7 +15,7 @@ import threading
 from typing import Any, Callable
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 
 from openbimagent.harness.storage import KeyValueRepository
 from openbimagent.server.municipal.state_io import (
@@ -745,8 +745,13 @@ class MunicipalWorkflowStore:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"session_id": sid, "runs": runs}, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
 
-    def confirm(self, sid: str, body: dict) -> dict:
-        from openbimagent.harness.gates import evaluate_completion_gate
+    def confirm(self, sid: str, body: dict, *, actor: str | None = None) -> dict:
+        from openbimagent.harness.gates import (
+            GateReceipt,
+            GateVerdict,
+            _visual_is_hard_fail,
+            evaluate_completion_gate,
+        )
 
         with self._guard:
             state = self._current(sid, body.get("base_revision"), body.get("candidate_sha256"))
@@ -763,22 +768,102 @@ class MunicipalWorkflowStore:
                 raise WorkflowError("请核对当前模型及检查范围后明确确认。", 422)
             if body.get("review_token") != _review_token(state):
                 raise WorkflowError("检查结果已更新，请重新加载并核对当前证据后确认。")
-            # 统一完成门核验：confirm() 即人工显式复核并签章（reviewed=True + review_token 绑定视觉证据哈希），
-            # 因此此处放行已人工审阅的视觉状态（含 review_required / not_run），但仍严格阻断任何确定性/旧锁问题
+
+            effective_actor = str(actor if actor is not None else "human:web-operator").strip()
+            visual = state.get("visual") if isinstance(state.get("visual"), dict) else None
+            vis_sha = _hash(visual) if visual else None
+            vis_hard_fail, vis_hard_findings = _visual_is_hard_fail(visual)
+            visual_exception: dict[str, Any] | None = None
+
+            if vis_hard_fail:
+                if body.get("visual_override") is not True:
+                    raise WorkflowError(
+                        f"视觉检查结果为 FAIL（{len(vis_hard_findings)} 项失败证据），普通确认已阻断；"
+                        "请修复后重新视觉复核，或由授权工程师走显式例外豁免流程"
+                        "（需同时提交 visual_override=True、override_confirm=True、"
+                        f"不少于 8 字的 override_reason 与绑定当前视觉哈希 override_visual_sha256={vis_sha}）。",
+                        409,
+                    )
+                if body.get("override_confirm") is not True:
+                    raise WorkflowError(
+                        "视觉 FAIL 例外豁免需要二次显式确认（override_confirm=True），禁止单次勾选直接放行。",
+                        422,
+                    )
+                override_reason = str(body.get("override_reason") or "").strip()
+                if len(override_reason) < 8:
+                    raise WorkflowError(
+                        "视觉 FAIL 例外豁免必须填写明确工程理由（override_reason 不少于 8 个字符）。",
+                        422,
+                    )
+                if body.get("override_visual_sha256") != vis_sha:
+                    raise WorkflowError(
+                        "视觉 FAIL 例外豁免缺少或未绑定当前视觉证据哈希（override_visual_sha256 不匹配），请刷新视觉报告后重试。",
+                        409,
+                    )
+                if not effective_actor:
+                    raise WorkflowError("视觉 FAIL 例外豁免必须由已认证操作人发起。", 401)
+                claimed_actor = str(body.get("override_actor") or "").strip()
+                if claimed_actor and claimed_actor != effective_actor:
+                    raise WorkflowError(
+                        f"禁止伪造豁免操作人：override_actor={claimed_actor!r} 与已认证身份 {effective_actor!r} 不一致。",
+                        403,
+                    )
+                visual_review = "overridden_with_exception"
+                visual_exception = {
+                    "actor": effective_actor,
+                    "reason": override_reason,
+                    "visual_sha256": vis_sha,
+                    "failed_findings_count": len(vis_hard_findings),
+                    "failed_findings": vis_hard_findings[:10],
+                    "confirmed_extra": True,
+                    "at": _now(),
+                }
+                override_receipt = GateReceipt(
+                    gate_id="visual_fail_human_override",
+                    stage="vision",
+                    verdict=GateVerdict.ALLOW,
+                    candidate_sha256=state["candidate_sha256"],
+                    requirement_revision=int(state.get("requirement_revision", 1)),
+                    reason=f"授权操作人 {effective_actor} 显式例外豁免视觉 FAIL：{override_reason}",
+                    metadata={
+                        "visual_sha256": vis_sha,
+                        "failed_findings_count": len(vis_hard_findings),
+                        "confirmed_extra": True,
+                    },
+                )
+                state.setdefault("gate_receipts", []).append(override_receipt.model_dump(mode="json"))
+            else:
+                visual_review = (
+                    "reviewed"
+                    if visual and visual.get("status") != "unavailable" and not visual.get("failure_code")
+                    else "not_run_acknowledged"
+                )
+
+            confirmation_payload: dict[str, Any] = {
+                "revision": state["revision"],
+                "requirement_revision": int(state.get("requirement_revision", 1)),
+                "candidate_sha256": state["candidate_sha256"],
+                "validation_sha256": _hash(state["validation"]),
+                "visual_sha256": vis_sha,
+                "visual_review": visual_review,
+                "at": _now(),
+                "actor": effective_actor or "human:web-operator",
+            }
+            if visual_exception is not None:
+                confirmation_payload["visual_exception"] = visual_exception
+
+            # 统一完成门核验：将真实 visual 状态与新确认凭证一并送入 evaluate_completion_gate（绝不置空 visual 绕门）
             gate_ok, gate_receipt = evaluate_completion_gate(
-                {**state, "visual": None},
+                {**state, "confirmation": confirmation_payload},
                 require_visual=False,
-                require_human_confirmation=False,
+                require_human_confirmation=True,
             )
             state.setdefault("gate_receipts", []).append(gate_receipt.model_dump(mode="json"))
             if not gate_ok:
                 raise WorkflowError(gate_receipt.reason)
-            state["confirmation"] = {"revision": state["revision"], "candidate_sha256": state["candidate_sha256"],
-                                     "validation_sha256": _hash(state["validation"]),
-                                     "visual_sha256": _hash(state["visual"]) if state.get("visual") else None,
-                                     "visual_review": "reviewed" if state.get("visual") and state["visual"].get("status") != "unavailable" and not state["visual"].get("failure_code") else "not_run_acknowledged",
-                                     "at": _now(), "actor": "human:web-operator"}
-            state["history"].append({"action": "confirm", **state["confirmation"]})
+
+            state["confirmation"] = confirmation_payload
+            state["history"].append({"action": "confirm", **confirmation_payload})
             return self._write(sid, state)
 
     def export(self, sid: str, body: dict, exporter: Callable) -> dict:
@@ -798,7 +883,7 @@ class MunicipalWorkflowStore:
             if not confirmation or confirmation["revision"] != state["revision"] or confirmation["candidate_sha256"] != state["candidate_sha256"]:
                 raise WorkflowError("请先确认当前版本，修改参数后需要重新确认。")
             export_ok, export_receipt = evaluate_completion_gate(
-                {**state, "visual": None},
+                state,
                 require_visual=False,
                 require_human_confirmation=True,
             )
@@ -978,7 +1063,7 @@ class MunicipalWorkflowStore:
             if not confirmation or confirmation["revision"] != state["revision"] or confirmation["candidate_sha256"] != state["candidate_sha256"]:
                 raise WorkflowError("请先确认当前版本，修改参数后需要重新确认。")
             export_ok, export_receipt = evaluate_completion_gate(
-                {**state, "visual": None},
+                state,
                 require_visual=False,
                 require_human_confirmation=True,
             )
@@ -1225,17 +1310,29 @@ def add_municipal_workflow(
         return FileResponse(path, media_type="image/png", headers={"Cache-Control": "no-store"})
 
     @app.post("/api/v1/municipal/{session_id}/{action}", tags=["Municipal workbench"])
-    def act(session_id: str, action: str, body: dict):
+    def act(session_id: str, action: str, body: dict, request: Request):
         from openbimagent.server.municipal_actions import (
             check_visual,
             export_revision,
             propose_repairs,
             retry_ifc_delivery,
         )
+        if action == "confirm":
+            req_actor = getattr(request.state, "actor", None)
+            if body.get("visual_override") is True and not str(req_actor or "").strip():
+                raise HTTPException(401, detail="视觉 FAIL 例外豁免必须由已认证操作人发起。")
+
+            def _confirm_with_actor(sid: str, data: dict) -> dict:
+                return store.confirm(sid, data, actor=req_actor)
+
+            result = call(session_id, _confirm_with_actor, body)
+            record_checkpoint(session_id, action, result)
+            return {"state": result}
+
         actions = {"lock": (store.lock, ()), "propose": (store.propose, (propose_repairs,)),
                    "apply": (store.apply, ()), "visual": (store.visual, (check_visual,)),
                    "auto-refine": (store.iterative_refine, (propose_repairs, check_visual)),
-                   "confirm": (store.confirm, ()), "export": (store.export, (export_revision,)),
+                   "export": (store.export, (export_revision,)),
                    "ifc-retry": (store.retry_ifc, (retry_ifc_delivery,))}
         if action not in actions:
             raise HTTPException(404, detail="未知管网操作")

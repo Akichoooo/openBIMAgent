@@ -32,6 +32,7 @@ from openbimagent.harness.gates import (
     blocking_issue_identities,
     can_claim_success,
     evaluate_completion_gate,
+    evaluate_convergence_gate,
     evaluate_monotonic_rollback_gate,
     evaluate_stagnation_gate,
     evaluate_stop_gate_policy,
@@ -44,7 +45,9 @@ from openbimagent.harness.policy_rules import (
 )
 from openbimagent.harness.spec import (
     BudgetExceededError,
+    CandidateEvidenceReceipt,
     ExecutionMandate,
+    OfflineModeViolationError,
     RunContext,
     canonical_sha256,
     run_context_scope,
@@ -269,10 +272,12 @@ class ToolGateway:
         idempotency_key: str | None = None,
         timeout_s: float | None = None,
         cancel_event: threading.Event | None = None,
+        run_context: RunContext | None = None,
     ) -> ToolGatewayResult:
         started = time.perf_counter()
         raw_args = dict(args or {})
-        effective_mandate = mandate or (self._ctx.mandate if self._ctx else None)
+        active_ctx = run_context or self._ctx
+        effective_mandate = mandate or (active_ctx.mandate if active_ctx else None)
 
         if name not in self._handlers:
             return self._record_audit(
@@ -287,6 +292,25 @@ class ToolGateway:
 
         # 1. Mandate 权限检查
         if effective_mandate is not None:
+            if name.startswith("action:"):
+                act_name = name.split(":", 1)[1]
+                if act_name not in effective_mandate.allowed_actions:
+                    receipt = GateReceipt(
+                        gate_id="tool_gateway_mandate",
+                        stage="runtime",
+                        verdict=GateVerdict.BLOCK,
+                        reason=f"ExecutionMandate 拒绝控制器动作 {act_name}（depth={effective_mandate.depth}）。",
+                    )
+                    return self._record_audit(
+                        ToolGatewayResult(
+                            tool_name=name,
+                            status="denied",
+                            llm_view=receipt.reason,
+                            ui_view={"error_code": "MANDATE_ACTION_DENIED"},
+                            duration_ms=int((time.perf_counter() - started) * 1000),
+                            gate_receipt=receipt.model_dump(mode="json"),
+                        )
+                    )
             if name in self._write_tools and not effective_mandate.can_write_host:
                 receipt = GateReceipt(
                     gate_id="tool_gateway_mandate",
@@ -340,7 +364,7 @@ class ToolGateway:
                 )
 
         # 3. 预算、截止时间与取消信号检查
-        parent_cancel = cancel_event or (self._ctx.cancel_event if self._ctx else None)
+        parent_cancel = cancel_event or (active_ctx.cancel_event if active_ctx else None)
         if parent_cancel is not None and parent_cancel.is_set():
             return self._record_audit(
                 ToolGatewayResult(
@@ -351,10 +375,10 @@ class ToolGateway:
                     duration_ms=int((time.perf_counter() - started) * 1000),
                 )
             )
-        if self._ctx is not None:
+        if active_ctx is not None:
             try:
-                self._ctx.check_deadline()
-                self._ctx.ledger.check_budget()
+                active_ctx.check_deadline()
+                active_ctx.ledger.check_budget()
             except BudgetExceededError as exc:
                 return self._record_audit(
                     ToolGatewayResult(
@@ -381,7 +405,7 @@ class ToolGateway:
             step_cancel.set()
 
         captured_ctx = contextvars.copy_context()
-        bound_run_ctx = self._ctx
+        bound_run_ctx = active_ctx
         writes_host = name in self._write_tools
 
         def _call_handler() -> Any:
@@ -834,8 +858,24 @@ def build_cache_friendly_agent_prompt(
     return static_system_prefix, ledger_frame
 
 
+_ACTIVE_CONTROLLER_EXECUTOR: contextvars.ContextVar[
+    Callable[[str, dict[str, Any], dict[str, Any]], dict[str, Any]] | None
+] = contextvars.ContextVar("openbimagent_controller_executor", default=None)
+
+
+def _dispatch_controller_action(payload: dict[str, Any]) -> dict[str, Any]:
+    executor = _ACTIVE_CONTROLLER_EXECUTOR.get()
+    if executor is None:
+        raise RuntimeError("RunController 缺少活动动作执行器上下文")
+    act = str(payload["action"])
+    args = dict(payload.get("action_args") or {})
+    state = deepcopy(payload["state"])
+    next_state = executor(act, args, state)
+    return {"llm_view": f"action:{act} executed", "next_state": next_state}
+
+
 class RunController:
-    """H-6 受控自主决策运行控制器：模型提出动作，PolicyEngine + 确定性门禁裁决执行与终态。"""
+    """H-6 受控自主决策运行控制器：模型提出动作，PolicyEngine + ToolGateway + 确定性门禁裁决执行与终态。"""
 
     def __init__(
         self,
@@ -846,6 +886,53 @@ class RunController:
         self.policy_engine = policy_engine or PolicyEngine()
         self.gateway = gateway or ToolGateway()
 
+    @staticmethod
+    def _ensure_action_registered(gw: ToolGateway, action: str, *, timeout_s: float) -> str:
+        tool_name = f"action:{action}"
+        if tool_name not in gw._handlers:
+            gw.register(
+                tool_name,
+                _dispatch_controller_action,
+                timeout_s=timeout_s,
+                writes_host=(action == "export_host"),
+            )
+        return tool_name
+
+    @staticmethod
+    def _mint_evidence_receipt_if_verified(
+        state: dict[str, Any],
+        *,
+        ctx: RunContext,
+    ) -> CandidateEvidenceReceipt | None:
+        """若当前状态经确定性 + 跨模态视觉双核验通过，针对精确候选哈希签发 CandidateEvidenceReceipt。"""
+        candidate = state.get("candidate")
+        validation = state.get("validation")
+        visual = state.get("visual")
+        if not isinstance(candidate, dict) or not isinstance(validation, dict):
+            return None
+        cand_sha = str(state.get("candidate_sha256") or "") or canonical_sha256(candidate)
+        req_rev = int(state.get("requirement_revision", ctx.spec.requirement_revision))
+        ok_conv, _ = evaluate_convergence_gate(
+            validation,
+            visual,
+            candidate_sha256=cand_sha,
+            requirement_revision=req_rev,
+            require_visual=True,
+        )
+        if not ok_conv or not isinstance(visual, dict):
+            return None
+        return CandidateEvidenceReceipt(
+            run_id=ctx.spec.run_id,
+            attempt_id=ctx.attempt.attempt_id,
+            requirement_revision=req_rev,
+            candidate_sha256=cand_sha,
+            rule_context_sha256=validation.get("rule_context_sha256"),
+            validation_sha256=canonical_sha256(validation),
+            visual_sha256=canonical_sha256(visual),
+            deterministic_passed=True,
+            visual_passed=True,
+        )
+
     def run_controlled_loop(
         self,
         *,
@@ -854,9 +941,11 @@ class RunController:
         initial_state: dict[str, Any],
         propose_action: Callable[[dict[str, Any], ActionPolicySnapshot, int], dict[str, Any]],
         execute_action: Callable[[str, dict[str, Any], dict[str, Any]], dict[str, Any]],
+        gateway: ToolGateway | None = None,
     ) -> dict[str, Any]:
-        """受控自主主循环：每步过 PolicyEngine + 防退化门 + 双级停滞门 + Stop-Gate + 预算上限。"""
+        """受控自主主循环：每步过 PolicyEngine + ToolGateway + 防退化门 + 双级停滞门 + Stop-Gate + 异常终态兜底。"""
         state = deepcopy(initial_state)
+        active_gw = gateway or self.gateway
         step_limit = ctx.spec.limits.effective_step_limit(complex_task=ctx.spec.complex_task)
         decisions: list[dict[str, Any]] = []
         receipts: list[dict[str, Any]] = []
@@ -866,145 +955,274 @@ class RunController:
         terminal_status: Literal["completed", "blocked", "failed", "cancelled"] = "blocked"
         terminal_reason = "达到最大决策步数仍未通过全部确定性门禁"
 
-        with run_context_scope(ctx):
-            for step in range(1, step_limit + 1):
-                if ctx.cancel_event.is_set():
-                    terminal_status = "cancelled"
-                    terminal_reason = "用户取消运行"
-                    break
-                try:
-                    ctx.check_deadline()
-                    ctx.ledger.check_budget()
-                except BudgetExceededError as exc:
-                    terminal_status = "blocked"
-                    terminal_reason = str(exc)
-                    break
+        exec_tok = _ACTIVE_CONTROLLER_EXECUTOR.set(execute_action)
+        try:
+            with run_context_scope(ctx):
+                for step in range(1, step_limit + 1):
+                    if ctx.cancel_event.is_set():
+                        terminal_status = "cancelled"
+                        terminal_reason = "用户取消运行"
+                        break
+                    try:
+                        ctx.check_deadline()
+                        ctx.ledger.check_budget()
+                    except BudgetExceededError as exc:
+                        terminal_status = "blocked"
+                        terminal_reason = str(exc)
+                        break
 
-                policy = self.policy_engine.evaluate(
-                    state,
-                    mandate=ctx.mandate,
-                    offline=ctx.spec.is_offline(),
-                    allow_experience_read=ctx.spec.allow_experience_read,
-                )
-                proposal = propose_action(deepcopy(state), policy, step) or {}
-                action = str(proposal.get("action") or "stop").strip()
-                action_args = dict(proposal.get("args") or {})
-                rationale = str(proposal.get("rationale") or f"step {step} 选择 {action}").strip()
-
-                allowed_by_policy = action in policy.allowed_actions
-                summary = DecisionSummary(
-                    step=step,
-                    selected_action=action,
-                    rationale=rationale,
-                    evidence_refs=tuple(str(x) for x in (proposal.get("evidence_refs") or ())),
-                    expected_outcome=str(proposal.get("expected_outcome") or ""),
-                    allowed_by_policy=allowed_by_policy,
-                )
-                decisions.append(summary.model_dump(mode="json"))
-
-                if not allowed_by_policy:
-                    forb = next((f for f in policy.forbidden_actions if f.action == action), None)
-                    deny_receipt = GateReceipt(
-                        gate_id=forb.gate_id if forb else "policy_engine",
-                        stage="runtime",
-                        verdict=GateVerdict.BLOCK,
-                        candidate_sha256=state.get("candidate_sha256"),
-                        requirement_revision=state.get("requirement_revision"),
-                        reason=forb.reason if forb else f"动作 {action} 不在当前合法动作集合内。",
+                    policy = self.policy_engine.evaluate(
+                        state,
+                        mandate=ctx.mandate,
+                        offline=ctx.spec.is_offline(),
+                        allow_experience_read=ctx.spec.allow_experience_read,
                     )
-                    receipts.append(deny_receipt.model_dump(mode="json"))
-                    no_progress_steps += 1
+                    try:
+                        proposal = propose_action(deepcopy(state), policy, step) or {}
+                    except BudgetExceededError as exc:
+                        terminal_status = "blocked"
+                        terminal_reason = str(exc)
+                        receipts.append(
+                            GateReceipt(
+                                gate_id="budget_guard",
+                                stage="runtime",
+                                verdict=GateVerdict.BLOCK,
+                                candidate_sha256=state.get("candidate_sha256"),
+                                requirement_revision=state.get("requirement_revision"),
+                                reason=terminal_reason,
+                            ).model_dump(mode="json")
+                        )
+                        break
+                    except OfflineModeViolationError as exc:
+                        terminal_status = "blocked"
+                        terminal_reason = str(exc)
+                        receipts.append(
+                            GateReceipt(
+                                gate_id="offline_guard",
+                                stage="runtime",
+                                verdict=GateVerdict.BLOCK,
+                                candidate_sha256=state.get("candidate_sha256"),
+                                requirement_revision=state.get("requirement_revision"),
+                                reason=terminal_reason,
+                            ).model_dump(mode="json")
+                        )
+                        break
+                    except Exception as exc:  # noqa: BLE001 — 决策器异常必须收口为 failed 终态，严禁悬挂 running attempt
+                        terminal_status = "failed"
+                        terminal_reason = f"动作决策异常（step {step}）：{type(exc).__name__}: {exc}"
+                        receipts.append(
+                            GateReceipt(
+                                gate_id="controller_propose_error",
+                                stage="runtime",
+                                verdict=GateVerdict.BLOCK,
+                                candidate_sha256=state.get("candidate_sha256"),
+                                requirement_revision=state.get("requirement_revision"),
+                                reason=terminal_reason,
+                            ).model_dump(mode="json")
+                        )
+                        break
+
+                    action = str(proposal.get("action") or "stop").strip()
+                    action_args = dict(proposal.get("args") or {})
+                    rationale = str(proposal.get("rationale") or f"step {step} 选择 {action}").strip()
+
+                    allowed_by_policy = action in policy.allowed_actions
+                    summary = DecisionSummary(
+                        step=step,
+                        selected_action=action,
+                        rationale=rationale,
+                        evidence_refs=tuple(str(x) for x in (proposal.get("evidence_refs") or ())),
+                        expected_outcome=str(proposal.get("expected_outcome") or ""),
+                        allowed_by_policy=allowed_by_policy,
+                    )
+                    decisions.append(summary.model_dump(mode="json"))
+
+                    if not allowed_by_policy:
+                        forb = next((f for f in policy.forbidden_actions if f.action == action), None)
+                        deny_receipt = GateReceipt(
+                            gate_id=forb.gate_id if forb else "policy_engine",
+                            stage="runtime",
+                            verdict=GateVerdict.BLOCK,
+                            candidate_sha256=state.get("candidate_sha256"),
+                            requirement_revision=state.get("requirement_revision"),
+                            reason=forb.reason if forb else f"动作 {action} 不在当前合法动作集合内。",
+                        )
+                        receipts.append(deny_receipt.model_dump(mode="json"))
+                        no_progress_steps += 1
+                        stag, stag_receipt = evaluate_stagnation_gate(
+                            no_progress_steps,
+                            soft_limit=ctx.spec.limits.soft_stagnation_steps,
+                            hard_limit=ctx.spec.limits.hard_stagnation_steps,
+                            tried_operators=tuple(tried_operators),
+                        )
+                        receipts.append(stag_receipt.model_dump(mode="json"))
+                        if stag == "hard_escalate":
+                            terminal_status = "blocked"
+                            terminal_reason = stag_receipt.reason
+                            break
+                        continue
+
+                    if action == "escalate":
+                        terminal_status = "blocked"
+                        terminal_reason = rationale or "模型主动请求人工升级"
+                        break
+
+                    if action == "stop":
+                        comp_ok, comp_receipt = evaluate_completion_gate(
+                            state,
+                            mandate=ctx.mandate,
+                            require_visual=True,
+                            require_human_confirmation=False,
+                            require_delivery=False,
+                        )
+                        receipts.append(comp_receipt.model_dump(mode="json"))
+                        if comp_ok:
+                            terminal_status = "completed"
+                            terminal_reason = "确定性工程门禁、授权绑定、候选证据回执、旧锁复核与跨模态视觉校验全部通过"
+                            break
+                        stop_no_progress += 1
+                        sg_decision, sg_receipt = evaluate_stop_gate_policy(
+                            stop_no_progress,
+                            max_no_progress=ctx.spec.limits.stop_gate_max_no_progress,
+                            feedback=comp_receipt.reason,
+                            candidate_sha256=state.get("candidate_sha256"),
+                            requirement_revision=state.get("requirement_revision"),
+                        )
+                        receipts.append(sg_receipt.model_dump(mode="json"))
+                        if sg_decision == "escalate":
+                            terminal_status = "blocked"
+                            terminal_reason = sg_receipt.reason
+                            break
+                        continue
+
+                    before_blocking = blocking_issue_identities(state.get("validation"))
+                    before_val = deepcopy(state.get("validation"))
+                    before_cand = deepcopy(state.get("candidate"))
+                    before_cand_sha = state.get("candidate_sha256")
+                    before_conv_ok, _ = evaluate_convergence_gate(
+                        before_val,
+                        state.get("visual"),
+                        candidate_sha256=before_cand_sha,
+                        requirement_revision=state.get("requirement_revision"),
+                        require_visual=True,
+                    )
+
+                    step_timeout = (
+                        float(ctx.spec.limits.vision_timeout_s)
+                        if action == "visual_critic"
+                        else (float(ctx.spec.limits.host_timeout_s) if action == "export_host" else float(ctx.spec.limits.llm_timeout_s))
+                    )
+                    tool_name = self._ensure_action_registered(active_gw, action, timeout_s=step_timeout)
+                    gw_res = active_gw.invoke(
+                        tool_name,
+                        {"action": action, "action_args": action_args, "state": deepcopy(state)},
+                        mandate=ctx.mandate,
+                        cancel_event=ctx.cancel_event,
+                        timeout_s=step_timeout,
+                        run_context=ctx,
+                    )
+                    if gw_res.gate_receipt:
+                        receipts.append(dict(gw_res.gate_receipt))
+                    if gw_res.status == "error":
+                        terminal_status = "failed"
+                        terminal_reason = f"动作 {action} 执行异常（step {step}）：{gw_res.llm_view}"
+                        receipts.append(
+                            GateReceipt(
+                                gate_id="controller_action_error",
+                                stage="runtime",
+                                verdict=GateVerdict.BLOCK,
+                                candidate_sha256=state.get("candidate_sha256"),
+                                requirement_revision=state.get("requirement_revision"),
+                                reason=terminal_reason,
+                            ).model_dump(mode="json")
+                        )
+                        break
+                    if gw_res.status == "timeout":
+                        terminal_status = "blocked"
+                        terminal_reason = f"动作 {action} 执行超时：{gw_res.llm_view}"
+                        break
+                    if gw_res.status != "ok":
+                        no_progress_steps += 1
+                        tried_operators.append(action)
+                        stag, stag_receipt = evaluate_stagnation_gate(
+                            no_progress_steps,
+                            soft_limit=ctx.spec.limits.soft_stagnation_steps,
+                            hard_limit=ctx.spec.limits.hard_stagnation_steps,
+                            tried_operators=tuple(tried_operators),
+                            candidate_sha256=state.get("candidate_sha256"),
+                            requirement_revision=state.get("requirement_revision"),
+                        )
+                        if stag != "continue":
+                            receipts.append(stag_receipt.model_dump(mode="json"))
+                        if stag == "hard_escalate":
+                            terminal_status = "blocked"
+                            terminal_reason = stag_receipt.reason
+                            break
+                        continue
+
+                    next_state = gw_res.ui_view.get("next_state")
+                    if isinstance(next_state, dict) and isinstance(next_state.get("validation"), dict):
+                        # 若候选几何/参数已更新，自动刷新 candidate_sha256 并作废旧视觉与旧证据回执
+                        cand_mutated = isinstance(next_state.get("candidate"), dict) and next_state.get("candidate") != before_cand
+                        if cand_mutated:
+                            if next_state.get("candidate_sha256") == before_cand_sha or not next_state.get("candidate_sha256"):
+                                next_state["candidate_sha256"] = canonical_sha256(next_state["candidate"])
+                            next_state.pop("evidence_receipt", None)
+                            if action != "visual_critic":
+                                next_state["visual"] = None
+
+                        ok_mono, mono_receipt = evaluate_monotonic_rollback_gate(
+                            before_val,
+                            next_state.get("validation"),
+                            source="visual" if action == "visual_critic" else "automatic",
+                            candidate_sha256=next_state.get("candidate_sha256"),
+                            requirement_revision=next_state.get("requirement_revision"),
+                        )
+                        receipts.append(mono_receipt.model_dump(mode="json"))
+                        if not ok_mono:
+                            no_progress_steps += 1
+                            tried_operators.append(action)
+                        else:
+                            after_blocking = blocking_issue_identities(next_state.get("validation"))
+                            ev_rcpt = self._mint_evidence_receipt_if_verified(next_state, ctx=ctx)
+                            if ev_rcpt is not None:
+                                next_state["evidence_receipt"] = ev_rcpt.model_dump(mode="json")
+                            newly_verified = ev_rcpt is not None and not before_conv_ok
+                            improved = (
+                                len(after_blocking) < len(before_blocking)
+                                or (
+                                    bool(next_state["validation"].get("executable"))
+                                    and not bool((before_val or {}).get("executable"))
+                                )
+                                or newly_verified
+                            )
+                            state = next_state
+                            if improved:
+                                no_progress_steps = 0
+                                stop_no_progress = 0
+                            else:
+                                no_progress_steps += 1
+                                tried_operators.append(action)
+                    else:
+                        no_progress_steps += 1
+                        tried_operators.append(action)
+
                     stag, stag_receipt = evaluate_stagnation_gate(
                         no_progress_steps,
                         soft_limit=ctx.spec.limits.soft_stagnation_steps,
                         hard_limit=ctx.spec.limits.hard_stagnation_steps,
                         tried_operators=tuple(tried_operators),
+                        candidate_sha256=state.get("candidate_sha256"),
+                        requirement_revision=state.get("requirement_revision"),
                     )
-                    receipts.append(stag_receipt.model_dump(mode="json"))
+                    if stag != "continue":
+                        receipts.append(stag_receipt.model_dump(mode="json"))
                     if stag == "hard_escalate":
                         terminal_status = "blocked"
                         terminal_reason = stag_receipt.reason
                         break
-                    continue
-
-                if action == "escalate":
-                    terminal_status = "blocked"
-                    terminal_reason = rationale or "模型主动请求人工升级"
-                    break
-
-                if action == "stop":
-                    comp_ok, comp_receipt = evaluate_completion_gate(
-                        state,
-                        mandate=ctx.mandate,
-                        require_visual=True,
-                        require_human_confirmation=False,
-                        require_delivery=False,
-                    )
-                    receipts.append(comp_receipt.model_dump(mode="json"))
-                    if comp_ok:
-                        terminal_status = "completed"
-                        terminal_reason = "确定性工程门禁、授权绑定、旧锁复核与跨模态视觉校验全部通过"
-                        break
-                    stop_no_progress += 1
-                    sg_decision, sg_receipt = evaluate_stop_gate_policy(
-                        stop_no_progress,
-                        max_no_progress=ctx.spec.limits.stop_gate_max_no_progress,
-                        feedback=comp_receipt.reason,
-                        candidate_sha256=state.get("candidate_sha256"),
-                        requirement_revision=state.get("requirement_revision"),
-                    )
-                    receipts.append(sg_receipt.model_dump(mode="json"))
-                    if sg_decision == "escalate":
-                        terminal_status = "blocked"
-                        terminal_reason = sg_receipt.reason
-                        break
-                    continue
-
-                before_blocking = blocking_issue_identities(state.get("validation"))
-                before_val = deepcopy(state.get("validation"))
-                next_state = execute_action(action, action_args, deepcopy(state))
-                if isinstance(next_state, dict) and isinstance(next_state.get("validation"), dict):
-                    ok_mono, mono_receipt = evaluate_monotonic_rollback_gate(
-                        before_val,
-                        next_state.get("validation"),
-                        source="visual" if action == "visual_critic" else "automatic",
-                        candidate_sha256=next_state.get("candidate_sha256"),
-                        requirement_revision=next_state.get("requirement_revision"),
-                    )
-                    receipts.append(mono_receipt.model_dump(mode="json"))
-                    if not ok_mono:
-                        no_progress_steps += 1
-                        tried_operators.append(action)
-                    else:
-                        after_blocking = blocking_issue_identities(next_state.get("validation"))
-                        improved = len(after_blocking) < len(before_blocking) or (
-                            bool(next_state["validation"].get("executable")) and not bool((before_val or {}).get("executable"))
-                        )
-                        state = next_state
-                        if improved:
-                            no_progress_steps = 0
-                            stop_no_progress = 0
-                        else:
-                            no_progress_steps += 1
-                            tried_operators.append(action)
-                else:
-                    no_progress_steps += 1
-                    tried_operators.append(action)
-
-                stag, stag_receipt = evaluate_stagnation_gate(
-                    no_progress_steps,
-                    soft_limit=ctx.spec.limits.soft_stagnation_steps,
-                    hard_limit=ctx.spec.limits.hard_stagnation_steps,
-                    tried_operators=tuple(tried_operators),
-                    candidate_sha256=state.get("candidate_sha256"),
-                    requirement_revision=state.get("requirement_revision"),
-                )
-                if stag != "continue":
-                    receipts.append(stag_receipt.model_dump(mode="json"))
-                if stag == "hard_escalate":
-                    terminal_status = "blocked"
-                    terminal_reason = stag_receipt.reason
-                    break
+        finally:
+            _ACTIVE_CONTROLLER_EXECUTOR.reset(exec_tok)
 
         finished_attempt = ctx.attempt.finish(terminal_status, terminal_reason=terminal_reason)
         ctx.attempt = finished_attempt
@@ -1016,6 +1234,7 @@ class RunController:
             "terminal_reason": terminal_reason,
             "decisions": decisions,
             "gate_receipts": receipts,
+            "gateway_audit": active_gw.audit_entries(),
             "budget": ctx.ledger.snapshot(),
             "state": state,
         }

@@ -63,6 +63,9 @@ class HostSupervisor:
         self._max_restarts = max_restarts
         self._probe_timeout = probe_timeout
         self._lock = threading.Lock()
+        self._restart_proc: subprocess.Popen[Any] | None = None
+        self._restart_gen: int = 0
+        self._restart_deadline: float = 0.0
         self._blender = HostState(
             id="blender",
             label=f"Blender MCP · {self._addr[0]}:{self._addr[1]}",
@@ -95,7 +98,26 @@ class HostSupervisor:
                 self._blender.state = STATE_UP
                 self._blender.detail = "TCP 探活通过"
                 self._blender.restart_count = 0  # 恢复健康后重启计数归零
-            elif self._blender.state != STATE_RESTARTING:
+                self._restart_proc = None
+                self._restart_deadline = 0.0
+            elif self._blender.state == STATE_RESTARTING:
+                # 消除竞态：若后台拉起的子进程已退出或超过启动宽限期仍不可达，立即收敛回 STATE_DOWN
+                if self._restart_proc is not None:
+                    rc = self._restart_proc.poll()
+                    if rc is not None:
+                        self._blender.state = STATE_DOWN
+                        self._blender.detail = f"重启进程已退出（returncode={rc}），TCP 探活失败"
+                        self._restart_proc = None
+                        self._restart_deadline = 0.0
+                    elif self._restart_deadline > 0 and time.monotonic() >= self._restart_deadline:
+                        self._blender.state = STATE_DOWN
+                        self._blender.detail = f"重启超时且 TCP {self._addr[0]}:{self._addr[1]} 仍不可达"
+                        self._restart_deadline = 0.0
+                elif self._restart_deadline > 0 and time.monotonic() >= self._restart_deadline:
+                    self._blender.state = STATE_DOWN
+                    self._blender.detail = f"重启超时且 TCP {self._addr[0]}:{self._addr[1]} 仍不可达"
+                    self._restart_deadline = 0.0
+            else:
                 self._blender.state = STATE_DOWN
                 self._blender.detail = f"TCP {self._addr[0]}:{self._addr[1]} 不可达"
         return self._blender
@@ -113,17 +135,27 @@ class HostSupervisor:
             if self._blender.restart_count >= self._max_restarts:
                 self._blender.state = STATE_DOWN
                 self._blender.detail = f"重启次数超限（{self._max_restarts}），转人工处理"
+                self._restart_proc = None
+                self._restart_deadline = 0.0
                 raise ValueError(self._blender.detail)
             self._blender.state = STATE_RESTARTING
             self._blender.restart_count += 1
             count = self._blender.restart_count
+            self._restart_gen += 1
+            gen = self._restart_gen
+            self._restart_proc = None
+            backoff_s = min(count, 5)
+            self._restart_deadline = time.monotonic() + backoff_s + max(5.0, self._probe_timeout * 12)
         # 线性退避：第 N 次重启前等待 N 秒（避免撞崩溃循环；不阻塞调用方——放后台线程）
-        thread = threading.Thread(target=self._restart_worker, args=(count,), daemon=True)
+        thread = threading.Thread(target=self._restart_worker, args=(count, gen), daemon=True)
         thread.start()
         return self._blender
 
-    def _restart_worker(self, count: int) -> None:
+    def _restart_worker(self, count: int, gen: int) -> None:
         time.sleep(min(count, 5))  # 线性退避上限 5s
+        with self._lock:
+            if self._restart_gen != gen:
+                return
         if self._cmd:
             import shlex
 
@@ -140,16 +172,24 @@ class HostSupervisor:
             detail = f"已发起第 {count} 次拉起（headless）"
         except OSError as exc:
             with self._lock:
-                self._blender.state = STATE_DOWN
-                self._blender.detail = f"拉起失败: {exc}"
+                if self._restart_gen == gen:
+                    self._blender.state = STATE_DOWN
+                    self._blender.detail = f"拉起失败: {exc}"
+                    self._restart_proc = None
+                    self._restart_deadline = 0.0
             return
         with self._lock:
+            if self._restart_gen != gen:
+                return
+            self._restart_proc = proc
             self._blender.detail = detail
-        state = self.probe("blender")
-        if state.state != STATE_UP and proc.poll() is not None:
-            with self._lock:
-                self._blender.state = STATE_DOWN
-                self._blender.detail = f"重启进程已退出（returncode={proc.returncode}），TCP 探活失败"
+            self._restart_deadline = time.monotonic() + max(5.0, self._probe_timeout * 12)
+        # 给“拉起即退”的失败进程短暂收敛窗口，避免 poll() 刚好抢在进程退出前返回 None
+        try:
+            proc.wait(timeout=0.35)
+        except subprocess.TimeoutExpired:
+            pass
+        self.probe("blender")
 
     # ---------- 汇总 ----------
     def status(self) -> list[dict[str, Any]]:

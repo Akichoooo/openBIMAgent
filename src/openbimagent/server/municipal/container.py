@@ -104,7 +104,10 @@ class AppContainer:
                     storage_repo=kv_repo,
                 )
 
-        eff_experience = experience_service or ExperienceService(municipal_root / "_experience_store")
+        eff_experience = experience_service or ExperienceService(
+            municipal_root / "_experience_store",
+            task_verifier=workflow_store.get,
+        )
         eff_intents = intent_ledger or IntentReceiptLedger(municipal_root)
 
         eff_service = MunicipalApplicationService(

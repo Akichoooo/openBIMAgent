@@ -5,10 +5,18 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import ifcopenshell
+import pytest
+
 from openbimagent.benchmark.trace_taxonomy import classify_trace_failure, distill_minimal_regression_fixture
 from openbimagent.deliver.ifc_fittings import build_full_municipal_ifc4x3, validate_ids_with_ifctester
 from openbimagent.harness.gates import GateVerdict
-from openbimagent.utility.global_optimizer import build_clash_dependency_network, optimize_municipal_network_globally
+from openbimagent.utility.global_optimizer import (
+    apply_global_patches,
+    build_clash_dependency_network,
+    optimize_municipal_network_globally,
+    verify_optimized_candidate_geometry,
+)
 from openbimagent.utility.swmm_hydraulic import (
     export_candidate_to_swmm_inp,
     run_dynamic_hydraulic_verification,
@@ -88,6 +96,104 @@ def test_q1_q3_global_milp_optimizer_unsat_core_and_clash_graph() -> None:
     assert any(cid.startswith("cover:") for cid in unsat.unsat_core)
 
 
+def test_audit_blocker_4_nonzero_drop_manhole_writeback_closed_loop() -> None:
+    """阻断项 4：非零跌水优化必须将跌水高度与跌水井类型写回下游节点，且应用补丁→重算几何→校验闭环通过。"""
+    # 独立反例复现：L=10m，J1=-1.5m 与 J2=-3.5m 均被锁定（高差 2.0m），max_slope=0.15
+    # 无跌水时坡度 0.20 违规；MILP 必须求出 drop=0.5m、design_slope=0.15 并写回 J2 跌水井补丁
+    cand = {
+        "nodes": [
+            {"node_id": "J1", "x_m": 0.0, "y_m": 0.0, "ground_m": 0.0, "invert_m": -1.5},
+            {"node_id": "J2", "x_m": 10.0, "y_m": 0.0, "ground_m": 0.0, "invert_m": -3.5},
+        ],
+        "segments": [
+            {
+                "segment_id": "S1",
+                "start_node_id": "J1",
+                "end_node_id": "J2",
+                "diameter_mm": 300.0,
+                "inner_diameter_mm": 300.0,
+                "outer_diameter_mm": 360.0,
+                "design_slope": 0.20,
+                "max_slope": 0.15,
+            }
+        ],
+    }
+    opt = optimize_municipal_network_globally(cand, locked_paths=["/nodes/0/invert_m", "/nodes/1/invert_m"])
+    assert opt.feasible is True
+    assert opt.drop_heights_m["S1"] == pytest.approx(0.5, abs=1e-3)
+    assert opt.drop_nodes_m["J2"] == pytest.approx(0.5, abs=1e-3)
+    assert opt.segment_slopes["S1"] == pytest.approx(0.15, abs=1e-4)
+
+    patch_paths = {p["path"]: p["value"] for p in opt.patches}
+    assert patch_paths["/nodes/1/manhole_type"] == "drop_manhole"
+    assert patch_paths["/nodes/1/drop_height_m"] == pytest.approx(0.5, abs=1e-3)
+    assert patch_paths["/segments/0/design_slope"] == pytest.approx(0.15, abs=1e-4)
+
+    # 闭环验收：应用补丁 → 按节点标高+跌水重算几何 → 实际坡度为 0.15（不再是 0.20）且零违规
+    patched = apply_global_patches(cand, opt.patches)
+    assert patched["nodes"][1]["manhole_type"] == "drop_manhole"
+    assert patched["nodes"][1]["drop_height_m"] == pytest.approx(0.5, abs=1e-3)
+    recheck = verify_optimized_candidate_geometry(patched)
+    assert recheck["ok"] is True, f"闭环复核失败: {recheck['violations']}"
+    assert recheck["effective_slopes"]["S1"] == pytest.approx(0.15, abs=1e-4)
+
+    # 标准 NetworkGravitySolverInput（invert_anchor_m）全链路确定性求解闭环验证
+    from openbimagent.utility.network_solver import solve_network_gravity_utility
+
+    canonical_cand = {
+        "protocol_version": "0.1",
+        "request_id": "drop-closed-loop-1",
+        "source_ir_sha256": "a" * 64,
+        "coordinate_reference": {"crs_id": "LOCAL-ENG", "origin": {"x_m": 0.0, "y_m": 0.0, "z_m": 0.0}},
+        "system_id": "sewage-drop",
+        "system_name": "Drop Manhole Closed Loop",
+        "nodes": [
+            {
+                "node_id": "J1",
+                "node_type": "inlet",
+                "x_m": 0.0,
+                "y_m": 0.0,
+                "ground_elevation_m": 0.0,
+                "invert_anchor_m": -1.5,
+            },
+            {
+                "node_id": "J2",
+                "node_type": "outlet",
+                "x_m": 10.0,
+                "y_m": 0.0,
+                "ground_elevation_m": 0.0,
+                "invert_anchor_m": -3.5,
+            },
+        ],
+        "segments": [
+            {
+                "segment_id": "S1",
+                "start_node_id": "J1",
+                "end_node_id": "J2",
+                "diameter_mm": 300.0,
+                "inner_diameter_mm": 300.0,
+                "outer_diameter_mm": 360.0,
+                "design_slope": 0.20,
+                "surface_context": "driveway",
+            }
+        ],
+    }
+    opt_can = optimize_municipal_network_globally(
+        canonical_cand, locked_paths=["/nodes/0/invert_anchor_m", "/nodes/1/invert_anchor_m"]
+    )
+    assert opt_can.feasible is True
+    patched_can = apply_global_patches(canonical_cand, opt_can.patches)
+    solved = solve_network_gravity_utility(patched_can)
+    assert solved.compiled_ir is not None
+    assert patched_can["nodes"][1]["manhole_type"] == "drop_manhole"
+    assert patched_can["nodes"][1]["drop_height_m"] == pytest.approx(0.5, abs=1e-3)
+    seg_ir = solved.compiled_ir.segments[0]
+    assert seg_ir.slope == pytest.approx(0.15, abs=1e-4)
+    # 管段末端管底 -3.0m，下游检查井 J2 出流管底 -3.5m，真实几何跌水 0.5m
+    p0, p1 = seg_ir.centerline
+    assert (p0.z_m - p1.z_m) / 10.0 == pytest.approx(0.15, abs=1e-4)
+
+
 def test_q2_2d_cross_section_and_closed_form_visual_qa(tmp_path: Path) -> None:
     cand = _network_with_obstacle()
     png_path = tmp_path / "clash_section.png"
@@ -132,8 +238,27 @@ def test_q4_full_ifc4x3_manholes_fittings_and_ifctester(tmp_path: Path) -> None:
     assert len(res["manholes"]) == 3
     assert len(res["pipes"]) == 2
     assert len(res["fittings"]) == 1  # J2 处 DN300 -> DN400 异径管件 TRANSITION
-    assert res["fitting_port_connections"] == 2  # 管件已通过 IfcDistributionPort/IfcRelConnectsPorts 接入拓扑
-    assert res["port_connections"] == 6
+    assert res["pipe_to_fitting_connections"] == 2  # S1→FIT 与 FIT→S2 形成直接管段↔管件端口流路
+    assert res["fitting_port_connections"] == 2
+    assert res["port_connections"] == 5  # J1↔S1, S1↔FIT, FIT↔S2, S2↔J3, FIT↔J2(井室)
+
+    # 独立读回 IFC 图遍历：验证存在真实直接流路 IfcPipeSegment(S1) ↔ IfcPipeFitting(FIT-J2-TRANSITION) ↔ IfcPipeSegment(S2)
+    reopened = ifcopenshell.open(str(ifc_path))
+    port_owner: dict[int, tuple[str, str]] = {}
+    for rel in reopened.by_type("IfcRelNests"):
+        owner = rel.RelatingObject
+        for child in rel.RelatedObjects or ():
+            if child.is_a("IfcDistributionPort"):
+                port_owner[child.id()] = (owner.is_a(), str(owner.Name))
+    direct_edges: set[tuple[tuple[str, str], tuple[str, str]]] = set()
+    for conn in reopened.by_type("IfcRelConnectsPorts"):
+        a = port_owner.get(conn.RelatingPort.id())
+        b = port_owner.get(conn.RelatedPort.id())
+        if a and b:
+            direct_edges.add((a, b))
+            direct_edges.add((b, a))
+    assert (("IfcPipeSegment", "S1"), ("IfcPipeFitting", "FIT-J2-TRANSITION")) in direct_edges
+    assert (("IfcPipeFitting", "FIT-J2-TRANSITION"), ("IfcPipeSegment", "S2")) in direct_edges
 
     # 反例回归：空壳 <ids/> 必须判定不通过（严禁假通过）
     empty_ids = tmp_path / "empty.ids"

@@ -19,7 +19,12 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from openbimagent.harness.spec import RunSpec, active_run_context
+from openbimagent.harness.spec import (
+    CandidateEvidenceReceipt,
+    RunSpec,
+    active_run_context,
+    canonical_sha256,
+)
 
 
 def _utc_now() -> str:
@@ -270,6 +275,28 @@ def _visual_blocking_findings(visual_report: dict[str, Any] | None) -> list[dict
     return findings
 
 
+def _visual_is_hard_fail(visual_report: dict[str, Any] | None) -> tuple[bool, list[dict[str, Any]]]:
+    """判定视觉报告是否为明确硬失败（FAIL），普通人工确认必须阻断，只能修复重检或走显式例外豁免。"""
+    if not isinstance(visual_report, dict) or not visual_report:
+        return False, []
+    status = str(visual_report.get("status") or "").strip().lower()
+    hard_findings: list[dict[str, Any]] = []
+    for item in visual_report.get("issues") or []:
+        if not isinstance(item, dict):
+            continue
+        sev = str(item.get("severity") or "").strip().lower()
+        st = str(item.get("status") or "").strip().lower()
+        if st in {"fail", "failed", "blocked"} or sev in {"error", "critical", "blocking", "high"}:
+            hard_findings.append(item)
+    for qa in visual_report.get("verification_qa") or []:
+        if not isinstance(qa, dict):
+            continue
+        ans = str(qa.get("verdict") or qa.get("answer") or "").strip().upper()
+        if ans in {"FAIL", "NO"}:
+            hard_findings.append(qa)
+    return (status in {"fail", "failed", "blocked"} or len(hard_findings) > 0), hard_findings
+
+
 def _visual_is_explicit_pass(visual_report: dict[str, Any] | None) -> tuple[bool, str]:
     """严格判定视觉报告是否提供了可信、非空且无阻断疑点的通过证据（fail-closed）。"""
     if not isinstance(visual_report, dict) or not visual_report:
@@ -455,24 +482,33 @@ def evaluate_completion_gate(
     municipal_state: dict[str, Any] | None,
     *,
     mandate: Any | None = None,
+    evidence_receipt: CandidateEvidenceReceipt | dict[str, Any] | None = None,
     require_visual: bool = True,
     require_human_confirmation: bool = False,
     require_delivery: bool = False,
 ) -> tuple[bool, GateReceipt]:
     """唯一权威任务完成判定门禁（can_claim_success / can_finish）。
 
-    所有停止、完成、交付与导出路径必须经过本函数统一裁决，严禁 fail-open：
+    三层凭证强校验（Run Mandate / CandidateEvidenceReceipt / ExportConfirmation），严禁 fail-open：
     1. 存在有效 candidate 与 validation，且 executable=True、零 FAIL/UNKNOWN/REVIEW_REQUIRED；
-    2. ExecutionMandate（若传入）与当前 requirement_revision / candidate_sha256 / rule_context_sha256 严格一致；
-    3. pending_lock_resolutions 为空（无论是 conflict_requires_human 还是 pending_reconfirm 均阻断完成）；
-    4. 跨模态视觉一致性门禁通过（require_visual=True 时视觉缺失/unavailable/空问答一律阻断）；
+    2. Run Mandate（若传入）与当前 requirement_revision / rule_context_sha256 严格一致；
+       同时当前 candidate_sha256 必须被以下之一精确绑定：
+       (a) 有效的 CandidateEvidenceReceipt（绑定当前 candidate_sha256 + validation_sha256 + visual_sha256），或
+       (b) Mandate 显式锁定的 candidate_sha256 == current candidate_sha256；
+       若 mandate.candidate_sha256=None 且无匹配当前候选的 CandidateEvidenceReceipt，一律阻断！
+    3. pending_lock_resolutions 为空（conflict_requires_human 与 pending_reconfirm 均阻断完成）；
+    4. 跨模态视觉一致性门禁通过；若视觉为硬 FAIL，仅当 require_human_confirmation=True 且存在绑定
+       当前 visual_sha256 的显式人工例外豁免凭证（visual_review=overridden_with_exception）时才可放行交付；
     5. 如要求人工确认或交付完成，须绑定当前 revision + candidate_sha256 与有效回执。
     """
     state = municipal_state if isinstance(municipal_state, dict) else {}
     req_rev = int(state.get("requirement_revision", 1)) if state else 1
-    cand_sha = str(state.get("candidate_sha256") or "") or None
     candidate = state.get("candidate")
+    cand_sha = str(state.get("candidate_sha256") or "") or (
+        canonical_sha256(candidate) if isinstance(candidate, dict) else None
+    )
     validation = state.get("validation") if isinstance(state.get("validation"), dict) else {}
+    visual = state.get("visual") if isinstance(state.get("visual"), dict) else None
 
     if not isinstance(candidate, dict) or not validation:
         receipt = GateReceipt(
@@ -485,7 +521,31 @@ def evaluate_completion_gate(
         )
         return False, _publish_receipt(receipt)
 
-    # 1. ExecutionMandate 一致性检查
+    val_sha = canonical_sha256(validation)
+    vis_sha = canonical_sha256(visual) if visual else None
+
+    # 解析 CandidateEvidenceReceipt（三层凭证第 2 层）
+    raw_ev_receipt = evidence_receipt if evidence_receipt is not None else state.get("evidence_receipt")
+    ev_receipt_obj: CandidateEvidenceReceipt | None = None
+    if raw_ev_receipt is not None:
+        if isinstance(raw_ev_receipt, CandidateEvidenceReceipt):
+            ev_receipt_obj = raw_ev_receipt
+        elif isinstance(raw_ev_receipt, dict):
+            try:
+                ev_receipt_obj = CandidateEvidenceReceipt.model_validate(raw_ev_receipt)
+            except Exception as exc:
+                receipt = GateReceipt(
+                    gate_id="completion_gate",
+                    stage="locks_approval",
+                    verdict=GateVerdict.BLOCK,
+                    candidate_sha256=cand_sha,
+                    requirement_revision=req_rev,
+                    reason=f"CandidateEvidenceReceipt 格式非法，按 fail-closed 阻断完成：{exc}",
+                    metadata={"error_code": "INVALID_EVIDENCE_RECEIPT"},
+                )
+                return False, _publish_receipt(receipt)
+
+    # 1. Run Mandate + CandidateEvidenceReceipt 绑定检查
     if mandate is not None and hasattr(mandate, "is_valid_for"):
         m_ok, m_reason = mandate.is_valid_for(
             requirement_revision=req_rev,
@@ -501,6 +561,43 @@ def evaluate_completion_gate(
                 requirement_revision=req_rev,
                 reason=f"授权失配，禁止完成：{m_reason}",
                 metadata={"error_code": "MANDATE_MISMATCH"},
+            )
+            return False, _publish_receipt(receipt)
+        # 若 Mandate 未直接锁定候选哈希（Run Mandate 模式），必须具备匹配当前候选的 CandidateEvidenceReceipt
+        mandate_cand_sha = getattr(mandate, "candidate_sha256", None)
+        if cand_sha and not mandate_cand_sha and ev_receipt_obj is None:
+            receipt = GateReceipt(
+                gate_id="completion_gate",
+                stage="locks_approval",
+                verdict=GateVerdict.BLOCK,
+                candidate_sha256=cand_sha,
+                requirement_revision=req_rev,
+                reason=(
+                    "Run Mandate 未绑定候选哈希（candidate_sha256=None）且当前状态缺少"
+                    "匹配最新候选的 CandidateEvidenceReceipt，禁止宣称完成。"
+                ),
+                metadata={"error_code": "UNBOUND_CANDIDATE_COMPLETION"},
+            )
+            return False, _publish_receipt(receipt)
+
+    if ev_receipt_obj is not None:
+        ev_ok, ev_reason = ev_receipt_obj.is_valid_for(
+            requirement_revision=req_rev,
+            candidate_sha256=cand_sha,
+            validation_sha256=val_sha,
+            visual_sha256=vis_sha,
+            rule_context_sha256=validation.get("rule_context_sha256"),
+            require_visual=require_visual,
+        )
+        if not ev_ok:
+            receipt = GateReceipt(
+                gate_id="completion_gate",
+                stage="locks_approval",
+                verdict=GateVerdict.BLOCK,
+                candidate_sha256=cand_sha,
+                requirement_revision=req_rev,
+                reason=f"候选证据回执校验失败，禁止完成：{ev_reason}",
+                metadata={"error_code": "EVIDENCE_RECEIPT_MISMATCH"},
             )
             return False, _publish_receipt(receipt)
 
@@ -529,10 +626,58 @@ def evaluate_completion_gate(
         )
         return False, _publish_receipt(receipt)
 
-    # 3. 确定性 + 跨模态视觉一致性门禁
+    # 3. 人工确认凭证预解析（三层凭证第 3 层：供视觉 FAIL 豁免校验与交付门复用）
+    confirmation = state.get("confirmation") if isinstance(state.get("confirmation"), dict) else None
+    confirmed_current = bool(
+        confirmation
+        and confirmation.get("revision") == state.get("revision")
+        and confirmation.get("candidate_sha256") == state.get("candidate_sha256")
+    )
+
+    # 视觉硬 FAIL 判定：普通确认绝不能放行视觉 FAIL；只有绑定当前 visual_sha256 的显式例外豁免方可进入交付
+    vis_hard_fail, vis_hard_findings = _visual_is_hard_fail(visual)
+    visual_overridden = False
+    if vis_hard_fail:
+        vis_exc = confirmation.get("visual_exception") if isinstance(confirmation, dict) else None
+        if (
+            require_human_confirmation
+            and confirmed_current
+            and isinstance(confirmation, dict)
+            and confirmation.get("visual_review") == "overridden_with_exception"
+            and isinstance(vis_exc, dict)
+            and bool(str(vis_exc.get("reason") or "").strip())
+            and bool(str(vis_exc.get("actor") or "").strip())
+            and vis_exc.get("visual_sha256") == vis_sha
+            and confirmation.get("visual_sha256") == vis_sha
+        ):
+            visual_overridden = True
+        else:
+            receipt = GateReceipt(
+                gate_id="completion_gate",
+                stage="vision",
+                verdict=GateVerdict.BLOCK,
+                candidate_sha256=cand_sha,
+                requirement_revision=req_rev,
+                reason=(
+                    f"视觉检查结果为硬 FAIL（{len(vis_hard_findings)} 项失败证据），禁止普通确认或完成；"
+                    "请修复后重检，或经授权工程师走显式例外豁免流程（绑定当前视觉证据哈希与豁免理由）。"
+                ),
+                metadata={
+                    "error_code": "VISUAL_FAIL_BLOCKED",
+                    "visual_hard_fail_count": len(vis_hard_findings),
+                },
+            )
+            return False, _publish_receipt(receipt)
+
+    # 4. 确定性 + 跨模态视觉一致性门禁
+    # 当 require_human_confirmation=True 且已人工签章确认（含非 FAIL 的 review_required/not_run 或有效 FAIL 显式豁免），
+    # 仍强制执行确定性校核门禁，但不再被已人工审阅签章的非 FAIL 视觉态二次阻断。
+    effective_visual_for_conv = None if (
+        not require_visual and (visual_overridden or (require_human_confirmation and confirmed_current and not vis_hard_fail))
+    ) else visual
     conv_ok, conv_receipt = evaluate_convergence_gate(
         validation,
-        state.get("visual"),
+        effective_visual_for_conv,
         candidate_sha256=cand_sha,
         requirement_revision=req_rev,
         require_visual=require_visual,
@@ -552,13 +697,7 @@ def evaluate_completion_gate(
         )
         return False, _publish_receipt(receipt)
 
-    # 4. 人工确认检查（交付/导出等场景必检）
-    confirmation = state.get("confirmation") if isinstance(state.get("confirmation"), dict) else None
-    confirmed_current = bool(
-        confirmation
-        and confirmation.get("revision") == state.get("revision")
-        and confirmation.get("candidate_sha256") == state.get("candidate_sha256")
-    )
+    # 5. 人工确认检查（交付/导出等场景必检）
     if require_human_confirmation and not confirmed_current:
         receipt = GateReceipt(
             gate_id="completion_gate",
@@ -571,7 +710,7 @@ def evaluate_completion_gate(
         )
         return False, _publish_receipt(receipt)
 
-    # 5. 宿主交付状态检查（端到端交付完成场景必检）
+    # 6. 宿主交付状态检查（端到端交付完成场景必检）
     if require_delivery:
         delivery = state.get("delivery") if isinstance(state.get("delivery"), dict) else {}
         if delivery.get("status") != "completed" or not delivery.get("receipt"):
@@ -592,8 +731,17 @@ def evaluate_completion_gate(
         verdict=GateVerdict.ALLOW,
         candidate_sha256=cand_sha,
         requirement_revision=req_rev,
-        reason="确定性校核、授权绑定、旧锁复核与跨模态视觉证据全部通过，允许完成。",
-        metadata={"confirmed": confirmed_current, "visual_verified": bool(conv_receipt.metadata.get("visual_verified"))},
+        reason=(
+            "确定性校核、授权绑定、旧锁复核与人工视觉例外豁免确认全部通过，允许完成。"
+            if visual_overridden
+            else "确定性校核、授权绑定、旧锁复核与跨模态视觉证据全部通过，允许完成。"
+        ),
+        metadata={
+            "confirmed": confirmed_current,
+            "visual_verified": bool(conv_receipt.metadata.get("visual_verified")),
+            "visual_overridden": visual_overridden,
+            "evidence_receipt_id": ev_receipt_obj.receipt_id if ev_receipt_obj is not None else None,
+        },
     )
     return True, _publish_receipt(receipt)
 
@@ -602,6 +750,7 @@ def can_claim_success(
     municipal_state: dict[str, Any] | None,
     *,
     mandate: Any | None = None,
+    evidence_receipt: CandidateEvidenceReceipt | dict[str, Any] | None = None,
     require_visual: bool = True,
     require_human_confirmation: bool = False,
     require_delivery: bool = False,
@@ -610,6 +759,7 @@ def can_claim_success(
     ok, _ = evaluate_completion_gate(
         municipal_state,
         mandate=mandate,
+        evidence_receipt=evidence_receipt,
         require_visual=require_visual,
         require_human_confirmation=require_human_confirmation,
         require_delivery=require_delivery,

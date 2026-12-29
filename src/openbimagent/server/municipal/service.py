@@ -16,7 +16,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 
 from openbimagent.harness.experience import ExperienceService
 from openbimagent.harness.gate_chain import GateChain
@@ -142,6 +142,7 @@ class MunicipalApplicationService:
         domain_engines: DomainEngineRegistry | None = None,
         run_registry: Any | None = None,
         subagent_runtime: Any | None = None,
+        llm_chat_fn: Any | None = None,
     ) -> None:
         self._sessions_root = Path(sessions_dir) if sessions_dir is not None else None
         self._workflow_store = workflow_store
@@ -153,6 +154,7 @@ class MunicipalApplicationService:
         self._run_registry = run_registry
         self.controller = RunController(policy_engine=self.policy_engine)
         self._subagent_runtime = subagent_runtime
+        self._llm_chat_fn = llm_chat_fn
 
     @property
     def sessions_dir(self) -> Path:
@@ -168,7 +170,10 @@ class MunicipalApplicationService:
     def experience_service(self) -> ExperienceService:
         if self._experience_service is not None:
             return self._experience_service
-        return ExperienceService(self.sessions_dir / "municipal" / "_experience_store")
+        return ExperienceService(
+            self.sessions_dir / "municipal" / "_experience_store",
+            task_verifier=self.workflow_store.get,
+        )
 
     @property
     def intent_ledger(self) -> IntentReceiptLedger:
@@ -428,39 +433,143 @@ class MunicipalApplicationService:
             "cross_section_2d": section_meta,
         }
 
+    @staticmethod
+    def _parse_llm_action_proposal(raw_text: str) -> dict[str, Any]:
+        """解析模型返回的结构化动作 JSON（剥离可选 Markdown 代码块围栏，严禁启发式猜测）。"""
+        text = str(raw_text or "").strip()
+        if text.startswith("```"):
+            lines = text.splitlines()
+            if lines and lines[0].startswith("```"):
+                lines = lines[1:]
+            if lines and lines[-1].strip().startswith("```"):
+                lines = lines[:-1]
+            text = "\n".join(lines).strip()
+        obj = json.loads(text)
+        if not isinstance(obj, dict) or not isinstance(obj.get("action"), str) or not obj["action"].strip():
+            raise ValueError("结构化动作 JSON 必须为包含非空字符串字段 action 的对象")
+        args = obj.get("args")
+        if args is not None and not isinstance(args, dict):
+            raise ValueError("结构化动作 JSON 字段 args 必须为对象")
+        return {
+            "action": obj["action"].strip(),
+            "args": dict(args or {}),
+            "rationale": str(obj.get("rationale") or "").strip(),
+            "expected_outcome": str(obj.get("expected_outcome") or "").strip(),
+            "evidence_refs": list(obj.get("evidence_refs") or []),
+        }
+
     def run_controlled_refinement(
         self,
         session_id: str,
         body: dict[str, Any],
     ) -> dict[str, Any]:
-        """生产主链受控自治入口：经 RunController → PolicyEngine → GateChain → ToolGateway 驱动市政修复。"""
-        from openbimagent.harness.policy import ToolGateway
+        """生产主链受控自治入口：经 RunController → PolicyEngine → GateChain → ToolGateway 驱动市政修复。
+
+        决策模式 fail-closed 规则：
+        - ``engine="model"`` 且未显式要求 ``mode="deterministic"``：必须调用已配置真实模型在
+          ``PolicyEngine.allowed_actions`` 合法空间内自主决策（``decision_mode="llm_autonomous"``）；
+          若未配置模型 API Key，直接 422 失败关闭，严禁静默用确定性脚本冒充模型决策。
+        - ``engine="offline"`` 或显式 ``mode="deterministic"``：运行确定性受控脚本并显式标注
+          ``decision_mode="deterministic_script"``。
+        """
+        from openbimagent.harness.policy import ToolGateway, build_cache_friendly_agent_prompt
         from openbimagent.harness.spec import RunContext, RunSpec
         from openbimagent.server.municipal_actions import check_visual, propose_repairs
 
         state = self.workflow_store.get(session_id)
         if not state:
             raise WorkflowError("请先保存管网条件。", 404)
-        engine = "offline" if str(body.get("engine") or "").lower() == "offline" else "model"
+        engine = "offline" if str(body.get("engine") or "").strip().lower() == "offline" else "model"
+        mode = str(body.get("mode") or "").strip().lower()
+        use_deterministic = engine == "offline" or mode == "deterministic"
+
+        chat_callable = self._llm_chat_fn
+        if not use_deterministic and chat_callable is None:
+            from openbimagent.server.workbench_llm import workbench_registry
+
+            reg = workbench_registry()
+            if reg is None:
+                raise WorkflowError(
+                    "未配置可用模型 API Key，拒绝以确定性脚本冒充模型自主决策（fail-closed）；"
+                    "离线或纯确定性修复请显式指定 engine='offline' 或 mode='deterministic'。",
+                    422,
+                )
+            def _reg_chat(messages: list[dict[str, Any]], cancel_event: Any) -> dict[str, Any]:
+                return reg.chat("planner", messages, cancel_event=cancel_event)
+
+            chat_callable = _reg_chat
+
         spec = RunSpec(
             session_id=session_id,
             requirement_revision=int(state.get("requirement_revision", 1)),
             engine=engine,  # type: ignore[arg-type]
+            rule_context_sha256=(state.get("validation") or {}).get("rule_context_sha256"),
         )
+        # Run Mandate（第 1 层）不锁死初始候选哈希；每次经门禁核验后的新候选由 CandidateEvidenceReceipt（第 2 层）精确绑定
         ctx = RunContext.create(
             spec,
-            candidate_sha256=state.get("candidate_sha256"),
+            candidate_sha256=None,
             can_write_host=False,
         )
         gw = ToolGateway(run_context=ctx)
-        self.controller.gateway = gw
+        goal_text = str(body.get("goal") or state.get("requirement_brief") or "市政管网受控合规修复")
+        decision_mode = "deterministic_script" if use_deterministic else "llm_autonomous"
 
-        def _propose(cur_state: dict[str, Any], policy: Any, step: int) -> dict[str, Any]:
-            if step == 1 and "deterministic_repair" in policy.allowed_actions and not (cur_state.get("validation") or {}).get("executable"):
-                return {"action": "deterministic_repair", "rationale": "确定性 CEGIS 修复阻断违规"}
-            if "visual_critic" in policy.allowed_actions and not cur_state.get("visual") and not body.get("skip_visual", False):
-                return {"action": "visual_critic", "rationale": "执行跨模态视觉核验"}
-            return {"action": "stop", "rationale": "申请由统一完成门裁决是否达到完成条件"}
+        if use_deterministic:
+            def _propose(cur_state: dict[str, Any], policy: Any, step: int) -> dict[str, Any]:
+                if not (cur_state.get("validation") or {}).get("executable"):
+                    if step == 1 and "deterministic_repair" in policy.allowed_actions:
+                        return {"action": "deterministic_repair", "rationale": "确定性 CEGIS 修复阻断违规"}
+                    if "global_optimize" in policy.allowed_actions:
+                        return {"action": "global_optimize", "rationale": "尝试 HiGHS MILP 全局高程/坡度/跌水联合优化"}
+                if "visual_critic" in policy.allowed_actions and not cur_state.get("visual") and not body.get("skip_visual", False):
+                    return {"action": "visual_critic", "rationale": "执行跨模态视觉核验"}
+                return {"action": "stop", "rationale": "申请由统一完成门裁决是否达到完成条件"}
+        else:
+            static_prefix = (
+                "你是 openBIMAgent 市政工程受控自主决策主 Agent。\n"
+                "你只能在 allowed_actions 中选择下一步动作，工程正确性与完成判定由确定性门禁强制裁决。\n"
+                "必须且只能输出严格 JSON 对象，禁止额外文本："
+                '{"action": "<allowed_action>", "args": {}, "rationale": "<工程依据>", "expected_outcome": "<预期结果>"}。'
+            )
+
+            def _propose(cur_state: dict[str, Any], policy: Any, step: int) -> dict[str, Any]:
+                sys_prompt, frame = build_cache_friendly_agent_prompt(
+                    static_system_prefix=static_prefix,
+                    goal=goal_text,
+                    municipal_state=cur_state,
+                    policy=policy,
+                    run_context=ctx,
+                )
+                messages: list[dict[str, Any]] = [
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": json.dumps({"step": step, "state_frame": frame}, ensure_ascii=False)},
+                ]
+                max_attempts = int(ctx.spec.limits.max_structured_repairs) + 1
+                last_err = ""
+                for attempt_idx in range(max_attempts):
+                    resp = chat_callable(messages, ctx.cancel_event)
+                    if isinstance(resp, dict) and resp.get("aborted"):
+                        raise RuntimeError(f"模型调用已中止：{resp.get('abort_reason') or 'aborted'}")
+                    choices = resp.get("choices") if isinstance(resp, dict) else None
+                    msg = (choices[0].get("message") or {}) if isinstance(choices, list) and choices else {}
+                    content = str(msg.get("content") or "")
+                    try:
+                        return self._parse_llm_action_proposal(content)
+                    except Exception as exc:
+                        last_err = str(exc)
+                        if attempt_idx + 1 < max_attempts:
+                            messages.append({"role": "assistant", "content": content})
+                            messages.append(
+                                {
+                                    "role": "user",
+                                    "content": (
+                                        f"输出不是合法动作 JSON（{last_err}）。请严格仅输出包含 action/args/rationale/"
+                                        f"expected_outcome 的 JSON，且 action 必须取自 {list(policy.allowed_actions)}。"
+                                    ),
+                                }
+                            )
+                raise ValueError(f"模型连续 {max_attempts} 次未返回合法结构化动作 JSON（fail-closed）：{last_err}")
 
         def _execute(action: str, _args: dict[str, Any], cur_state: dict[str, Any]) -> dict[str, Any]:
             if action == "deterministic_repair":
@@ -474,19 +583,33 @@ class MunicipalApplicationService:
                         max_rounds=1,
                     )
                     return deepcopy(res["state"])
+            elif action == "global_optimize":
+                opt = self.optimize_global(session_id, _args)
+                opt_patches = list((opt.get("result") or {}).get("patches") or [])
+                if opt_patches:
+                    res = self.workflow_store.iterative_refine(
+                        session_id,
+                        {"skip_visual": True},
+                        repair_proposer=lambda _s: opt_patches,
+                        visual_checker=None,
+                        max_rounds=1,
+                    )
+                    return deepcopy(res["state"])
             elif action == "visual_critic":
                 out_dir = self.sessions_dir / "municipal" / session_id / f"ctrl-vis-r{cur_state.get('revision', 1)}"
                 report = check_visual(cur_state, out_dir)
                 cur_state["visual"] = report
             return cur_state
 
-        return self.controller.run_controlled_loop(
+        result = self.controller.run_controlled_loop(
             ctx=ctx,
-            goal=str(body.get("goal") or state.get("requirement_brief") or "市政管网受控合规修复"),
+            goal=goal_text,
             initial_state=deepcopy(state),
             propose_action=_propose,
             execute_action=_execute,
+            gateway=gw,
         )
+        return {**result, "decision_mode": decision_mode}
 
 
 def add_harness_routes(app: FastAPI, *, container: Any | None = None) -> MunicipalApplicationService:
@@ -552,10 +675,22 @@ def add_harness_routes(app: FastAPI, *, container: Any | None = None) -> Municip
         return {"records": service.experience_service.list_records(stage=norm)}  # type: ignore[arg-type]
 
     @app.post("/api/v1/experience/{record_id}/promote", tags=["Experience"])
-    def promote_experience(record_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    def promote_experience(record_id: str, body: dict[str, Any], request: Request) -> dict[str, Any]:
+        authenticated_actor = str(getattr(request.state, "actor", "") or "").strip()
+        if not authenticated_actor:
+            raise HTTPException(
+                401,
+                detail="经验 S1→S2 晋升必须由已认证操作人发起，禁止匿名或自填 confirmed_by 伪造确认身份。",
+            )
+        claimed = str(body.get("confirmed_by") or "").strip()
+        if claimed and claimed != authenticated_actor:
+            raise HTTPException(
+                403,
+                detail=f"禁止伪造确认人身份：请求体 confirmed_by={claimed!r} 与已认证操作人 {authenticated_actor!r} 不一致。",
+            )
         rec, receipt = service.experience_service.promote_s1_to_s2(
             record_id,
-            confirmed_by=str(body.get("confirmed_by") or ""),
+            confirmed_by=authenticated_actor,
             confirmation_note=str(body.get("confirmation_note") or ""),
             verified_task_id=body.get("verified_task_id"),
             verification_evidence=body.get("verification_evidence"),

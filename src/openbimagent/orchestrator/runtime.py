@@ -1256,6 +1256,7 @@ class LocalSubagentRuntime:
                 "compaction_retain": list(profile.compaction_retain),
             },
         )
+        ledger_before = parent_ctx.ledger.snapshot() if parent_ctx is not None else None
         with run_context_scope(child_ctx):
             summary = loop.run(task, cancel_event=effective_cancel)
         usage_totals = dict(loop.token_usage_totals)
@@ -1267,11 +1268,35 @@ class LocalSubagentRuntime:
             "total_tokens": total_tok,
             "provider_calls": int(usage_totals.get("provider_calls", 0)),
         }
-        if parent_ctx is not None and (total_tok > 0 or real_usage["provider_calls"] > 0):
-            # 若 chat_fn 未走 dialects.chat（例如测试桩或本地模型），显式回流至父级共享账本
-            before_sub = parent_ctx.ledger.snapshot()["subagent_provider_calls"]
-            if before_sub < int(real_usage["provider_calls"]):
-                parent_ctx.ledger.record(real_usage, is_subagent=True)
+        if parent_ctx is not None and ledger_before is not None and (total_tok > 0 or real_usage["provider_calls"] > 0):
+            # 精确差值回流：对比本子运行前后父账本增量，仅补录未通过 dialects.chat 记账的部分，杜绝混合路径重复计数
+            ledger_after = parent_ctx.ledger.snapshot()
+            recorded_prompt = max(
+                0, int(ledger_after["subagent_prompt_tokens"]) - int(ledger_before["subagent_prompt_tokens"])
+            )
+            recorded_comp = max(
+                0, int(ledger_after["subagent_completion_tokens"]) - int(ledger_before["subagent_completion_tokens"])
+            )
+            recorded_cached = max(
+                0, int(ledger_after["cached_tokens"]) - int(ledger_before["cached_tokens"])
+            )
+            recorded_calls = max(
+                0, int(ledger_after["subagent_provider_calls"]) - int(ledger_before["subagent_provider_calls"])
+            )
+            delta_prompt = max(0, int(real_usage["prompt_tokens"]) - recorded_prompt)
+            delta_comp = max(0, int(real_usage["completion_tokens"]) - recorded_comp)
+            delta_cached = max(0, int(real_usage["cached_tokens"]) - recorded_cached)
+            delta_calls = max(0, int(real_usage["provider_calls"]) - recorded_calls)
+            if delta_calls > 0 or delta_prompt > 0 or delta_comp > 0 or delta_cached > 0:
+                parent_ctx.ledger.record(
+                    {
+                        "prompt_tokens": delta_prompt,
+                        "completion_tokens": delta_comp,
+                        "cached_tokens": delta_cached,
+                    },
+                    is_subagent=True,
+                    calls=delta_calls,
+                )
         return ChildRunOutput(summary=summary, hint=summary[:200], usage=real_usage)
 
 

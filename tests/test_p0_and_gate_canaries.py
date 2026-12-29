@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -314,18 +315,43 @@ def test_p0_8_and_e1_to_e10_experience_service_isolation_and_s2_gate(tmp_path: P
     )
     assert promoted_fake is None and r_fake.verdict is GateVerdict.BLOCK
 
-    # 登记服务端可核验的真实回放工件 + SHA-256 凭据，再由人工确认 → 晋升 S2
-    import hashlib
+    # 反例：禁止外部普通文本文件 + 任意自报 host_receipt_id 伪造晋升 S2
+    forged_txt = tmp_path / "unrelated_note.txt"
+    forged_txt.write_text("just plain text, not a replay artifact", encoding="utf-8")
+    forged_sha = hashlib.sha256(forged_txt.read_bytes()).hexdigest()
+    ev_forged, r_forged = svc.record_verification_evidence(
+        rec.record_id,
+        verified_task_id="T2",
+        verified_candidate_sha256="c" * 64,
+        validation_passed=True,
+        host_receipt_id="fake-rcpt-999",
+        replay_artifact_path=str(forged_txt),
+        replay_artifact_sha256=forged_sha,
+    )
+    assert ev_forged is None and r_forged.verdict is GateVerdict.BLOCK
 
-    replay_file = tmp_path / "replay_t2.json"
-    replay_file.write_text('{"task":"T2","executable":true}', encoding="utf-8")
-    replay_sha = hashlib.sha256(replay_file.read_bytes()).hexdigest()
+    # 反例：即使去掉文件，在无服务端 task_verifier 时仅自报 host_receipt_id 也不得晋升
+    ev_bare_rcpt, r_bare_rcpt = svc.record_verification_evidence(
+        rec.record_id,
+        verified_task_id="T2",
+        verified_candidate_sha256="c" * 64,
+        validation_passed=True,
+        host_receipt_id="fake-rcpt-999",
+    )
+    assert ev_bare_rcpt is None and r_bare_rcpt.verdict is GateVerdict.BLOCK
+
+    # 正例：通过服务端受管目录写入结构化回放工件 + SHA-256 凭据，再由人工确认 → 晋升 S2
+    replay_file, replay_sha = svc.write_managed_replay_artifact(
+        record_id=rec.record_id,
+        verified_task_id="T2",
+        verified_candidate_sha256="c" * 64,
+        validation_passed=True,
+    )
     ev_rec, ev_receipt = svc.record_verification_evidence(
         rec.record_id,
         verified_task_id="T2",
         verified_candidate_sha256="c" * 64,
         validation_passed=True,
-        host_receipt_id="rcpt-vw-002",
         replay_artifact_path=str(replay_file),
         replay_artifact_sha256=replay_sha,
     )
@@ -569,3 +595,476 @@ def test_passk_dual_metrics_and_token_ledger_calibration() -> None:
     ledger.record({"prompt_tokens": 200, "completion_tokens": 50}, is_subagent=True)
     with pytest.raises(BudgetExceededError):
         ledger.check_budget()
+
+
+# ---------- 终审 4 项阻断反例 + 5 项工程修复永久回归测试 ----------
+
+
+def test_audit_blocker_1_experience_server_verified_promotion_and_http_actor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """阻断项 1：经验 S1→S2 必须由服务端 task_verifier 核验真实任务/候选/回执，HTTP 禁止伪造 confirmed_by。"""
+    from openbimagent.server.auth import add_auth
+    from openbimagent.server.municipal.container import AppContainer
+
+    monkeypatch.setenv("OPENBIMAGENT_SESSIONS_DIR", str(tmp_path))
+    container = AppContainer.create(sessions_dir=tmp_path)
+    store = container.workflow_store
+    store.validator = _mock_validator
+    svc = container.experience_service
+
+    # 创建两条真实服务端任务：T1（源任务）与 T2（独立验证并真实交付任务）
+    t1_state = store.save("task-src-1", {"candidate": _sample_candidate(0.004)})
+    t2_state = store.save("task-ver-2", {"candidate": _sample_candidate(0.005)})
+    t2_state = store.confirm(
+        "task-ver-2",
+        {
+            "base_revision": t2_state["revision"],
+            "candidate_sha256": t2_state["candidate_sha256"],
+            "reviewed": True,
+            "review_token": t2_state["review_token"],
+        },
+    )
+    t2_state = store.export(
+        "task-ver-2",
+        {
+            "base_revision": t2_state["revision"],
+            "candidate_sha256": t2_state["candidate_sha256"],
+            "host": "blender",
+            "confirm": True,
+        },
+        lambda ir, _host, exec_id, **_kw: {"status": "completed", "execution_id": exec_id},
+    )
+    real_receipt_id = t2_state["delivery"]["execution_id"]
+
+    rec, _ = svc.record_s1_candidate(
+        source_task_id="task-src-1",
+        source_session_id="task-src-1",
+        candidate_sha256=t1_state["candidate_sha256"],
+        failure_modes=["MU-DRAIN-004"],
+        positive_strategies=[{"field": "design_slope", "operator": "increase"}],
+    )
+    assert rec is not None
+
+    # 反例 A：伪造不存在的 task / 错误 candidate_sha256 / 伪造 host_receipt_id 一律阻断
+    bad_task, _ = svc.promote_s1_to_s2(
+        rec.record_id,
+        confirmed_by="human:web-operator",
+        verification_evidence={
+            "verified_task_id": "nonexistent-task",
+            "verified_candidate_sha256": t2_state["candidate_sha256"],
+            "validation_passed": True,
+            "host_receipt_id": real_receipt_id,
+        },
+    )
+    assert bad_task is None
+
+    bad_sha, _ = svc.promote_s1_to_s2(
+        rec.record_id,
+        confirmed_by="human:web-operator",
+        verification_evidence={
+            "verified_task_id": "task-ver-2",
+            "verified_candidate_sha256": "f" * 64,
+            "validation_passed": True,
+            "host_receipt_id": real_receipt_id,
+        },
+    )
+    assert bad_sha is None
+
+    bad_rcpt, _ = svc.promote_s1_to_s2(
+        rec.record_id,
+        confirmed_by="human:web-operator",
+        verification_evidence={
+            "verified_task_id": "task-ver-2",
+            "verified_candidate_sha256": t2_state["candidate_sha256"],
+            "validation_passed": True,
+            "host_receipt_id": "spoofed-receipt-id",
+        },
+    )
+    assert bad_rcpt is None
+
+    # 反例 B：受管目录外的普通文本文件拒绝；HTTP 匿名或伪造 confirmed_by 拒绝；认证操作人 + 服务端真实回执通过
+    app = FastAPI()
+    add_harness_routes(app, container=container)
+    add_auth(app, "secret-wb-tok")
+    client = TestClient(app)
+
+    headers_auth = {"Authorization": "Bearer secret-wb-tok", "X-Request-ID": "req-exp-1"}
+    real_ev = {
+        "verified_task_id": "task-ver-2",
+        "verified_candidate_sha256": t2_state["candidate_sha256"],
+        "validation_passed": True,
+        "host_receipt_id": real_receipt_id,
+    }
+    # 匿名调用 → 401
+    r_unauth = client.post(
+        f"/api/v1/experience/{rec.record_id}/promote",
+        json={"confirmed_by": "spoofed-admin", "verification_evidence": real_ev},
+        headers={"X-Request-ID": "req-exp-0"},
+    )
+    assert r_unauth.status_code == 401
+
+    # 已认证但 body 企图伪造 confirmed_by → 403
+    r_spoof = client.post(
+        f"/api/v1/experience/{rec.record_id}/promote",
+        json={"confirmed_by": "fake-chief-engineer", "verification_evidence": real_ev},
+        headers=headers_auth,
+    )
+    assert r_spoof.status_code == 403
+
+    # 已认证操作人 + 服务端真实跨任务记录 → 200 晋升 S2，confirmed_by 取认证操作人
+    r_ok = client.post(
+        f"/api/v1/experience/{rec.record_id}/promote",
+        json={"confirmation_note": "跨任务宿主交付核验通过", "verification_evidence": real_ev},
+        headers={"Authorization": "Bearer secret-wb-tok", "X-Request-ID": "req-exp-2"},
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["record"]["stage"] == "S2"
+    assert r_ok.json()["record"]["confirmed_by"] == "human:web-operator"
+
+
+def test_audit_blocker_2_unbound_mandate_blocked_and_repaired_receipt_allowed() -> None:
+    """阻断项 2：未绑定 candidate_sha256 的 Run Mandate 缺少 CandidateEvidenceReceipt 时不得完成；
+    经 RunController + ToolGateway 真实修复并视觉复核后签发新 CandidateEvidenceReceipt 方可合法完成。"""
+    spec = RunSpec(session_id="s-mnd-3layer", requirement_revision=1)
+    ctx = RunContext.create(spec)  # mandate.candidate_sha256 is None (Run Mandate 层)
+    assert ctx.mandate.candidate_sha256 is None
+
+    cand = _sample_candidate(0.004)
+    val = _mock_validator(cand)
+    vis = {
+        "status": "pass",
+        "verification_qa": [{"question_id": "vq-1", "verdict": "PASS", "evidence": "全检通过"}],
+        "issues": [],
+        "patches": [],
+    }
+    unbound_state = {
+        "revision": 1,
+        "requirement_revision": 1,
+        "candidate": cand,
+        "candidate_sha256": "b" * 64,
+        "validation": val,
+        "visual": vis,
+    }
+    # 反例：无 CandidateEvidenceReceipt 且 Mandate 未绑定候选哈希 → 必须阻断！
+    assert can_claim_success(unbound_state, mandate=ctx.mandate) is False
+    ctrl = RunController()
+    out_unbound = ctrl.run_controlled_loop(
+        ctx=ctx,
+        goal="未绑定候选不得直接宣称完成",
+        initial_state=unbound_state,
+        propose_action=lambda _s, _p, _step: {"action": "stop", "rationale": "企图未经核验回执直接完成"},
+        execute_action=lambda _a, _args, st: st,
+    )
+    assert out_unbound["terminal_status"] == "blocked"
+    assert any(
+        r.get("metadata", {}).get("error_code") == "UNBOUND_CANDIDATE_COMPLETION"
+        for r in out_unbound["gate_receipts"]
+    )
+
+    # 正例：Run Mandate 不锁死初始候选，真实修复改写候选哈希 → 视觉复核 → 签发绑定新哈希的 CandidateEvidenceReceipt → 完成
+    ctx2 = RunContext.create(spec)
+    gw = ToolGateway(run_context=ctx2)
+    ctrl2 = RunController(gateway=gw)
+    bad_cand = _sample_candidate(0.001)
+    init_state = {
+        "revision": 1,
+        "requirement_revision": 1,
+        "candidate": bad_cand,
+        "candidate_sha256": "1" * 64,
+        "validation": _mock_validator(bad_cand),
+    }
+    steps = [
+        {"action": "deterministic_repair", "rationale": "修复坡度"},
+        {"action": "visual_critic", "rationale": "视觉复核"},
+        {"action": "stop", "rationale": "核验完毕申请收口"},
+    ]
+
+    def exec_fn(act: str, _args: dict[str, Any], st: dict[str, Any]) -> dict[str, Any]:
+        if act == "deterministic_repair":
+            c = deepcopy(st["candidate"])
+            c["segments"][0]["design_slope"] = 0.005
+            st["candidate"] = c
+            st["validation"] = _mock_validator(c)
+        elif act == "visual_critic":
+            st["visual"] = deepcopy(vis)
+        return st
+
+    out_ok = ctrl2.run_controlled_loop(
+        ctx=ctx2,
+        goal="修复并签发新候选证据回执",
+        initial_state=init_state,
+        propose_action=lambda _s, _p, step: steps[min(step - 1, len(steps) - 1)],
+        execute_action=exec_fn,
+    )
+    assert out_ok["terminal_status"] == "completed"
+    # 候选哈希已随修复更新，且证据回执精确绑定新哈希
+    assert out_ok["state"]["candidate_sha256"] != "1" * 64
+    ev_rcpt = out_ok["state"].get("evidence_receipt")
+    assert isinstance(ev_rcpt, dict) and ev_rcpt["candidate_sha256"] == out_ok["state"]["candidate_sha256"]
+    # 动作确实经由 RunController.gateway 执行并留下审计轨迹
+    audited_tools = [entry["tool_name"] for entry in gw.audit_entries()]
+    assert "action:deterministic_repair" in audited_tools
+    assert "action:visual_critic" in audited_tools
+    # 事后篡改候选内容或视觉报告 → 原证据回执立即失效
+    tampered = deepcopy(out_ok["state"])
+    tampered["visual"]["issues"] = [{"severity": "error", "detail": "tampered"}]
+    assert can_claim_success(tampered, mandate=ctx2.mandate) is False
+
+
+def test_audit_blocker_3_visual_fail_blocks_ordinary_confirm_and_enforces_explicit_override(tmp_path: Path) -> None:
+    """阻断项 3：视觉 FAIL 必须阻断普通 confirm(reviewed=True)，仅允许二次确认 + 理由 + 证据哈希绑定的显式豁免。"""
+    from openbimagent.server.municipal.state_io import _hash
+
+    store = MunicipalWorkflowStore(tmp_path, validator=_mock_validator)
+    st = store.save("s-vis-fail", {"candidate": _sample_candidate(0.004)})
+    st = store.visual(
+        "s-vis-fail",
+        {"base_revision": st["revision"], "candidate_sha256": st["candidate_sha256"]},
+        lambda _s, _d: {
+            "status": "fail",
+            "issues": [{"severity": "error", "status": "fail", "detail": "纵断面存在明显净距穿插"}],
+            "verification_qa": [{"question_id": "vq-1", "verdict": "FAIL", "evidence": "剖面冲突"}],
+        },
+    )
+    vis_sha = _hash(st["visual"])
+    base = {
+        "base_revision": st["revision"],
+        "candidate_sha256": st["candidate_sha256"],
+        "reviewed": True,
+        "review_token": st["review_token"],
+    }
+
+    # 反例 1：普通 confirm(reviewed=True) 必须阻断（绝不记成 reviewed！）
+    with pytest.raises(WorkflowError, match="视觉检查结果为 FAIL"):
+        store.confirm("s-vis-fail", base)
+
+    # 反例 2：缺二次确认 override_confirm=True / 理由过短 / 视觉哈希不匹配 全部阻断
+    with pytest.raises(WorkflowError, match="二次显式确认"):
+        store.confirm(
+            "s-vis-fail",
+            {**base, "visual_override": True, "override_reason": "现场实测净距满足规范要求", "override_visual_sha256": vis_sha},
+        )
+    with pytest.raises(WorkflowError, match="不少于 8 个字符"):
+        store.confirm(
+            "s-vis-fail",
+            {**base, "visual_override": True, "override_confirm": True, "override_reason": "ok", "override_visual_sha256": vis_sha},
+        )
+    with pytest.raises(WorkflowError, match="override_visual_sha256"):
+        store.confirm(
+            "s-vis-fail",
+            {
+                **base,
+                "visual_override": True,
+                "override_confirm": True,
+                "override_reason": "现场复核确认为渲染阴影误报，净距达标",
+                "override_visual_sha256": "0" * 64,
+            },
+        )
+
+    # 正例：完整显式人工例外豁免（人决策高于 AI + 额外二次确认 + 理由 + 精确视觉哈希绑定）
+    st_ov = store.confirm(
+        "s-vis-fail",
+        {
+            **base,
+            "visual_override": True,
+            "override_confirm": True,
+            "override_reason": "总工现场核查 2D 剖面确认该处为预览阴影误报，实测净距达标",
+            "override_visual_sha256": vis_sha,
+        },
+        actor="human:chief-engineer",
+    )
+    conf = st_ov["confirmation"]
+    assert conf["visual_review"] == "overridden_with_exception"
+    assert conf["visual_exception"]["actor"] == "human:chief-engineer"
+    assert conf["visual_exception"]["visual_sha256"] == vis_sha
+    assert conf["visual_exception"]["confirmed_extra"] is True
+    assert conf["visual_exception"]["failed_findings_count"] >= 1
+
+    # 携带显式豁免确认的修订版可合法导出交付
+    exported = store.export(
+        "s-vis-fail",
+        {"base_revision": st_ov["revision"], "candidate_sha256": st_ov["candidate_sha256"], "host": "blender", "confirm": True},
+        lambda _ir, _h, eid, **_kw: {"status": "completed", "execution_id": eid},
+    )
+    assert exported["delivery"]["status"] == "completed"
+
+
+def test_engineering_controller_exception_and_controlled_refine_llm_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """工程项 1+2：Controller 异常必落 failed 终态；controlled-refine 无 Key 时 fail-closed 422，有模型时走真 LLM 自主决策。"""
+    import json as _json
+
+    from openbimagent.server import workbench_llm
+    from openbimagent.server.municipal.service import MunicipalApplicationService
+
+    spec = RunSpec(session_id="s-exc", requirement_revision=1)
+    ctx = RunContext.create(spec)
+    ctrl = RunController()
+    st_init = {
+        "revision": 1,
+        "requirement_revision": 1,
+        "candidate": _sample_candidate(0.001),
+        "candidate_sha256": "a" * 64,
+        "validation": _mock_validator(_sample_candidate(0.001)),
+    }
+
+    # propose_action 抛异常 → 返回 failed 终态与已结束 Attempt（绝不裸抛异常）
+    def _boom_propose(_s: dict, _p: Any, _step: int) -> dict:
+        raise RuntimeError("proposer crashed")
+
+    out_p = ctrl.run_controlled_loop(
+        ctx=ctx,
+        goal="异常兜底测试",
+        initial_state=st_init,
+        propose_action=_boom_propose,
+        execute_action=lambda _a, _args, s: s,
+    )
+    assert out_p["terminal_status"] == "failed"
+    assert out_p["attempt"]["status"] == "failed"
+    assert out_p["attempt"]["ended_at"] is not None
+    assert "proposer crashed" in out_p["terminal_reason"]
+
+    # execute_action 抛异常 → 经 ToolGateway 捕获并收口为 failed 终态
+    ctx_e = RunContext.create(spec)
+
+    def _boom_exec(_a: str, _args: dict, _s: dict) -> dict:
+        raise ValueError("executor exploded")
+
+    out_e = ctrl.run_controlled_loop(
+        ctx=ctx_e,
+        goal="执行异常兜底测试",
+        initial_state=st_init,
+        propose_action=lambda _s, _p, _step: {"action": "deterministic_repair", "rationale": "尝试修复"},
+        execute_action=_boom_exec,
+    )
+    assert out_e["terminal_status"] == "failed"
+    assert out_e["attempt"]["status"] == "failed"
+    assert "executor exploded" in out_e["terminal_reason"]
+
+    # controlled-refine：engine="model" 且无可用 Key → 必须 422 fail-closed，禁止以确定性脚本冒充模型决策
+    wf_store = MunicipalWorkflowStore(tmp_path / "municipal", validator=_mock_validator)
+    wf_store.save("s-ctrl-ref", {"candidate": _sample_candidate(0.001)})
+    monkeypatch.setattr(workbench_llm, "workbench_registry", lambda: None)
+    svc_no_key = MunicipalApplicationService(sessions_dir=tmp_path, workflow_store=wf_store)
+    with pytest.raises(WorkflowError, match="未配置可用模型 API Key") as exc_info:
+        svc_no_key.run_controlled_refinement("s-ctrl-ref", {"engine": "model"})
+    assert exc_info.value.status == 422
+
+    # 显式 engine="offline" → 明确标记 deterministic_script
+    off_res = svc_no_key.run_controlled_refinement("s-ctrl-ref", {"engine": "offline"})
+    assert off_res["decision_mode"] == "deterministic_script"
+
+    # 注入真实 LLM 回调 → 在 PolicyEngine.allowed_actions 内自主选择动作，标注 llm_autonomous
+    from openbimagent.server import municipal_actions
+
+    monkeypatch.setattr(
+        municipal_actions,
+        "propose_repairs",
+        lambda _st: [{"path": "/segments/0/design_slope", "old_value": 0.001, "value": 0.004}],
+    )
+    monkeypatch.setattr(
+        municipal_actions,
+        "check_visual",
+        lambda _st, _out: {
+            "status": "pass",
+            "verification_qa": [{"question_id": "vq-1", "verdict": "PASS", "evidence": "通过"}],
+            "issues": [],
+            "patches": [],
+        },
+    )
+    wf_store.save("s-ctrl-llm", {"candidate": _sample_candidate(0.001)})
+    llm_plan = [
+        {"action": "deterministic_repair", "args": {}, "rationale": "模型选择先修复坡度违规", "expected_outcome": "坡度合规"},
+        {"action": "visual_critic", "args": {}, "rationale": "模型选择运行视觉复核", "expected_outcome": "跨模态一致"},
+        {"action": "stop", "args": {}, "rationale": "已达标申请完成门裁决", "expected_outcome": "completed"},
+    ]
+    llm_idx = {"i": 0}
+
+    def _fake_llm(messages: list[dict[str, Any]], _cancel: Any) -> dict[str, Any]:
+        idx = min(llm_idx["i"], len(llm_plan) - 1)
+        llm_idx["i"] += 1
+        assert "allowed_actions" in messages[-1]["content"]
+        return {"choices": [{"message": {"content": _json.dumps(llm_plan[idx], ensure_ascii=False)}}]}
+
+    svc_llm = MunicipalApplicationService(sessions_dir=tmp_path, workflow_store=wf_store, llm_chat_fn=_fake_llm)
+    llm_res = svc_llm.run_controlled_refinement("s-ctrl-llm", {"engine": "model"})
+    assert llm_res["decision_mode"] == "llm_autonomous"
+    assert llm_res["terminal_status"] == "completed"
+    assert [d["selected_action"] for d in llm_res["decisions"]] == ["deterministic_repair", "visual_critic", "stop"]
+
+
+def test_engineering_subagent_shared_ledger_delta_no_double_count(tmp_path: Path) -> None:
+    """工程项 5：混合路径（部分已通过 dialects.chat 记账、部分测试桩未记账）下子 Agent 仅回流差值，零重复计数。"""
+    from openbimagent.core.ports import build_subagent_request
+    from openbimagent.orchestrator.runtime import LocalSubagentRuntime, SubagentStatus
+
+    parent_spec = RunSpec(session_id="p-delta")
+    parent_ctx = RunContext.create(parent_spec)
+    # 预先模拟前一个已结束子 Agent 留下的 1 次调用 (50, 10)
+    parent_ctx.ledger.record({"prompt_tokens": 50, "completion_tokens": 10}, is_subagent=True)
+
+    call_n = {"n": 0}
+
+    def mixed_chat(**_kw: Any) -> dict[str, Any]:
+        call_n["n"] += 1
+        if call_n["n"] == 1:
+            # 模拟第 1 次调用经由 dialects.chat 已向父账本记账 (100, 40) 并触发 1 次只读工具调用
+            parent_ctx.ledger.record({"prompt_tokens": 100, "completion_tokens": 40}, is_subagent=True)
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "tc-1",
+                                    "type": "function",
+                                    "function": {"name": "read", "arguments": '{"path": "nonexistent.txt"}'},
+                                }
+                            ],
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 40},
+            }
+        # 第 2 次调用模拟本地/测试桩路径，未直接写父账本，仅在返回体带 usage (80, 20)
+        return {
+            "choices": [{"message": {"content": "done"}}],
+            "usage": {"prompt_tokens": 80, "completion_tokens": 20},
+        }
+
+    agents_dir = tmp_path / "agents"
+    agents_dir.mkdir(parents=True, exist_ok=True)
+    (agents_dir / "reviewer.md").write_text(
+        "---\nname: reviewer\ntools:\n  - read\nmax_turns: 4\n---\nInspect documents.\n",
+        encoding="utf-8",
+    )
+    rt = LocalSubagentRuntime(
+        sessions_dir=tmp_path / "rt_s",
+        artifacts_dir=tmp_path / "rt_a",
+        agents_dir=agents_dir,
+        chat_fn=mixed_chat,
+        rehydrate=False,
+        run_context=parent_ctx,
+    )
+    try:
+        parent_sess = SessionStore(tmp_path / "p-delta.jsonl")
+        req = build_subagent_request(role="reviewer", task="核对文档", parent_session_id=parent_sess.session_id)
+        prepared = rt._prepare(req, parent_session=parent_sess, status=SubagentStatus.RUNNING)
+        rt._cancel_local.run = prepared
+        rt._cancel_local.event = prepared.cancel_event
+        try:
+            out = rt._default_child_runner(req, prepared.profile, prepared.child_session)
+        finally:
+            rt._cancel_local.run = None
+            rt._cancel_local.event = None
+        assert out.summary == "done"
+        snap = parent_ctx.ledger.snapshot()
+        # 精确校验：50 + 100 + 80 = 230, 10 + 40 + 20 = 70, calls = 1 + 2 = 3（绝不重复加 100/40！）
+        assert snap["subagent_prompt_tokens"] == 230
+        assert snap["subagent_completion_tokens"] == 70
+        assert snap["subagent_provider_calls"] == 3
+    finally:
+        rt.shutdown()

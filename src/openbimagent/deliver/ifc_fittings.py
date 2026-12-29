@@ -167,41 +167,13 @@ def build_full_municipal_ifc4x3(
         node_ports[nid] = []
         created_manholes.append(nid)
 
-    # 2. 创建直管段空腔实体（IfcPipeSegment）并绑定端口
-    for s in segments:
-        sid = str(s["segment_id"])
-        u_id, v_id = str(s["start_node_id"]), str(s["end_node_id"])
-        u, v = nodes_by_id[u_id], nodes_by_id[v_id]
-        inner_mm = float(s.get("inner_diameter_mm") or s.get("diameter_mm") or 300.0)
-        outer_mm = float(s.get("outer_diameter_mm") or (inner_mm + 60.0))
-        r_out = outer_mm / 2000.0
-        wall = max(0.005, (outer_mm - inner_mm) / 2000.0)
-        p0 = (float(u["x_m"]), float(u["y_m"]), float(u.get("invert_m", -1.5)) + inner_mm / 2000.0)
-        p1 = (float(v["x_m"]), float(v["y_m"]), float(v.get("invert_m", -1.6)) + inner_mm / 2000.0)
-        vec = (p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2])
-        length_3d = math.sqrt(vec[0] ** 2 + vec[1] ** 2 + vec[2] ** 2) or 1.0
-        axis = (vec[0] / length_3d, vec[1] / length_3d, vec[2] / length_3d)
-        ref = _orth_ref(axis)
-
-        pipe = ifcopenshell.api.root.create_entity(model, ifc_class="IfcPipeSegment", name=sid, predefined_type="RIGIDSEGMENT")
-        pipe.ObjectPlacement = _make_placement(model, p0, axis=axis, ref=ref)
-        pipe.Representation = _extrude_hollow_cylinder(model, body_ctx, outer_radius_m=r_out, wall_thickness_m=wall, depth_m=length_3d)
-        ifcopenshell.api.spatial.assign_container(model, products=[pipe], relating_structure=site)
-        ifcopenshell.api.system.assign_system(model, products=[pipe], system=system)
-
-        # 端口拓扑连接：管段起/止端口与对应检查井端口通过 IfcRelConnectsPorts 绑定
-        for end_tag, host_nid in (("START", u_id), ("END", v_id)):
-            p_pipe = model.create_entity("IfcDistributionPort", GlobalId=ifcopenshell.guid.new(), Name=f"{sid}_{end_tag}", FlowDirection="SOURCE" if end_tag == "START" else "SINK")
-            p_node = model.create_entity("IfcDistributionPort", GlobalId=ifcopenshell.guid.new(), Name=f"{host_nid}_{sid}_{end_tag}", FlowDirection="SINK" if end_tag == "START" else "SOURCE")
-            model.create_entity("IfcRelNests", GlobalId=ifcopenshell.guid.new(), RelatingObject=pipe, RelatedObjects=[p_pipe])
-            model.create_entity("IfcRelNests", GlobalId=ifcopenshell.guid.new(), RelatingObject=node_entities[host_nid], RelatedObjects=[p_node])
-            model.create_entity("IfcRelConnectsPorts", GlobalId=ifcopenshell.guid.new(), RelatingPort=p_pipe, RelatedPort=p_node)
-            node_ports[host_nid].append(p_node)
-            port_connections += 1
-        created_pipes.append(sid)
-
-    # 3. 自动识别并构造管件实体（IfcPipeFitting：BEND 弯头 / JUNCTION 三通 / TRANSITION 异径管），并接入端口拓扑
+    # 2. 先识别并创建管件实体（IfcPipeFitting：BEND 弯头 / JUNCTION 三通 / TRANSITION 异径管），
+    # 以便后续管段端口直接连入管件端口，形成真实的 PipeSegment ↔ IfcPipeFitting ↔ PipeSegment 完整流路。
+    fitting_entities: dict[str, Any] = {}
+    fitting_ports_by_node: dict[str, list[Any]] = {}
     fitting_port_connections = 0
+    pipe_to_fitting_connections = 0
+
     for nid, n in nodes_by_id.items():
         inc = in_segs.get(nid) or []
         outc = out_segs.get(nid) or []
@@ -229,43 +201,110 @@ def build_full_municipal_ifc4x3(
         if fitting_type is not None:
             fid = f"FIT-{nid}-{fitting_type}"
             max_od_m = max(float(s.get("outer_diameter_mm") or s.get("diameter_mm") or 360.0) for s in [*inc, *outc]) / 1000.0
-            z_inv = float(n.get("invert_m", -1.5))
+            z_inv = float(n.get("invert_m", n.get("invert_elevation_m", -1.5)))
             fitting = ifcopenshell.api.root.create_entity(model, ifc_class="IfcPipeFitting", name=fid, predefined_type=fitting_type)
             fitting.ObjectPlacement = _make_placement(model, (float(n["x_m"]), float(n["y_m"]), z_inv))
             fitting.Representation = _extrude_solid_cylinder(model, body_ctx, radius_m=max_od_m * 0.65, depth_m=max_od_m * 1.2)
             ifcopenshell.api.spatial.assign_container(model, products=[fitting], relating_structure=site)
             ifcopenshell.api.system.assign_system(model, products=[fitting], system=system)
-            # 管件端口拓扑接入：为每条入/出管段在管件上挂接 IfcDistributionPort 并通过 IfcRelConnectsPorts 连接检查井端口
-            fit_ports: list[Any] = []
-            node_fit_ports: list[Any] = []
-            for p_idx, (direction, seg_ref) in enumerate(
-                [*(("SINK", s) for s in inc), *(("SOURCE", s) for s in outc)], start=1
-            ):
+            fitting_entities[nid] = fitting
+            fitting_ports_by_node[nid] = []
+            # 管件与所在检查井井室通过井室锚定端口关联，确保全网（直管/管件/检查井）单一连通图
+            p_fit_ch = model.create_entity(
+                "IfcDistributionPort",
+                GlobalId=ifcopenshell.guid.new(),
+                Name=f"{fid}_CHAMBER_LINK",
+                FlowDirection="SOURCEANDSINK",
+            )
+            p_ch_fit = model.create_entity(
+                "IfcDistributionPort",
+                GlobalId=ifcopenshell.guid.new(),
+                Name=f"{nid}_HOUSES_{fid}",
+                FlowDirection="SOURCEANDSINK",
+            )
+            fitting_ports_by_node[nid].append(p_fit_ch)
+            node_ports[nid].append(p_ch_fit)
+            model.create_entity("IfcRelConnectsPorts", GlobalId=ifcopenshell.guid.new(), RelatingPort=p_fit_ch, RelatedPort=p_ch_fit)
+            port_connections += 1
+            created_fittings.append(fid)
+
+    # 3. 创建直管段空腔实体（IfcPipeSegment）并闭合直接流路端口拓扑：
+    # 若端点存在管件，直接连接 IfcPipeSegment ↔ IfcPipeFitting；否则连接 IfcPipeSegment ↔ IfcDistributionChamberElement。
+    for s in segments:
+        sid = str(s["segment_id"])
+        u_id, v_id = str(s["start_node_id"]), str(s["end_node_id"])
+        u, v = nodes_by_id[u_id], nodes_by_id[v_id]
+        inner_mm = float(s.get("inner_diameter_mm") or s.get("diameter_mm") or 300.0)
+        outer_mm = float(s.get("outer_diameter_mm") or (inner_mm + 60.0))
+        r_out = outer_mm / 2000.0
+        wall = max(0.005, (outer_mm - inner_mm) / 2000.0)
+        p0 = (float(u["x_m"]), float(u["y_m"]), float(u.get("invert_m", u.get("invert_elevation_m", -1.5))) + inner_mm / 2000.0)
+        p1 = (float(v["x_m"]), float(v["y_m"]), float(v.get("invert_m", v.get("invert_elevation_m", -1.6))) + inner_mm / 2000.0)
+        vec = (p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2])
+        length_3d = math.sqrt(vec[0] ** 2 + vec[1] ** 2 + vec[2] ** 2) or 1.0
+        axis = (vec[0] / length_3d, vec[1] / length_3d, vec[2] / length_3d)
+        ref = _orth_ref(axis)
+
+        pipe = ifcopenshell.api.root.create_entity(model, ifc_class="IfcPipeSegment", name=sid, predefined_type="RIGIDSEGMENT")
+        pipe.ObjectPlacement = _make_placement(model, p0, axis=axis, ref=ref)
+        pipe.Representation = _extrude_hollow_cylinder(model, body_ctx, outer_radius_m=r_out, wall_thickness_m=wall, depth_m=length_3d)
+        ifcopenshell.api.spatial.assign_container(model, products=[pipe], relating_structure=site)
+        ifcopenshell.api.system.assign_system(model, products=[pipe], system=system)
+
+        pipe_ports: list[Any] = []
+        for end_tag, host_nid in (("START", u_id), ("END", v_id)):
+            # 重力管流向：上游节点/管件 (SOURCE) -> 管段入口 START (SINK) -> 管段出口 END (SOURCE) -> 下游管件/节点 (SINK)
+            pipe_flow = "SINK" if end_tag == "START" else "SOURCE"
+            peer_flow = "SOURCE" if end_tag == "START" else "SINK"
+            p_pipe = model.create_entity(
+                "IfcDistributionPort",
+                GlobalId=ifcopenshell.guid.new(),
+                Name=f"{sid}_{end_tag}",
+                FlowDirection=pipe_flow,
+            )
+            pipe_ports.append(p_pipe)
+            if host_nid in fitting_entities:
+                fit_name = str(fitting_entities[host_nid].Name or host_nid)
                 p_fit = model.create_entity(
                     "IfcDistributionPort",
                     GlobalId=ifcopenshell.guid.new(),
-                    Name=f"{fid}_P{p_idx}_{seg_ref['segment_id']}",
-                    FlowDirection=direction,
+                    Name=f"{fit_name}_{sid}_{end_tag}",
+                    FlowDirection=peer_flow,
                 )
-                p_chamber = model.create_entity(
-                    "IfcDistributionPort",
-                    GlobalId=ifcopenshell.guid.new(),
-                    Name=f"{nid}_FIT_{fid}_P{p_idx}",
-                    FlowDirection="SOURCE" if direction == "SINK" else "SINK",
-                )
-                fit_ports.append(p_fit)
-                node_fit_ports.append(p_chamber)
+                fitting_ports_by_node[host_nid].append(p_fit)
                 model.create_entity(
                     "IfcRelConnectsPorts",
                     GlobalId=ifcopenshell.guid.new(),
-                    RelatingPort=p_fit,
-                    RelatedPort=p_chamber,
+                    RelatingPort=p_fit if end_tag == "START" else p_pipe,
+                    RelatedPort=p_pipe if end_tag == "START" else p_fit,
                 )
-                port_connections += 1
                 fitting_port_connections += 1
-            model.create_entity("IfcRelNests", GlobalId=ifcopenshell.guid.new(), RelatingObject=fitting, RelatedObjects=fit_ports)
-            model.create_entity("IfcRelNests", GlobalId=ifcopenshell.guid.new(), RelatingObject=node_entities[nid], RelatedObjects=node_fit_ports)
-            created_fittings.append(fid)
+                pipe_to_fitting_connections += 1
+            else:
+                p_node = model.create_entity(
+                    "IfcDistributionPort",
+                    GlobalId=ifcopenshell.guid.new(),
+                    Name=f"{host_nid}_{sid}_{end_tag}",
+                    FlowDirection=peer_flow,
+                )
+                node_ports[host_nid].append(p_node)
+                model.create_entity(
+                    "IfcRelConnectsPorts",
+                    GlobalId=ifcopenshell.guid.new(),
+                    RelatingPort=p_node if end_tag == "START" else p_pipe,
+                    RelatedPort=p_pipe if end_tag == "START" else p_node,
+                )
+            port_connections += 1
+        model.create_entity("IfcRelNests", GlobalId=ifcopenshell.guid.new(), RelatingObject=pipe, RelatedObjects=pipe_ports)
+        created_pipes.append(sid)
+
+    # 统一写入各检查井与管件的 IfcRelNests（每实体单条 IfcRelNests，满足 IFC4X3 Schema 规范）
+    for nid, ports in node_ports.items():
+        if ports:
+            model.create_entity("IfcRelNests", GlobalId=ifcopenshell.guid.new(), RelatingObject=node_entities[nid], RelatedObjects=ports)
+    for nid, ports in fitting_ports_by_node.items():
+        if ports:
+            model.create_entity("IfcRelNests", GlobalId=ifcopenshell.guid.new(), RelatingObject=fitting_entities[nid], RelatedObjects=ports)
 
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -294,6 +333,7 @@ def build_full_municipal_ifc4x3(
         "fittings": created_fittings,
         "port_connections": port_connections,
         "fitting_port_connections": fitting_port_connections,
+        "pipe_to_fitting_connections": pipe_to_fitting_connections,
         "schema_valid": len(schema_issues) == 0,
         "schema_issue_count": len(schema_issues),
         "geometry_readback_meshed": meshed_counts,

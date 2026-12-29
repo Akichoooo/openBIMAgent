@@ -233,14 +233,18 @@ class ExecutionMandate(BaseModel):
         requirement_revision: int,
         candidate_sha256: str | None = None,
         rule_context_sha256: str | None = None,
+        require_candidate_binding: bool = False,
     ) -> tuple[bool, str]:
         if int(requirement_revision) != int(self.requirement_revision):
             return False, (
                 f"授权已因需求变更失效（mandate req_rev={self.requirement_revision} "
                 f"!= current req_rev={requirement_revision}）"
             )
-        if self.candidate_sha256 and candidate_sha256 and self.candidate_sha256 != candidate_sha256:
-            return False, "授权绑定的候选哈希已过期，需针对最新版本重新核验"
+        if self.candidate_sha256:
+            if not candidate_sha256 or self.candidate_sha256 != candidate_sha256:
+                return False, "授权绑定的候选哈希已过期或缺失，需针对最新版本重新核验"
+        elif require_candidate_binding and candidate_sha256:
+            return False, "Run Mandate 未绑定候选哈希（candidate_sha256=None），必须具备匹配当前候选的 CandidateEvidenceReceipt 方可完成"
         if self.rule_context_sha256 and rule_context_sha256 and self.rule_context_sha256 != rule_context_sha256:
             return False, "授权绑定的规范规则包版本已漂移，禁止继续沿用"
         return True, "ok"
@@ -313,6 +317,78 @@ class ExecutionMandate(BaseModel):
         )
 
 
+class CandidateEvidenceReceipt(BaseModel):
+    """三层凭证第 2 层：候选证据回执（精确绑定候选哈希 + 确定性验证哈希 + 视觉证据哈希）。
+
+    与 Run Mandate（任务级权限与预算）分离：修复迭代合法产生新候选哈希后，由服务端/控制器
+    针对新候选重新签发 CandidateEvidenceReceipt，避免“未绑定也能完成”与“正常修复后被旧 Mandate 锁死”的两难。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    receipt_id: str = Field(default_factory=lambda: f"evr-{uuid4().hex[:12]}")
+    run_id: str | None = None
+    attempt_id: str | None = None
+    requirement_revision: int = Field(ge=1)
+    candidate_sha256: str = Field(min_length=8)
+    rule_context_sha256: str | None = None
+    validation_sha256: str = Field(min_length=8)
+    visual_sha256: str | None = None
+    deterministic_passed: bool = False
+    visual_passed: bool = False
+    issued_at: str = Field(default_factory=_utc_now)
+
+    def receipt_sha256(self) -> str:
+        return canonical_sha256(self.model_dump(mode="json"))
+
+    def is_valid_for(
+        self,
+        *,
+        requirement_revision: int,
+        candidate_sha256: str | None,
+        validation_sha256: str | None = None,
+        visual_sha256: str | None = None,
+        rule_context_sha256: str | None = None,
+        require_visual: bool = True,
+    ) -> tuple[bool, str]:
+        if int(requirement_revision) != int(self.requirement_revision):
+            return False, (
+                f"候选证据回执需求版本失配（receipt req_rev={self.requirement_revision} "
+                f"!= current req_rev={requirement_revision}）"
+            )
+        if not candidate_sha256 or self.candidate_sha256 != candidate_sha256:
+            return False, "候选证据回执与当前候选哈希不一致，需针对最新版本重新核验"
+        if validation_sha256 and self.validation_sha256 != validation_sha256:
+            return False, "候选证据回执与当前确定性校核结果哈希不一致"
+        if self.rule_context_sha256 and rule_context_sha256 and self.rule_context_sha256 != rule_context_sha256:
+            return False, "候选证据回执与当前规范规则包哈希不一致"
+        if not self.deterministic_passed:
+            return False, "候选证据回执显示确定性校核未通过"
+        if require_visual:
+            if not self.visual_passed or not self.visual_sha256:
+                return False, "候选证据回执未覆盖通过的视觉复核证据"
+            if visual_sha256 and self.visual_sha256 != visual_sha256:
+                return False, "候选证据回执与当前视觉复核报告哈希不一致"
+        return True, "ok"
+
+
+class ExportConfirmation(BaseModel):
+    """三层凭证第 3 层：人工交付确认凭证（绑定最终修订版、候选哈希、操作人与可选视觉 FAIL 显式豁免）。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    revision: int = Field(ge=1)
+    requirement_revision: int = Field(default=1, ge=1)
+    candidate_sha256: str = Field(min_length=8)
+    validation_sha256: str = Field(min_length=8)
+    evidence_receipt_sha256: str | None = None
+    visual_sha256: str | None = None
+    visual_review: Literal["reviewed", "not_run_acknowledged", "overridden_with_exception"] = "reviewed"
+    visual_exception: dict[str, Any] | None = None
+    actor: str = Field(min_length=1)
+    at: str = Field(default_factory=_utc_now)
+
+
 @dataclass
 class TokenUsage:
     """真实 Token 账本快照（区分输入/输出/缓存/子 Agent）。"""
@@ -373,6 +449,7 @@ class TokenLedger:
         is_subagent: bool = False,
         request_utf8_bytes: int | None = None,
         cost_usd: float = 0.0,
+        calls: int = 1,
     ) -> TokenUsage:
         usage = usage or {}
         prompt = int(
@@ -393,15 +470,16 @@ class TokenLedger:
             or usage.get("cache_read_input_tokens")
             or 0
         )
+        call_inc = max(0, int(calls))
         with self._lock:
             if is_subagent:
                 self._usage.subagent_prompt_tokens += max(0, prompt)
                 self._usage.subagent_completion_tokens += max(0, completion)
-                self._usage.subagent_provider_calls += 1
+                self._usage.subagent_provider_calls += call_inc
             else:
                 self._usage.prompt_tokens += max(0, prompt)
                 self._usage.completion_tokens += max(0, completion)
-                self._usage.provider_calls += 1
+                self._usage.provider_calls += call_inc
             self._usage.cached_tokens += max(0, cached)
             self._usage.estimated_cost_usd += max(0.0, float(cost_usd))
             if request_utf8_bytes and prompt >= 64:

@@ -49,6 +49,7 @@ class GlobalOptimizeResult(BaseModel):
     node_inverts_m: dict[str, float] = Field(default_factory=dict)
     segment_slopes: dict[str, float] = Field(default_factory=dict)
     drop_heights_m: dict[str, float] = Field(default_factory=dict)
+    drop_nodes_m: dict[str, float] = Field(default_factory=dict)
     patches: list[dict[str, Any]] = Field(default_factory=list)
     feasible_intervals: dict[str, tuple[float, float]] = Field(default_factory=dict)
     unsat_core: tuple[str, ...] = ()
@@ -63,7 +64,7 @@ def _parse_locked_nodes(nodes: list[dict[str, Any]], locked_paths: list[str] | t
     for raw in locked_paths or ():
         path = str(raw or "")
         parts = [p for p in path.split("/") if p]
-        if len(parts) == 3 and parts[0] == "nodes" and parts[2] in {"invert_m", "invert_elevation_m"}:
+        if len(parts) == 3 and parts[0] == "nodes" and parts[2] in {"invert_m", "invert_elevation_m", "invert_anchor_m"}:
             try:
                 idx = int(parts[1])
                 node = nodes[idx]
@@ -284,7 +285,7 @@ def _solve_milp_subset(
         length_m = _segment_length_m(u_node, v_node)
         dn_mm = float(seg.get("diameter_mm") or seg.get("nominal_diameter_mm") or 300.0)
         od_m = _segment_outer_m(seg)
-        surface = str(seg.get("surface_type") or u_node.get("surface_type") or "driveway")
+        surface = str(seg.get("surface_type") or seg.get("surface_context") or u_node.get("surface_type") or "driveway")
         limits = lookup_pipe_normative_limits(dn_mm, surface_type=surface)
         min_cover = EXCEPTION_MIN_COVER_M if allow_tier2_encasement else float(limits["min_cover_m"])
         min_slope = float(limits["min_slope"])
@@ -499,23 +500,80 @@ def optimize_municipal_network_globally(
     inverts: dict[str, float] = payload["inverts"]
     slopes: dict[str, float] = payload["slopes"]
     drops: dict[str, float] = payload["drops"]
+    locked_set = {str(p) for p in (locked_paths or ())}
+
+    # 跌水归属模型：MILP 方程 z_u - slope_e * L - d_e = z_v 表明跌水 d_e 发生于管段出口侧的
+    # 下游检查井节点 v（end_node_id），与 NetworkSolverNode (manhole_type="drop_manhole",
+    # drop_height_m=d_e, invert_anchor_m=z_v) 语义完全一致。
+    drop_nodes: dict[str, float] = {}
+    drop_sources: dict[str, list[str]] = {}
+    for seg in segments:
+        sid = str(seg["segment_id"])
+        d_val = float(drops.get(sid) or 0.0)
+        if d_val > 1e-3:
+            end_nid = str(seg["end_node_id"])
+            drop_nodes[end_nid] = round(max(drop_nodes.get(end_nid, 0.0), d_val), 4)
+            drop_sources.setdefault(end_nid, []).append(f"{sid}({d_val:.3f}m)")
 
     for idx, node in enumerate(nodes):
         nid = str(node["node_id"])
-        if nid in locked_nodes:
-            continue
-        key = "invert_m" if "invert_m" in node else ("invert_elevation_m" if "invert_elevation_m" in node else "invert_m")
-        old_val = node.get(key)
-        new_val = inverts[nid]
-        if old_val is None or abs(float(old_val) - new_val) > 1e-4:
-            patches.append(
-                {
-                    "path": f"/nodes/{idx}/{key}",
-                    "old_value": old_val,
-                    "value": new_val,
-                    "reason": f"op_global_milp_elevation: 节点 {nid} 全局最优管底标高 {new_val:.4f}m",
-                }
-            )
+        if "invert_anchor_m" in node or "ground_elevation_m" in node:
+            key = "invert_anchor_m"
+        elif "invert_m" in node:
+            key = "invert_m"
+        elif "invert_elevation_m" in node:
+            key = "invert_elevation_m"
+        else:
+            key = "invert_m"
+        if nid not in locked_nodes:
+            old_val = node.get(key)
+            new_val = inverts[nid]
+            if old_val is None or abs(float(old_val) - new_val) > 1e-4:
+                patches.append(
+                    {
+                        "path": f"/nodes/{idx}/{key}",
+                        "old_value": old_val,
+                        "value": new_val,
+                        "reason": f"op_global_milp_elevation: 节点 {nid} 全局最优管底标高 {new_val:.4f}m",
+                    }
+                )
+        # 显式写回下游跌水井类型与跌水高度，形成“优化 → 写回补丁 → 重算坡度与校验”闭环
+        if nid in drop_nodes:
+            d_node = drop_nodes[nid]
+            src_desc = ",".join(drop_sources.get(nid) or ())
+            mh_path = f"/nodes/{idx}/manhole_type"
+            dh_path = f"/nodes/{idx}/drop_height_m"
+            if mh_path not in locked_set and node.get("manhole_type") != "drop_manhole":
+                patches.append(
+                    {
+                        "path": mh_path,
+                        "old_value": node.get("manhole_type"),
+                        "value": "drop_manhole",
+                        "reason": f"op_global_milp_drop: 节点 {nid} 承接 {src_desc} 跌水，设为局部跌水井",
+                    }
+                )
+            old_dh = node.get("drop_height_m")
+            if dh_path not in locked_set and (old_dh is None or abs(float(old_dh) - d_node) > 1e-4):
+                patches.append(
+                    {
+                        "path": dh_path,
+                        "old_value": old_dh,
+                        "value": d_node,
+                        "reason": f"op_global_milp_drop: 节点 {nid} 写入跌水高度 {d_node:.4f}m（{src_desc}）",
+                    }
+                )
+        else:
+            old_dh = node.get("drop_height_m")
+            dh_path = f"/nodes/{idx}/drop_height_m"
+            if old_dh is not None and float(old_dh) > 1e-4 and dh_path not in locked_set:
+                patches.append(
+                    {
+                        "path": dh_path,
+                        "old_value": old_dh,
+                        "value": 0.0,
+                        "reason": f"op_global_milp_drop: 节点 {nid} 无需跌水，清零旧跌水高度",
+                    }
+                )
     for idx, seg in enumerate(segments):
         sid = str(seg["segment_id"])
         old_slope = seg.get("design_slope")
@@ -572,16 +630,97 @@ def optimize_municipal_network_globally(
         node_inverts_m=inverts,
         segment_slopes=slopes,
         drop_heights_m=drops,
+        drop_nodes_m=drop_nodes,
         patches=patches,
         feasible_intervals=intervals,
         clash_dependency_order=tuple(dep_graph["resolution_order"]),
-        notes=f"HiGHS MILP 全局求解成功（目标值={payload['objective']:.2f}，生成 {len(patches)} 项参数补丁）。",
+        notes=(
+            f"HiGHS MILP 全局求解成功（目标值={payload['objective']:.2f}，"
+            f"生成 {len(patches)} 项参数补丁，含 {len(drop_nodes)} 处跌水井写回）。"
+        ),
     )
+
+
+def apply_global_patches(candidate: dict[str, Any], patches: list[dict[str, Any]]) -> dict[str, Any]:
+    """将全局优化器产出的 JSON Pointer 补丁应用到候选副本并返回新候选。"""
+    from copy import deepcopy
+
+    updated = deepcopy(candidate)
+    for patch in patches:
+        path = str(patch.get("path") or "")
+        parts = [p.replace("~1", "/").replace("~0", "~") for p in path.lstrip("/").split("/") if p]
+        if not parts:
+            continue
+        cur: Any = updated
+        for token in parts[:-1]:
+            cur = cur[int(token)] if isinstance(cur, list) else cur[token]
+        last = parts[-1]
+        if isinstance(cur, list):
+            cur[int(last)] = deepcopy(patch.get("value"))
+        else:
+            cur[last] = deepcopy(patch.get("value"))
+    return updated
+
+
+def verify_optimized_candidate_geometry(
+    candidate: dict[str, Any],
+    *,
+    allow_tier2_encasement: bool = False,
+) -> dict[str, Any]:
+    """应用补丁后的确定性几何/坡度/跌水/覆土闭环复核（验证非零跌水已真实生效而非纸面可行）。"""
+    nodes = {str(n["node_id"]): n for n in (candidate.get("nodes") or []) if isinstance(n, dict) and n.get("node_id")}
+    segments = [s for s in (candidate.get("segments") or []) if isinstance(s, dict) and s.get("segment_id")]
+    violations: list[str] = []
+    effective_slopes: dict[str, float] = {}
+
+    for seg in segments:
+        sid = str(seg["segment_id"])
+        u = nodes[str(seg["start_node_id"])]
+        v = nodes[str(seg["end_node_id"])]
+        z_u = float(u.get("invert_anchor_m") if u.get("invert_anchor_m") is not None else u.get("invert_m", u.get("invert_elevation_m", 0.0)))
+        z_v = float(v.get("invert_anchor_m") if v.get("invert_anchor_m") is not None else v.get("invert_m", v.get("invert_elevation_m", 0.0)))
+        length_m = _segment_length_m(u, v)
+        drop_v = float(v.get("drop_height_m") or 0.0) if v.get("manhole_type") == "drop_manhole" else 0.0
+        eff_slope = round((z_u - (z_v + drop_v)) / length_m, 6)
+        effective_slopes[sid] = eff_slope
+
+        design_slope = float(seg.get("design_slope") or 0.0)
+        dn_mm = float(seg.get("diameter_mm") or seg.get("nominal_diameter_mm") or 300.0)
+        od_m = _segment_outer_m(seg)
+        surface = str(seg.get("surface_type") or seg.get("surface_context") or u.get("surface_type") or "driveway")
+        limits = lookup_pipe_normative_limits(dn_mm, surface_type=surface)
+        min_cover = EXCEPTION_MIN_COVER_M if allow_tier2_encasement else float(limits["min_cover_m"])
+        min_slope = float(limits["min_slope"])
+        max_slope = float(seg.get("max_slope") or 0.15)
+
+        if abs(eff_slope - design_slope) > 1e-3:
+            violations.append(
+                f"{sid}: 节点标高与跌水重算坡度 {eff_slope:.5f} != design_slope {design_slope:.5f}"
+            )
+        if eff_slope < min_slope - 1e-5:
+            violations.append(f"{sid}: 实际坡度 {eff_slope:.5f} < 最小坡度 {min_slope:.5f}")
+        if eff_slope > max_slope + 1e-5:
+            violations.append(f"{sid}: 实际坡度 {eff_slope:.5f} > 最大坡度 {max_slope:.5f}")
+        for nd_label, nd, z_nd in (("start", u, z_u), ("end", v, z_v)):
+            grd = float(nd.get("ground_m", nd.get("ground_elevation_m", 0.0)))
+            cover = grd - (z_nd + od_m)
+            if cover < min_cover - 1e-4:
+                violations.append(
+                    f"{sid}({nd_label} {nd['node_id']}): 覆土 {cover:.4f}m < 最小覆土 {min_cover:.2f}m"
+                )
+
+    return {
+        "ok": len(violations) == 0,
+        "effective_slopes": effective_slopes,
+        "violations": violations,
+    }
 
 
 __all__ = [
     "ConstraintSpec",
     "GlobalOptimizeResult",
+    "apply_global_patches",
     "build_clash_dependency_network",
     "optimize_municipal_network_globally",
+    "verify_optimized_candidate_geometry",
 ]
